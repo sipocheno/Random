@@ -225,6 +225,97 @@ int main() {
         "mdspan");
 #endif
 
+  // SecureRng is move-only; ordinary generators stay copyable.
+  static_assert(!std::is_copy_constructible_v<rnd::SecureRng> &&
+                !std::is_copy_assignable_v<rnd::SecureRng>);
+  static_assert(std::movable<rnd::SecureRng> && std::copyable<rnd::Rng<>>);
+  rnd::SecureRng parent;
+  auto child = parent.split();
+  check(child.string(32) != parent.string(32), "secure split");
+
+  // save()/load() for every built-in non-secure engine.
+  const auto round_trip = [](auto g, std::string_view name) {
+    (void)g.next_u64();
+    const std::string saved = g.save();
+    const auto expected = g.next_u64();
+    decltype(g) other{std::uint64_t{999}};
+    check(other.load(saved).has_value() && other.next_u64() == expected, name);
+    const auto before = other;
+    check(!other.load("zz").has_value() &&
+              !other.load(saved + "0").has_value() && other == before,
+          name);
+  };
+  round_trip(rnd::Rng<>{1}, "save xoshiro");
+  round_trip(rnd::Rng<rnd::Pcg32>{1}, "save pcg");
+  round_trip(rnd::Rng<rnd::SplitMix64>{1}, "save splitmix");
+
+  // UUID v7 time.
+  const std::chrono::sys_time<std::chrono::milliseconds> when{
+      std::chrono::milliseconds{1'700'000'000'123}};
+  check(rng.uuid_v7(when).timestamp() == when && !rng.uuid_v4().timestamp(),
+        "uuid timestamp");
+
+  // Dynamic weights.
+  auto dyn =
+      rnd::DynamicWeightedIndex::make(std::array{1.0, 0.0, 3.0, 0.0, 0.0})
+          .value();
+  const auto frequencies = [&] {
+    std::array<double, 5> f{};
+    for (int i = 0; i < 100'000; ++i)
+      f[dyn(rng).value()] += 1e-5;
+    return f;
+  };
+  auto f = frequencies();
+  check(std::abs(f[0] - 0.25) < 0.01 && std::abs(f[2] - 0.75) < 0.01 &&
+            f[1] == 0 && f[3] == 0,
+        "dynamic");
+  check(dyn.set(2, 0).has_value() && dyn.set(4, 1).has_value(), "dynamic set");
+  f = frequencies();
+  check(std::abs(f[0] - 0.5) < 0.01 && std::abs(f[4] - 0.5) < 0.01 && f[2] == 0,
+        "dynamic updated");
+  check(dyn.set(0, 0).has_value() && dyn.set(4, 0).has_value() &&
+            !dyn(rng).has_value(),
+        "dynamic empty");
+  check(!dyn.set(9, 1).has_value() && !dyn.set(0, -1).has_value(),
+        "dynamic errors");
+
+  // Poisson: mean and variance on both algorithms and at the switch point.
+  for (const double mean : {0.5, 4.0, 29.9, 30.0, 200.0, 1e6})
+    near(
+        moments([&] { return static_cast<double>(rng.poisson(mean).value()); }),
+        mean, mean, "poisson");
+  check(rng.poisson(0).value() == 0 && !rng.poisson(-1).has_value(),
+        "poisson edge");
+
+  // Poisson disk: bounds and minimum distance.
+  const auto points = rng.poisson_disk(50, 30, 2).value();
+  check(points.size() > 200, "disk density");
+  for (std::size_t i = 0; i < points.size(); ++i) {
+    check(points[i][0] >= 0 && points[i][0] < 50 && points[i][1] >= 0 &&
+              points[i][1] < 30,
+          "disk bounds");
+    for (std::size_t j = i + 1; j < points.size(); ++j)
+      check(std::hypot(points[i][0] - points[j][0],
+                       points[i][1] - points[j][1]) >= 2 - 1e-9,
+            "disk distance");
+  }
+  check(!rng.poisson_disk(1e9, 1e9, 1).has_value() &&
+            !rng.poisson_disk(1, 1, 0).has_value(),
+        "disk errors");
+
+  // Partial shuffle: every element is equally likely to lead.
+  std::array<int, 5> lead{};
+  for (int i = 0; i < 50'000; ++i) {
+    std::array<int, 5> v{0, 1, 2, 3, 4};
+    check(rng.partial_shuffle(v, 2) == v.begin() + 2, "partial end");
+    ++lead[static_cast<std::size_t>(v[0])];
+  }
+  check(std::ranges::all_of(lead,
+                            [](int n) { return std::abs(n - 10'000) < 500; }),
+        "partial uniform");
+  std::vector<int> few{1, 2};
+  check(rnd::partial_shuffle(few, 10) == few.end(), "partial large k");
+
   std::println("{}", failures == 0 ? "all tests passed" : "some tests failed");
   return failures == 0 ? 0 : 1;
 }

@@ -44,6 +44,9 @@
 //      }
 //
 //  Contents:
+//    * Also:          DynamicWeightedIndex, poisson, poisson_disk,
+//    partial_shuffle,
+//                     Rng::save()/load(), Uuid::timestamp().
 //    * No-heap:       string_into, hex_into, StaticAliasTable, "4d6kh3"_dice.
 //    * Noise tables:  PerlinTable (faster, period 256).
 //    * Added:         log_normal, triangular, geometric, gamma, beta, in_ball,
@@ -1260,6 +1263,19 @@ struct Uuid {
     return u;
   }
 
+  /// Creation time stored in a version 7 UUID; nullopt for other versions.
+  [[nodiscard]] constexpr std::optional<
+      std::chrono::sys_time<std::chrono::milliseconds>>
+  timestamp() const noexcept {
+    if (version() != 7)
+      return std::nullopt;
+    std::int64_t ms = 0;
+    for (std::size_t i = 0; i < 6; ++i)
+      ms = (ms << 8) | bytes[i];
+    return std::chrono::sys_time<std::chrono::milliseconds>{
+        std::chrono::milliseconds{ms}};
+  }
+
   auto operator<=>(const Uuid &) const = default;
 };
 
@@ -1580,6 +1596,86 @@ public:
 private:
   constexpr StaticAliasTable() = default;
   std::array<detail::AliasColumn, N> columns_{};
+};
+
+/// Weighted selection with weights that change: set() and a draw are O(log n).
+/// A sum tree, so repeated updates accumulate no rounding drift.
+class DynamicWeightedIndex {
+public:
+  template <std::ranges::input_range W>
+    requires std::convertible_to<std::ranges::range_reference_t<W>, double>
+  [[nodiscard]] static std::expected<DynamicWeightedIndex, Error>
+  make(W &&weights) {
+    std::vector<double> values;
+    for (auto &&w : weights)
+      values.push_back(static_cast<double>(w));
+    if (values.empty())
+      return std::unexpected{Error::empty_range};
+    DynamicWeightedIndex out;
+    out.size_ = values.size();
+    out.leaves_ = std::bit_ceil(values.size());
+    out.tree_.assign(2 * out.leaves_, 0.0);
+    for (std::size_t i = 0; i < values.size(); ++i) {
+      if (!(values[i] >= 0.0 && std::isfinite(values[i])))
+        return std::unexpected{Error::invalid_weight};
+      out.tree_[out.leaves_ + i] = values[i];
+    }
+    for (std::size_t node = out.leaves_ - 1; node > 0; --node)
+      out.tree_[node] = out.tree_[2 * node] + out.tree_[2 * node + 1];
+    if (!std::isfinite(out.total()))
+      return std::unexpected{Error::invalid_weight};
+    return out; // an all-zero table is allowed: weights may be set later
+  }
+
+  [[nodiscard]] std::size_t size() const noexcept { return size_; }
+  [[nodiscard]] double total() const noexcept { return tree_[1]; }
+  [[nodiscard]] double weight(std::size_t i) const noexcept {
+    return i < size_ ? tree_[leaves_ + i] : 0.0;
+  }
+
+  [[nodiscard]] std::expected<void, Error> set(std::size_t i,
+                                               double w) noexcept {
+    if (i >= size_)
+      return std::unexpected{Error::out_of_range};
+    if (!(w >= 0.0 && std::isfinite(w)))
+      return std::unexpected{Error::invalid_weight};
+    const double old = tree_[leaves_ + i];
+    update(i, w);
+    if (!std::isfinite(total())) {
+      update(i, old);
+      return std::unexpected{Error::invalid_weight};
+    }
+    return {};
+  }
+
+  /// Error::zero_total_weight when nothing can be drawn.
+  template <std::uniform_random_bit_generator G>
+  [[nodiscard]] std::expected<std::size_t, Error> operator()(G &g) const {
+    if (!(total() > 0.0))
+      return std::unexpected{Error::zero_total_weight};
+    double target = detail::to_unit<double>(detail::draw_u64(g)) * total();
+    std::size_t node = 1;
+    while (node < leaves_) {
+      node *= 2;
+      // Never descend into an empty subtree, whatever rounding does to
+      // `target`.
+      if (target >= tree_[node] && tree_[node + 1] > 0.0)
+        target -= tree_[node++];
+    }
+    return node - leaves_;
+  }
+
+private:
+  DynamicWeightedIndex() = default;
+  void update(std::size_t i, double w) noexcept {
+    std::size_t node = leaves_ + i;
+    tree_[node] = w;
+    for (node /= 2; node > 0; node /= 2)
+      tree_[node] = tree_[2 * node] + tree_[2 * node + 1];
+  }
+  std::vector<double> tree_;
+  std::size_t size_ = 0;
+  std::size_t leaves_ = 0;
 };
 
 // --------------------------------------------------------------------- dice --
@@ -1979,6 +2075,20 @@ public:
     return std::numeric_limits<result_type>::max();
   }
 
+  /// Entropy-keyed engines (ChaCha8) hold a secret: copying one would silently
+  /// repeat its output, so such an Rng is move-only. Write `auto& r =
+  /// rnd::secure();`.
+  static constexpr bool is_secure = requires { Engine::from_entropy(); };
+
+  Rng(const Rng &)
+    requires(!is_secure)
+  = default;
+  Rng &operator=(const Rng &)
+    requires(!is_secure)
+  = default;
+  Rng(Rng &&) = default;
+  Rng &operator=(Rng &&) = default;
+
   // ---- constructors and seeding ----
 
   /// Seeds from system entropy.
@@ -2082,6 +2192,40 @@ public:
   set_state(const auto &state)
     requires serializable_engine<Engine>
   {
+    return engine_.set_state(state);
+  }
+
+  /// The state as a hex string, for save files. Not offered for secure
+  /// generators.
+  [[nodiscard]] std::string save() const
+    requires(serializable_engine<Engine> && !is_secure)
+  {
+    auto state = engine_.get_state();
+    std::string out;
+    for_each_word(state, [&](auto &word) {
+      out += std::format("{:0{}x}", word, 2 * sizeof(word));
+    });
+    return out;
+  }
+
+  /// Restores save(). On any error the generator is left unchanged.
+  [[nodiscard]] std::expected<void, Error> load(std::string_view text)
+    requires(serializable_engine<Engine> && !is_secure)
+  {
+    typename Engine::state_type state{};
+    std::size_t at = 0;
+    bool ok = true;
+    for_each_word(state, [&](auto &word) {
+      for (std::size_t i = 0; i < 2 * sizeof(word) && ok; ++i, ++at) {
+        const int digit = at < text.size() ? detail::hex_value(text[at]) : -1;
+        ok = digit >= 0;
+        if (ok)
+          word = static_cast<std::remove_reference_t<decltype(word)>>(
+              (word << 4) | static_cast<unsigned>(digit));
+      }
+    });
+    if (!ok || at != text.size())
+      return std::unexpected{Error::parse_error};
     return engine_.set_state(state);
   }
 
@@ -2361,6 +2505,23 @@ public:
           first + i,
           first + static_cast<D>(below(static_cast<std::uint64_t>(i) + 1)));
     return first + n;
+  }
+
+  /// Shuffles only the first k positions: they become a uniform random sample
+  /// in random order, in O(k). Returns the end of that prefix.
+  template <std::ranges::random_access_range R>
+    requires std::ranges::borrowed_range<R> &&
+             std::permutable<std::ranges::iterator_t<R>>
+  constexpr std::ranges::iterator_t<R> partial_shuffle(R &&r, std::size_t k) {
+    using D = std::ranges::range_difference_t<R>;
+    const auto first = std::ranges::begin(r);
+    const D n = std::ranges::distance(r);
+    const D count = std::cmp_less(k, n) ? static_cast<D>(k) : n;
+    for (D i = 0; i < count; ++i)
+      std::ranges::iter_swap(
+          first + i,
+          first + i + static_cast<D>(below(static_cast<std::uint64_t>(n - i))));
+    return first + count;
   }
 
   /// A random permutation of 0..n-1.
@@ -2651,6 +2812,8 @@ public:
 
   /// A hex string made of byte_count random bytes (length 2 * byte_count).
   [[nodiscard]] std::string hex(std::size_t byte_count) {
+    if (byte_count > std::numeric_limits<std::size_t>::max() / 2)
+      throw std::length_error{"rnd: hex is too long"};
     return string(byte_count * 2, charset::hex_lower);
   }
 
@@ -2873,6 +3036,125 @@ public:
     }
   }
 
+  // ---- Poisson ----
+
+  /// Poisson distribution, mean in [0, 1e9]. Unlike std::poisson_distribution
+  /// the algorithm does not depend on the standard library (Knuth / Hormann's
+  /// PTRS).
+  [[nodiscard]] std::expected<std::uint64_t, Error> poisson(double mean) {
+    if (!(mean >= 0.0 && mean <= 1e9))
+      return std::unexpected{Error::out_of_range};
+    if (mean < 30.0) {
+      const double limit = std::exp(-mean);
+      std::uint64_t k = 0;
+      for (double p = unit<double>(); p > limit; p *= unit<double>())
+        ++k;
+      return k;
+    }
+    const double b = 0.931 + 2.53 * std::sqrt(mean);
+    const double a = -0.059 + 0.02483 * b;
+    const double inv_alpha = 1.1239 + 1.1328 / (b - 3.4);
+    const double v_r = 0.9277 - 3.6224 / (b - 2.0);
+    // Own ln(k!): std::lgamma writes a global variable on some systems.
+    const auto log_factorial = [](double k) {
+      if (k < 10.0) {
+        double sum = 0.0;
+        for (double i = 2.0; i <= k; i += 1.0)
+          sum += std::log(i);
+        return sum;
+      }
+      return k * std::log(k) - k + 0.5 * std::log(2.0 * std::numbers::pi * k) +
+             1.0 / (12.0 * k) - 1.0 / (360.0 * k * k * k);
+    };
+    for (;;) {
+      const double u = unit<double>() - 0.5;
+      const double v = unit<double>();
+      const double us = 0.5 - std::fabs(u);
+      const double k = std::floor((2.0 * a / us + b) * u + mean + 0.43);
+      if (us >= 0.07 && v <= v_r)
+        return static_cast<std::uint64_t>(k);
+      if (k < 0.0 || (us < 0.013 && v > us))
+        continue;
+      if (std::log(v * inv_alpha / (a / (us * us) + b)) <=
+          k * std::log(mean) - mean - log_factorial(k))
+        return static_cast<std::uint64_t>(k);
+    }
+  }
+
+  // ---- evenly spread points ----
+
+  /// Points in [0, width) x [0, height) no closer than min_distance to each
+  /// other (Bridson's Poisson-disk sampling): trees, loot, stars without
+  /// clumps. Error::out_of_range for non-positive sizes or more than 2^22 grid
+  /// cells.
+  [[nodiscard]] std::expected<std::vector<std::array<double, 2>>, Error>
+  poisson_disk(double width, double height, double min_distance) {
+    if (!positive(width) || !positive(height) || !positive(min_distance))
+      return std::unexpected{Error::out_of_range};
+    const double cell = min_distance / std::numbers::sqrt2;
+    const double columns_f = std::ceil(width / cell),
+                 rows_f = std::ceil(height / cell);
+    if (!(columns_f * rows_f <= 0x1p22))
+      return std::unexpected{Error::out_of_range};
+    const auto columns = static_cast<std::ptrdiff_t>(columns_f),
+               rows = static_cast<std::ptrdiff_t>(rows_f);
+
+    std::vector<std::array<double, 2>> points;
+    std::vector<std::size_t> grid(static_cast<std::size_t>(columns * rows)),
+        active; // grid: index + 1
+    const auto column_of = [&](double x) {
+      return std::min(static_cast<std::ptrdiff_t>(x / cell), columns - 1);
+    };
+    const auto row_of = [&](double y) {
+      return std::min(static_cast<std::ptrdiff_t>(y / cell), rows - 1);
+    };
+    const auto add = [&](double x, double y) {
+      points.push_back({x, y});
+      active.push_back(points.size() - 1);
+      grid[static_cast<std::size_t>(row_of(y) * columns + column_of(x))] =
+          points.size();
+    };
+    const auto is_free = [&](double x, double y) {
+      const std::ptrdiff_t cx = column_of(x), cy = row_of(y);
+      for (auto j = std::max<std::ptrdiff_t>(cy - 2, 0);
+           j <= std::min(cy + 2, rows - 1); ++j)
+        for (auto i = std::max<std::ptrdiff_t>(cx - 2, 0);
+             i <= std::min(cx + 2, columns - 1); ++i) {
+          const std::size_t index =
+              grid[static_cast<std::size_t>(j * columns + i)];
+          if (index == 0)
+            continue;
+          const auto &[px, py] = points[index - 1];
+          if ((px - x) * (px - x) + (py - y) * (py - y) <
+              min_distance * min_distance)
+            return false;
+        }
+      return true;
+    };
+
+    const double first_x = real(0.0, width);
+    add(first_x, real(0.0, height));
+    while (!active.empty()) {
+      const std::size_t slot = below(active.size());
+      const auto [ox, oy] = points[active[slot]];
+      bool placed = false;
+      for (int attempt = 0; attempt < 30 && !placed; ++attempt) {
+        const double radius = min_distance * std::sqrt(real(1.0, 4.0));
+        const auto [dx, dy] = on_circle<double>();
+        const double x = ox + radius * dx, y = oy + radius * dy;
+        if (x >= 0.0 && x < width && y >= 0.0 && y < height && is_free(x, y)) {
+          add(x, y);
+          placed = true;
+        }
+      }
+      if (!placed) {
+        active[slot] = active.back();
+        active.pop_back();
+      }
+    }
+    return points;
+  }
+
   // ---- dice ----
 
   /// The sum of `count` rolls of a die with `sides` faces (saturates at
@@ -2988,6 +3270,17 @@ private:
       if (std::log(u) < 0.5 * x * x + d * (1.0 - v + std::log(v)))
         return std::log(d * v) + boost;
     }
+  }
+
+  /// Calls fn for the state itself if it is one integer, else for each of its
+  /// words.
+  template <class State, class Fn>
+  static void for_each_word(State &state, Fn fn) {
+    if constexpr (std::integral<State>)
+      fn(state);
+    else
+      for (auto &word : state)
+        fn(word);
   }
 
   [[nodiscard]] static bool positive(double v) noexcept {
@@ -3305,6 +3598,20 @@ template <class I, class W>
 [[nodiscard]] auto weighted_sample(I &&items, W &&weights, std::size_t k) {
   return global().weighted_sample(std::forward<I>(items),
                                   std::forward<W>(weights), k);
+}
+
+[[nodiscard]] inline std::expected<std::uint64_t, Error> poisson(double mean) {
+  return global().poisson(mean);
+}
+[[nodiscard]] inline std::expected<std::vector<std::array<double, 2>>, Error>
+poisson_disk(double width, double height, double min_distance) {
+  return global().poisson_disk(width, height, min_distance);
+}
+template <std::ranges::random_access_range R>
+  requires std::ranges::borrowed_range<R> &&
+           std::permutable<std::ranges::iterator_t<R>>
+auto partial_shuffle(R &&r, std::size_t k) {
+  return global().partial_shuffle(std::forward<R>(r), k);
 }
 
 // ------------------------------------------------------- C++23 range adaptors
