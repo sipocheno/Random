@@ -44,6 +44,10 @@
 //      }
 //
 //  Contents:
+//    * No-heap:       string_into, hex_into, StaticAliasTable, "4d6kh3"_dice.
+//    * Noise tables:  PerlinTable (faster, period 256).
+//    * Added:         log_normal, triangular, geometric, gamma, beta, in_ball,
+//                     rotation (quaternion), weighted_sample, password.
 //    * Tools:         AliasTable, ShuffleBag, MarkovChain.
 //    * Extras:        SecureRng / secure() (ChaCha8), Perlin, simplex, fractal
 //    noise,
@@ -72,9 +76,6 @@ export module Random;
 
 import std;
 
-// -----------------------------------------------------------------------------
-//  Internal details (not exported)
-// -----------------------------------------------------------------------------
 namespace rnd::detail {
 
 using u32 = std::uint32_t;
@@ -106,6 +107,56 @@ constexpr U128 mul128(u64 a, u64 b) noexcept {
   return {p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32),
           (mid << 32) | (p0 & mask)};
 }
+
+#if __has_builtin(__builtin_shufflevector)
+typedef std::uint32_t u32x4 __attribute__((vector_size(16)));
+
+// ChaCha8 block function on four lanes at once; the same output as the scalar
+// code.
+inline void chacha8_simd(const std::array<u32, 16> &in,
+                         std::array<u32, 16> &out) noexcept {
+  const u32x4 a0 = {in[0], in[1], in[2], in[3]},
+              b0 = {in[4], in[5], in[6], in[7]};
+  const u32x4 c0 = {in[8], in[9], in[10], in[11]},
+              d0 = {in[12], in[13], in[14], in[15]};
+  u32x4 a = a0, b = b0, c = c0, d = d0;
+  const auto quarters = [&] {
+    a += b;
+    d ^= a;
+    d = (d << 16) | (d >> 16);
+    c += d;
+    b ^= c;
+    b = (b << 12) | (b >> 20);
+    a += b;
+    d ^= a;
+    d = (d << 8) | (d >> 24);
+    c += d;
+    b ^= c;
+    b = (b << 7) | (b >> 25);
+  };
+  for (int round = 0; round < 8; round += 2) {
+    quarters(); // columns
+    b = __builtin_shufflevector(b, b, 1, 2, 3, 0);
+    c = __builtin_shufflevector(c, c, 2, 3, 0, 1);
+    d = __builtin_shufflevector(d, d, 3, 0, 1, 2);
+    quarters(); // diagonals
+    b = __builtin_shufflevector(b, b, 3, 0, 1, 2);
+    c = __builtin_shufflevector(c, c, 2, 3, 0, 1);
+    d = __builtin_shufflevector(d, d, 1, 2, 3, 0);
+  }
+  a += a0;
+  b += b0;
+  c += c0;
+  d += d0;
+  for (int i = 0; i < 4; ++i) {
+    const auto at = static_cast<std::size_t>(i);
+    out[at] = a[i];
+    out[at + 4] = b[i];
+    out[at + 8] = c[i];
+    out[at + 12] = d[i];
+  }
+}
+#endif
 
 // Joins two 32-bit words into one 64-bit word.
 constexpr u64 join_u32(u32 high, u32 low) noexcept {
@@ -177,24 +228,6 @@ template <class E> constexpr E make_engine(u64 seed_value) {
   }
 }
 
-constexpr int hex_value(char c) noexcept {
-  if (c >= '0' && c <= '9')
-    return c - '0';
-  if (c >= 'a' && c <= 'f')
-    return c - 'a' + 10;
-  if (c >= 'A' && c <= 'F')
-    return c - 'A' + 10;
-  return -1;
-}
-
-// Offset of the first hex digit of UUID byte `i` in
-// "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx". Dashes follow bytes 3, 5, 7 and 9, so
-// they shift later bytes by one character each.
-constexpr std::size_t uuid_hex_offset(std::size_t i) noexcept {
-  return 2 * i + (i >= 4 ? 1u : 0u) + (i >= 6 ? 1u : 0u) + (i >= 8 ? 1u : 0u) +
-         (i >= 10 ? 1u : 0u);
-}
-
 // Seed sequence that takes its words from another generator. It lets split()
 // fill the whole state of a child engine instead of expanding a single 64-bit
 // seed.
@@ -218,113 +251,56 @@ concept word_keyed_engine =
     std::same_as<std::ranges::range_value_t<typename E::key_type>, u32> &&
     std::constructible_from<E, const typename E::key_type &>;
 
-// Open-addressing hash map (linear probing, backward-shift deletion) used by
-// DistinctStream. Key 0 marks an empty bucket: a sparse Fisher-Yates shuffle
-// only stores slots that lie ahead of the cursor, so slot 0 is never stored.
-class SlotMap {
-public:
-  // Allocates room for `count` entries at a load factor of at most 1/2.
-  void reserve(std::size_t count) {
-    if (count == 0)
-      return;
-    if (count > buckets_.max_size() / 4)
-      throw std::length_error{"rnd: reserve hint is too large"};
-    const std::size_t wanted =
-        std::bit_ceil(std::max<std::size_t>(count * 2, 16));
-    if (wanted > buckets_.size())
-      rehash(wanted);
-  }
-
-  // The value stored for `key`, or `key` itself if the slot was never
-  // displaced.
-  [[nodiscard]] u64 get(u64 key) const noexcept {
-    if (key == 0 || buckets_.empty())
-      return key;
-    const Bucket &bucket = buckets_[probe(key)];
-    return bucket.key == key ? bucket.value : key;
-  }
-
-  // `key` must not be 0.
-  void set(u64 key, u64 value) {
-    reserve(size_ + 1);
-    Bucket &bucket = buckets_[probe(key)];
-    if (bucket.key == 0)
-      ++size_;
-    bucket = {key, value};
-  }
-
-  void erase(u64 key) noexcept {
-    if (key == 0 || buckets_.empty())
-      return;
-    std::size_t hole = probe(key);
-    if (buckets_[hole].key != key)
-      return;
-    const std::size_t mask = buckets_.size() - 1;
-    for (std::size_t i = (hole + 1) & mask; buckets_[i].key != 0;
-         i = (i + 1) & mask) {
-      // Move the entry back if its probe sequence passes through the hole.
-      if (((i - home(buckets_[i].key)) & mask) >= ((i - hole) & mask)) {
-        buckets_[hole] = buckets_[i];
-        hole = i;
-      }
-    }
-    buckets_[hole] = {};
-    --size_;
-  }
-
-private:
-  struct Bucket {
-    u64 key = 0;
-    u64 value = 0;
+// Inverse CDF of the standard normal distribution for p in (0, 1): algorithm
+// AS241 (M. Wichura, 1988). The central 85 % of the range uses only + - * /.
+inline double inverse_normal_cdf(double p) noexcept {
+  const auto poly = [](double x, const std::array<double, 8> &c) {
+    double r = c[7];
+    for (std::size_t i = 7; i-- > 0;)
+      r = r * x + c[i];
+    return r;
   };
-
-  // Fibonacci hashing: the top bits of the product are well mixed.
-  [[nodiscard]] std::size_t home(u64 key) const noexcept {
-    return static_cast<std::size_t>((key * 0x9E37'79B9'7F4A'7C15ull) >> shift_);
+  const double q = p - 0.5;
+  if (std::fabs(q) <= 0.425) {
+    const double r = 0.180625 - q * q;
+    return q *
+           poly(r, {3.3871328727963666080e+0, 1.3314166789178437745e+2,
+                    1.9715909503065514427e+3, 1.3731693765509461125e+4,
+                    4.5921953931549871457e+4, 6.7265770927008700853e+4,
+                    3.3430575583588128105e+4, 2.5090809287301226727e+3}) /
+           poly(r, {1.0, 4.2313330701600911252e+1, 6.8718700749205790830e+2,
+                    5.3941960214247511077e+3, 2.1213794301586595867e+4,
+                    3.9307895800092710610e+4, 2.8729085735721942674e+4,
+                    5.2264952788528545610e+3});
   }
-
-  // The bucket holding `key`, or the empty bucket where it belongs.
-  [[nodiscard]] std::size_t probe(u64 key) const noexcept {
-    const std::size_t mask = buckets_.size() - 1;
-    std::size_t i = home(key);
-    while (buckets_[i].key != 0 && buckets_[i].key != key)
-      i = (i + 1) & mask;
-    return i;
+  double r = std::sqrt(-std::log(q < 0.0 ? p : 1.0 - p));
+  double x = 0.0;
+  if (r <= 5.0) {
+    r -= 1.6;
+    x = poly(r, {1.42343711074968357734e+0, 4.63033784615654529590e+0,
+                 5.76949722146069140550e+0, 3.64784832476320460504e+0,
+                 1.27045825245236838258e+0, 2.41780725177450611770e-1,
+                 2.27238449892691845833e-2, 7.74545014278341407640e-4}) /
+        poly(r, {1.0, 2.05319162663775882187e+0, 1.67638483018380384940e+0,
+                 6.89767334985100004550e-1, 1.48103976427480074590e-1,
+                 1.51986665636164571966e-2, 5.47593808499534494600e-4,
+                 1.05075007164441684324e-9});
+  } else {
+    r -= 5.0;
+    x = poly(r, {6.65790464350110377720e+0, 5.46378491116411436990e+0,
+                 1.78482653991729133580e+0, 2.96560571828504891230e-1,
+                 2.65321895265761230930e-2, 1.24266094738807843860e-3,
+                 2.71155556874348757815e-5, 2.01033439929228813265e-7}) /
+        poly(r, {1.0, 5.99832206555887937690e-1, 1.36929880922735805310e-1,
+                 1.48753612908506148525e-2, 7.86869131145613259100e-4,
+                 1.84631831751005468180e-5, 1.42151175831644588870e-7,
+                 2.04426310338993978564e-15});
   }
-
-  void rehash(std::size_t capacity) {
-    std::vector<Bucket> old(capacity);
-    old.swap(buckets_);
-    shift_ = 64 - std::countr_zero(capacity);
-    for (const Bucket &bucket : old)
-      if (bucket.key != 0)
-        buckets_[probe(bucket.key)] = bucket;
-  }
-
-  std::vector<Bucket> buckets_;
-  std::size_t size_ = 0;
-  int shift_ = 64;
-};
-
-// Process-wide seed shared by all thread-local generators (see
-// seed_all_threads).
-struct SharedSeed {
-  std::mutex mutex;
-  u64 master = 0;            // guarded by mutex
-  u64 next_stream = 0;       // guarded by mutex
-  std::atomic<u64> epoch{0}; // 0 means seed_all_threads was never called
-};
-
-inline SharedSeed &shared_seed() noexcept {
-  static SharedSeed shared;
-  return shared;
+  return q < 0.0 ? -x : x;
 }
 
 } // namespace rnd::detail
 
-// -----------------------------------------------------------------------------
-//  Public API, part 1: concepts and errors
-// -----------------------------------------------------------------------------
 export namespace rnd {
 
 // ----------------------------------------------------------------- concepts --
@@ -415,9 +391,6 @@ summarize_weights(W &&weights) {
 
 } // namespace rnd::detail
 
-// -----------------------------------------------------------------------------
-//  Public API, part 2
-// -----------------------------------------------------------------------------
 export namespace rnd {
 
 // ----------------------------------------------------------------- alphabets
@@ -433,9 +406,22 @@ inline constexpr std::string_view alnum =
     "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
 inline constexpr std::string_view hex_lower = "0123456789abcdef";
 inline constexpr std::string_view hex_upper = "0123456789ABCDEF";
+inline constexpr std::string_view symbols = "!#$%&()*+,-./:;<=>?@[]^_{|}~";
 inline constexpr std::string_view base64url =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 } // namespace charset
+
+} // namespace rnd
+
+/// std::format("{}", rnd::Error::empty_range)
+template <>
+struct std::formatter<rnd::Error> : std::formatter<std::string_view> {
+  template <class Context> auto format(rnd::Error e, Context &ctx) const {
+    return std::formatter<std::string_view>::format(rnd::message(e), ctx);
+  }
+};
+
+export namespace rnd {
 
 // ------------------------------------------------------------------ engines --
 
@@ -753,6 +739,12 @@ private:
         static_cast<std::uint32_t>(counter >> 32),
         0u,
         0u};
+#if __has_builtin(__builtin_shufflevector)
+    if !consteval {
+      detail::chacha8_simd(input, block_);
+      return;
+    }
+#endif
     auto x = input;
     const auto quarter = [&x](std::size_t a, std::size_t b, std::size_t c,
                               std::size_t d) {
@@ -819,6 +811,8 @@ stream_seed(std::uint64_t master, std::uint64_t index) noexcept {
 }
 
 /// Non-deterministic seed: random_device + time + thread + counter.
+/// NOT for secrets: without random_device it silently falls back to guessable
+/// values.
 [[nodiscard]] inline std::uint64_t entropy_seed() {
   static std::atomic<std::uint64_t> counter{0};
   std::uint64_t mix = 0;
@@ -839,8 +833,6 @@ stream_seed(std::uint64_t master, std::uint64_t index) noexcept {
   return SplitMix64{mix}();
 }
 
-// -------------------------------------------------------------------- noise --
-
 } // namespace rnd
 
 namespace rnd::detail {
@@ -858,29 +850,19 @@ template <std::floating_point F> constexpr bool noise_domain(F v) noexcept {
   return v > -limit && v < limit;
 }
 
-// Dot product of the lattice point's pseudo-random unit gradient with the
-// offset.
+// Dot product of one of 8 unit gradients with the offset.
 template <std::floating_point F>
-constexpr F gradient_dot(u64 seed, std::int64_t cx, std::int64_t cy, F dx,
-                         F dy) noexcept {
+constexpr F grad2(std::size_t index, F dx, F dy) noexcept {
   constexpr F d = std::numbers::sqrt2_v<F> / 2;
   constexpr std::array<std::array<F, 2>, 8> gradients{
       {{1, 0}, {-1, 0}, {0, 1}, {0, -1}, {d, d}, {-d, d}, {d, -d}, {-d, -d}}};
-  const u64 h = rnd::stream_seed(rnd::stream_seed(seed, static_cast<u64>(cx)),
-                                 static_cast<u64>(cy));
-  const auto &g = gradients[static_cast<std::size_t>(h >> 61)];
+  const auto &g = gradients[index];
   return g[0] * dx + g[1] * dy;
 }
 
-// The 3D version uses the 12 cube-edge directions.
+// The 3D version uses the 12 cube-edge directions; index is 0..11.
 template <std::floating_point F>
-constexpr F gradient_dot(u64 seed, std::int64_t cx, std::int64_t cy,
-                         std::int64_t cz, F dx, F dy, F dz) noexcept {
-  const u64 h = rnd::stream_seed(
-      rnd::stream_seed(rnd::stream_seed(seed, static_cast<u64>(cx)),
-                       static_cast<u64>(cy)),
-      static_cast<u64>(cz));
-  const u64 index = ((h >> 32) * 12) >> 32; // 0..11
+constexpr F grad3(std::size_t index, F dx, F dy, F dz) noexcept {
   const F a = (index & 1u) != 0 ? F{-1} : F{1};
   const F b = (index & 2u) != 0 ? F{-1} : F{1};
   switch (index >> 2) {
@@ -893,18 +875,38 @@ constexpr F gradient_dot(u64 seed, std::int64_t cx, std::int64_t cy,
   }
 }
 
+// Gradient chosen by hashing the lattice point.
+template <std::floating_point F>
+constexpr F gradient_dot(u64 seed, std::int64_t cx, std::int64_t cy, F dx,
+                         F dy) noexcept {
+  const u64 h = rnd::stream_seed(rnd::stream_seed(seed, static_cast<u64>(cx)),
+                                 static_cast<u64>(cy));
+  return grad2(static_cast<std::size_t>(h >> 61), dx, dy);
+}
+
+template <std::floating_point F>
+constexpr F gradient_dot(u64 seed, std::int64_t cx, std::int64_t cy,
+                         std::int64_t cz, F dx, F dy, F dz) noexcept {
+  const u64 h = rnd::stream_seed(
+      rnd::stream_seed(rnd::stream_seed(seed, static_cast<u64>(cx)),
+                       static_cast<u64>(cy)),
+      static_cast<u64>(cz));
+  return grad3(static_cast<std::size_t>(((h >> 32) * 12) >> 32), dx, dy, dz);
+}
+
 } // namespace rnd::detail
 
 export namespace rnd {
 
 /// 2D Perlin gradient noise in [-1, 1]; a pure function of (x, y, seed).
-/// It is 0 at integer points. Returns 0 for NaN or |coordinate| >= 2^52.
+/// It is 0 at integer points. A NaN coordinate gives NaN; |coordinate| >= 2^52
+/// gives 0.
 struct PerlinNoiseFn {
   template <std::floating_point F = double>
   [[nodiscard]] constexpr F operator()(F x, F y,
                                        std::uint64_t seed = 0) const noexcept {
     if (!detail::noise_domain(x) || !detail::noise_domain(y))
-      return F{0};
+      return (x != x || y != y) ? std::numeric_limits<F>::quiet_NaN() : F{0};
     const std::int64_t x0 = detail::floor_int(x), y0 = detail::floor_int(y);
     const F fx = x - static_cast<F>(x0), fy = y - static_cast<F>(y0);
 
@@ -933,7 +935,7 @@ struct SimplexNoiseFn {
   [[nodiscard]] constexpr F operator()(F x, F y,
                                        std::uint64_t seed = 0) const noexcept {
     if (!detail::noise_domain(x) || !detail::noise_domain(y))
-      return F{0};
+      return (x != x || y != y) ? std::numeric_limits<F>::quiet_NaN() : F{0};
     constexpr F skew =
         static_cast<F>(0.366025403784438647L); // (sqrt(3) - 1) / 2
     constexpr F unskew =
@@ -973,7 +975,8 @@ struct PerlinNoise3Fn {
                                        std::uint64_t seed = 0) const noexcept {
     if (!detail::noise_domain(x) || !detail::noise_domain(y) ||
         !detail::noise_domain(z))
-      return F{0};
+      return (x != x || y != y || z != z) ? std::numeric_limits<F>::quiet_NaN()
+                                          : F{0};
     const std::int64_t x0 = detail::floor_int(x), y0 = detail::floor_int(y),
                        z0 = detail::floor_int(z);
     const F fx = x - static_cast<F>(x0), fy = y - static_cast<F>(y0),
@@ -1008,7 +1011,8 @@ struct SimplexNoise3Fn {
                                        std::uint64_t seed = 0) const noexcept {
     if (!detail::noise_domain(x) || !detail::noise_domain(y) ||
         !detail::noise_domain(z))
-      return F{0};
+      return (x != x || y != y || z != z) ? std::numeric_limits<F>::quiet_NaN()
+                                          : F{0};
     constexpr F skew = F{1} / F{3};
     constexpr F unskew = F{1} / F{6};
 
@@ -1049,6 +1053,79 @@ struct SimplexNoise3Fn {
   }
 };
 inline constexpr SimplexNoise3Fn simplex_noise_3d{};
+
+/// Perlin noise with a permutation table: faster than perlin_noise_2d/3d for
+/// large textures and chunks. Tiles with period 256 on every axis. Its values
+/// differ from the hashing functions. NaN and huge coordinates behave as there.
+class PerlinTable {
+public:
+  constexpr explicit PerlinTable(std::uint64_t seed = 0) noexcept {
+    for (std::size_t i = 0; i < 256; ++i)
+      perm_[i] = static_cast<std::uint8_t>(i);
+    SplitMix64 mixer{seed};
+    for (std::size_t i = 255; i > 0; --i)
+      std::swap(perm_[i],
+                perm_[static_cast<std::size_t>(detail::bounded(mixer, i + 1))]);
+    for (std::size_t i = 0; i < 256; ++i)
+      perm_[256 + i] = perm_[i];
+  }
+
+  template <std::floating_point F = double>
+  [[nodiscard]] constexpr F noise_2d(F x, F y) const noexcept {
+    if (!detail::noise_domain(x) || !detail::noise_domain(y))
+      return (x != x || y != y) ? std::numeric_limits<F>::quiet_NaN() : F{0};
+    const std::int64_t x0 = detail::floor_int(x), y0 = detail::floor_int(y);
+    const F fx = x - static_cast<F>(x0), fy = y - static_cast<F>(y0);
+    const std::size_t xi = cell(x0), yi = cell(y0);
+    const auto corner = [&](std::size_t i, std::size_t j) {
+      return detail::grad2(perm_[perm_[xi + i] + yi + j] & 7u,
+                           fx - static_cast<F>(i), fy - static_cast<F>(j));
+    };
+    const F u = fade(fx);
+    const F bottom = mix(corner(0, 0), corner(1, 0), u);
+    const F top = mix(corner(0, 1), corner(1, 1), u);
+    return std::clamp(mix(bottom, top, fade(fy)) * std::numbers::sqrt2_v<F>,
+                      F{-1}, F{1});
+  }
+
+  template <std::floating_point F = double>
+  [[nodiscard]] constexpr F noise_3d(F x, F y, F z) const noexcept {
+    if (!detail::noise_domain(x) || !detail::noise_domain(y) ||
+        !detail::noise_domain(z))
+      return (x != x || y != y || z != z) ? std::numeric_limits<F>::quiet_NaN()
+                                          : F{0};
+    const std::int64_t x0 = detail::floor_int(x), y0 = detail::floor_int(y),
+                       z0 = detail::floor_int(z);
+    const F fx = x - static_cast<F>(x0), fy = y - static_cast<F>(y0),
+            fz = z - static_cast<F>(z0);
+    const std::size_t xi = cell(x0), yi = cell(y0), zi = cell(z0);
+    const auto corner = [&](std::size_t i, std::size_t j, std::size_t k) {
+      const std::size_t h = perm_[perm_[perm_[xi + i] + yi + j] + zi + k];
+      return detail::grad3(h % 12, fx - static_cast<F>(i),
+                           fy - static_cast<F>(j), fz - static_cast<F>(k));
+    };
+    const F u = fade(fx), v = fade(fy);
+    const F front = mix(mix(corner(0, 0, 0), corner(1, 0, 0), u),
+                        mix(corner(0, 1, 0), corner(1, 1, 0), u), v);
+    const F back = mix(mix(corner(0, 0, 1), corner(1, 0, 1), u),
+                       mix(corner(0, 1, 1), corner(1, 1, 1), u), v);
+    return std::clamp(mix(front, back, fade(fz)) * static_cast<F>(0.964L),
+                      F{-1}, F{1});
+  }
+
+private:
+  static constexpr std::size_t cell(std::int64_t v) noexcept {
+    return static_cast<std::size_t>(static_cast<std::uint64_t>(v) & 255u);
+  }
+  template <class F> static constexpr F fade(F t) noexcept {
+    return t * t * t * (t * (t * F{6} - F{15}) + F{10});
+  }
+  template <class F> static constexpr F mix(F a, F b, F t) noexcept {
+    return a + (b - a) * t;
+  }
+
+  std::array<std::uint8_t, 512> perm_{};
+};
 
 /// Fractal 3D noise over any base noise(x, y, z, seed).
 /// The functor is not copied, so a stateful one keeps its changes.
@@ -1102,6 +1179,32 @@ fractal_noise_2d(F x, F y, std::uint64_t seed = 0, unsigned octaves = 4,
   return fractal_noise_2d(x, y, perlin_noise_2d, seed, octaves, persistence,
                           lacunarity);
 }
+
+} // namespace rnd
+
+namespace rnd::detail {
+
+constexpr int hex_value(char c) noexcept {
+  if (c >= '0' && c <= '9')
+    return c - '0';
+  if (c >= 'a' && c <= 'f')
+    return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F')
+    return c - 'A' + 10;
+  return -1;
+}
+
+// Offset of the first hex digit of UUID byte `i` in
+// "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx". Dashes follow bytes 3, 5, 7 and 9, so
+// they shift later bytes by one character each.
+constexpr std::size_t uuid_hex_offset(std::size_t i) noexcept {
+  return 2 * i + (i >= 4 ? 1u : 0u) + (i >= 6 ? 1u : 0u) + (i >= 8 ? 1u : 0u) +
+         (i >= 10 ? 1u : 0u);
+}
+
+} // namespace rnd::detail
+
+export namespace rnd {
 
 // --------------------------------------------------------------------- UUID --
 
@@ -1234,8 +1337,59 @@ private:
   bool started_ = false;
 };
 
-// ------------------------------------------------------------ weighted choice
-// --
+} // namespace rnd
+
+/// std::format("{}", uuid). Optional flags come first: X - uppercase, B -
+/// braces. The usual string options may follow them: "{:X}", "{:XB}", "{:B>40}"
+/// (B is a fill here).
+template <>
+struct std::formatter<rnd::Uuid> : std::formatter<std::string_view> {
+  bool uppercase = false;
+  bool braces = false;
+
+  constexpr auto parse(std::format_parse_context &ctx) {
+    auto it = ctx.begin();
+    // A letter followed by an alignment character is a fill character, not a
+    // flag.
+    const auto is_flag = [&](char c) {
+      if (it == ctx.end() || *it != c)
+        return false;
+      const auto next = it + 1;
+      return next == ctx.end() ||
+             (*next != '<' && *next != '>' && *next != '^');
+    };
+    for (;; ++it) {
+      if (is_flag('X'))
+        uppercase = true;
+      else if (is_flag('B'))
+        braces = true;
+      else
+        break;
+    }
+    ctx.advance_to(it);
+    return std::formatter<std::string_view>::parse(ctx);
+  }
+
+  template <class Context> auto format(const rnd::Uuid &u, Context &ctx) const {
+    std::array<char, 38> text{};
+    text.front() = '{';
+    text.back() = '}';
+    u.write(std::span{text}.subspan<1, 36>(), uppercase);
+    const std::string_view full{text.data(), text.size()};
+    return std::formatter<std::string_view>::format(
+        braces ? full : full.substr(1, 36), ctx);
+  }
+};
+
+/// std::unordered_map<rnd::Uuid, T>
+template <> struct std::hash<rnd::Uuid> {
+  std::size_t operator()(const rnd::Uuid &u) const noexcept {
+    const auto w = std::bit_cast<std::array<std::uint64_t, 2>>(u.bytes);
+    return static_cast<std::size_t>(w[0] ^ (w[1] * 0x9E37'79B9'7F4A'7C15ull));
+  }
+};
+
+export namespace rnd {
 
 /// Precomputed cumulative weights: O(n) construction, O(log n) selection.
 /// Use it when many draws are made from the same weights; for a single draw
@@ -1288,6 +1442,62 @@ private:
   std::vector<double> cumulative_;
 };
 
+} // namespace rnd
+
+namespace rnd::detail {
+
+struct AliasColumn {
+  double probability;
+  std::size_t alias;
+};
+
+// Vose's method. `scaled` holds weights with mean 1; `work` is scratch of the
+// same size, used as two stacks (small from the front, large from the back).
+constexpr void build_alias(std::span<double> scaled,
+                           std::span<std::size_t> work,
+                           std::span<AliasColumn> columns,
+                           std::size_t heaviest) noexcept {
+  const std::size_t n = scaled.size();
+  std::size_t small = 0, large = n;
+  for (std::size_t i = 0; i < n; ++i) {
+    columns[i] = {1.0, i};
+    if (scaled[i] < 1.0)
+      work[small++] = i;
+    else
+      work[--large] = i;
+  }
+  while (small != 0 && large != n) {
+    const std::size_t less = work[--small];
+    const std::size_t more = work[large];
+    columns[less] = {scaled[less], more};
+    scaled[more] -= 1.0 - scaled[less];
+    if (scaled[more] < 1.0) {
+      ++large;
+      work[small++] = more;
+    }
+  }
+  // Rounding leftovers keep probability 1, but a zero weight must never be
+  // drawn.
+  for (std::size_t k = 0; k < small; ++k)
+    if (scaled[work[k]] <= 0.0)
+      columns[work[k]] = {0.0, heaviest};
+}
+
+template <std::uniform_random_bit_generator G>
+constexpr std::size_t draw_alias(G &g, std::span<const AliasColumn> columns) {
+  // One draw: the high half of x * n is the column, the low half is the
+  // fraction. The bias is at most n / 2^64.
+  const auto product = mul128(draw_u64(g), columns.size());
+  const auto i = static_cast<std::size_t>(product.hi);
+  return to_unit<double>(product.lo) < columns[i].probability
+             ? i
+             : columns[i].alias;
+}
+
+} // namespace rnd::detail
+
+export namespace rnd {
+
 /// Vose's alias method: O(n) construction, O(1) selection.
 /// Prefer it to WeightedIndex when one table serves a very large number of
 /// draws.
@@ -1306,31 +1516,11 @@ public:
     const std::size_t n = scaled.size();
     const auto heaviest = static_cast<std::size_t>(
         std::ranges::max_element(scaled) - scaled.begin());
-    std::vector<std::size_t> small, large;
-    for (std::size_t i = 0; i < n; ++i) {
-      scaled[i] = scaled[i] / summary->total * static_cast<double>(n);
-      (scaled[i] < 1.0 ? small : large).push_back(i);
-    }
-
-    std::vector<Column> columns(n);
-    for (std::size_t i = 0; i < n; ++i)
-      columns[i] = {1.0, i};
-    while (!small.empty() && !large.empty()) {
-      const std::size_t less = small.back();
-      const std::size_t more = large.back();
-      small.pop_back();
-      columns[less] = {scaled[less], more};
-      scaled[more] -= 1.0 - scaled[less];
-      if (scaled[more] < 1.0) {
-        large.pop_back();
-        small.push_back(more);
-      }
-    }
-    // Rounding leftovers keep probability 1, but a zero weight must never be
-    // drawn.
-    for (const std::size_t i : small)
-      if (scaled[i] <= 0.0)
-        columns[i] = {0.0, heaviest};
+    for (double &x : scaled)
+      x = x / summary->total * static_cast<double>(n);
+    std::vector<std::size_t> work(n);
+    std::vector<detail::AliasColumn> columns(n);
+    detail::build_alias(scaled, work, columns, heaviest);
     return AliasTable{std::move(columns)};
   }
 
@@ -1338,25 +1528,279 @@ public:
 
   template <std::uniform_random_bit_generator G>
   [[nodiscard]] std::size_t operator()(G &g) const {
-    // One draw: the high half of x * n is the column, the low half is the
-    // fraction. The bias is at most n / 2^64.
-    const auto product = detail::mul128(detail::draw_u64(g), columns_.size());
-    const auto i = static_cast<std::size_t>(product.hi);
-    const Column &column = columns_[i];
-    return detail::to_unit<double>(product.lo) < column.probability
-               ? i
-               : column.alias;
+    return detail::draw_alias(g, columns_);
   }
 
 private:
-  struct Column {
-    double probability;
-    std::size_t alias;
-  };
-  explicit AliasTable(std::vector<Column> columns) noexcept
+  explicit AliasTable(std::vector<detail::AliasColumn> columns) noexcept
       : columns_{std::move(columns)} {}
-  std::vector<Column> columns_;
+  std::vector<detail::AliasColumn> columns_;
 };
+
+/// AliasTable of a fixed size: no heap, usable at compile time.
+///     constexpr auto loot = rnd::StaticAliasTable<3>::make({70, 25,
+///     5}).value();
+template <std::size_t N>
+  requires(N > 0)
+class StaticAliasTable {
+public:
+  [[nodiscard]] static constexpr std::expected<StaticAliasTable, Error>
+  make(const std::array<double, N> &weights) {
+    double total = 0.0;
+    std::size_t heaviest = 0;
+    for (std::size_t i = 0; i < N; ++i) {
+      // Written without std::isfinite, which is not constexpr everywhere yet.
+      if (!(weights[i] >= 0.0 &&
+            weights[i] <= std::numeric_limits<double>::max()))
+        return std::unexpected{Error::invalid_weight};
+      if (weights[i] > std::numeric_limits<double>::max() - total)
+        return std::unexpected{Error::invalid_weight};
+      total += weights[i];
+      if (weights[i] > weights[heaviest])
+        heaviest = i;
+    }
+    if (total <= 0.0)
+      return std::unexpected{Error::zero_total_weight};
+    std::array<double, N> scaled{};
+    for (std::size_t i = 0; i < N; ++i)
+      scaled[i] = weights[i] / total * static_cast<double>(N);
+    std::array<std::size_t, N> work{};
+    StaticAliasTable table;
+    detail::build_alias(scaled, work, table.columns_, heaviest);
+    return table;
+  }
+
+  [[nodiscard]] static constexpr std::size_t size() noexcept { return N; }
+
+  template <std::uniform_random_bit_generator G>
+  [[nodiscard]] constexpr std::size_t operator()(G &g) const {
+    return detail::draw_alias(g, columns_);
+  }
+
+private:
+  constexpr StaticAliasTable() = default;
+  std::array<detail::AliasColumn, N> columns_{};
+};
+
+// --------------------------------------------------------------------- dice --
+
+/// A validated dice expression "[N]dM[!][(kh|kl)[K]][(+|-)X]". Only parse() and
+/// the _dice literal create one, so rolling it cannot fail.
+class DiceSpec {
+public:
+  [[nodiscard]] static constexpr std::expected<DiceSpec, Error>
+  parse(std::string_view text) {
+    std::size_t p = 0;
+    const auto skip_ws = [&] {
+      while (p != text.size() && (text[p] == ' ' || text[p] == '\t'))
+        ++p;
+    };
+    // Consumes `c` (case-insensitive for letters) if it is next.
+    const auto eat = [&](char c) {
+      skip_ws();
+      const bool letter = c >= 'a' && c <= 'z';
+      if (p == text.size() ||
+          (text[p] != c && !(letter && text[p] == c - 'a' + 'A')))
+        return false;
+      ++p;
+      return true;
+    };
+    const auto digit_next = [&] {
+      skip_ws();
+      return p != text.size() && text[p] >= '0' && text[p] <= '9';
+    };
+    const auto read = [&](std::uint32_t &out) -> std::expected<void, Error> {
+      if (!digit_next())
+        return std::unexpected{Error::parse_error};
+      std::uint64_t value = 0;
+      while (p != text.size() && text[p] >= '0' && text[p] <= '9') {
+        value = value * 10 + static_cast<std::uint64_t>(text[p++] - '0');
+        if (value > std::numeric_limits<std::uint32_t>::max())
+          return std::unexpected{Error::out_of_range};
+      }
+      out = static_cast<std::uint32_t>(value);
+      return {};
+    };
+
+    DiceSpec d;
+    if (digit_next()) {
+      if (const auto r = read(d.count_); !r)
+        return std::unexpected{r.error()};
+    }
+    if (!eat('d'))
+      return std::unexpected{Error::parse_error};
+    if (const auto r = read(d.sides_); !r)
+      return std::unexpected{r.error()};
+
+    d.exploding_ = eat('!');
+
+    const bool keeping = eat('k');
+    if (keeping) {
+      d.highest_ = eat('h');
+      if (!d.highest_ && !eat('l'))
+        return std::unexpected{Error::parse_error};
+      d.keep_ = 1;
+      if (digit_next()) {
+        if (const auto r = read(d.keep_); !r)
+          return std::unexpected{r.error()};
+      }
+    }
+
+    skip_ws();
+    if (p != text.size()) {
+      const char sign = text[p++];
+      if (sign != '+' && sign != '-')
+        return std::unexpected{Error::parse_error};
+      std::uint32_t amount = 0;
+      if (const auto r = read(amount); !r)
+        return std::unexpected{r.error()};
+      d.modifier_ = sign == '-' ? -std::int64_t{amount} : std::int64_t{amount};
+      skip_ws();
+      if (p != text.size())
+        return std::unexpected{Error::parse_error};
+    }
+    if (d.count_ == 0 || d.sides_ == 0 || d.count_ > 1'000'000)
+      return std::unexpected{Error::out_of_range};
+    if (d.exploding_ && d.sides_ == 1)
+      return std::unexpected{Error::out_of_range};
+    if (keeping && (d.keep_ == 0 || d.keep_ > d.count_))
+      return std::unexpected{Error::out_of_range};
+    return d;
+  }
+
+  [[nodiscard]] constexpr std::uint32_t count() const noexcept {
+    return count_;
+  }
+  [[nodiscard]] constexpr std::uint32_t sides() const noexcept {
+    return sides_;
+  }
+  [[nodiscard]] constexpr std::uint32_t keep() const noexcept {
+    return keep_;
+  } ///< 0: keep all
+  [[nodiscard]] constexpr bool keep_highest() const noexcept {
+    return highest_;
+  }
+  [[nodiscard]] constexpr bool exploding() const noexcept { return exploding_; }
+  [[nodiscard]] constexpr std::int64_t modifier() const noexcept {
+    return modifier_;
+  }
+
+private:
+  constexpr DiceSpec() = default;
+  std::int64_t modifier_ = 0;
+  std::uint32_t count_ = 1;
+  std::uint32_t sides_ = 0;
+  std::uint32_t keep_ = 0;
+  bool highest_ = true;
+  bool exploding_ = false;
+};
+
+/// "4d6kh3+2"_dice is parsed at compile time; a typo is a compilation error.
+inline namespace literals {
+[[nodiscard]] consteval DiceSpec operator""_dice(const char *text,
+                                                 std::size_t length) {
+  const auto result = DiceSpec::parse(std::string_view{text, length});
+  if (!result)
+    throw "invalid dice literal";
+  return *result;
+}
+} // namespace literals
+
+} // namespace rnd
+
+namespace rnd::detail {
+
+// Open-addressing hash map (linear probing, backward-shift deletion) used by
+// DistinctStream. Key 0 marks an empty bucket: a sparse Fisher-Yates shuffle
+// only stores slots that lie ahead of the cursor, so slot 0 is never stored.
+class SlotMap {
+public:
+  // Allocates room for `count` entries at a load factor of at most 1/2.
+  void reserve(std::size_t count) {
+    if (count == 0)
+      return;
+    if (count > buckets_.max_size() / 4)
+      throw std::length_error{"rnd: reserve hint is too large"};
+    const std::size_t wanted =
+        std::bit_ceil(std::max<std::size_t>(count * 2, 16));
+    if (wanted > buckets_.size())
+      rehash(wanted);
+  }
+
+  // The value stored for `key`, or `key` itself if the slot was never
+  // displaced.
+  [[nodiscard]] u64 get(u64 key) const noexcept {
+    if (key == 0 || buckets_.empty())
+      return key;
+    const Bucket &bucket = buckets_[probe(key)];
+    return bucket.key == key ? bucket.value : key;
+  }
+
+  // `key` must not be 0.
+  void set(u64 key, u64 value) {
+    reserve(size_ + 1);
+    Bucket &bucket = buckets_[probe(key)];
+    if (bucket.key == 0)
+      ++size_;
+    bucket = {key, value};
+  }
+
+  void erase(u64 key) noexcept {
+    if (key == 0 || buckets_.empty())
+      return;
+    std::size_t hole = probe(key);
+    if (buckets_[hole].key != key)
+      return;
+    const std::size_t mask = buckets_.size() - 1;
+    for (std::size_t i = (hole + 1) & mask; buckets_[i].key != 0;
+         i = (i + 1) & mask) {
+      // Move the entry back if its probe sequence passes through the hole.
+      if (((i - home(buckets_[i].key)) & mask) >= ((i - hole) & mask)) {
+        buckets_[hole] = buckets_[i];
+        hole = i;
+      }
+    }
+    buckets_[hole] = {};
+    --size_;
+  }
+
+private:
+  struct Bucket {
+    u64 key = 0;
+    u64 value = 0;
+  };
+
+  // Fibonacci hashing: the top bits of the product are well mixed.
+  [[nodiscard]] std::size_t home(u64 key) const noexcept {
+    return static_cast<std::size_t>((key * 0x9E37'79B9'7F4A'7C15ull) >> shift_);
+  }
+
+  // The bucket holding `key`, or the empty bucket where it belongs.
+  [[nodiscard]] std::size_t probe(u64 key) const noexcept {
+    const std::size_t mask = buckets_.size() - 1;
+    std::size_t i = home(key);
+    while (buckets_[i].key != 0 && buckets_[i].key != key)
+      i = (i + 1) & mask;
+    return i;
+  }
+
+  void rehash(std::size_t capacity) {
+    std::vector<Bucket> old(capacity);
+    old.swap(buckets_);
+    shift_ = 64 - std::countr_zero(capacity);
+    for (const Bucket &bucket : old)
+      if (bucket.key != 0)
+        buckets_[probe(bucket.key)] = bucket;
+  }
+
+  std::vector<Bucket> buckets_;
+  std::size_t size_ = 0;
+  int shift_ = 64;
+};
+
+} // namespace rnd::detail
+
+export namespace rnd {
 
 // ------------------------------------------------------- lazy value streams --
 
@@ -1444,22 +1888,16 @@ template <class G, class F> struct RealStream {
   }
 };
 
-/// Infinite stream of normal values. Draws them in pairs and buffers the second
-/// one in the stream itself, so the Rng state stays the only state of the Rng.
+/// Infinite stream of rng.normal(mean, stddev); one engine draw per value.
 template <class G, class F> struct NormalStream {
   using value_type = F;
   G *rng = nullptr;
   F mean{};
   F stddev{};
-  std::optional<F> spare{};
   std::optional<F> next() {
     if (!rng)
       return std::nullopt;
-    if (spare)
-      return std::exchange(spare, std::nullopt);
-    const auto [first, second] = rng->template normal_pair<F>(mean, stddev);
-    spare = second;
-    return first;
+    return rng->template normal<F>(mean, stddev);
   }
 };
 
@@ -1520,6 +1958,10 @@ private:
   bool done_ = true;
   detail::SlotMap displaced_{};
 };
+
+} // namespace rnd
+
+export namespace rnd {
 
 // ---------------------------------------------------------------------- Rng --
 
@@ -1727,38 +2169,30 @@ public:
     return result;
   }
 
-  /// Normal distribution (Box-Muller). Keeps no hidden state; for many values
-  /// use normal_pair(), fill_normals() or normals(), which use both Box-Muller
-  /// outputs.
+  /// Normal distribution by inversion (AS241). Every value consumes exactly one
+  /// next_u64(), so normal(), normal_pair(), fill_normals() and normals()
+  /// produce the same sequence from the same state. Computed in double
+  /// precision.
   template <std::floating_point F = double>
   [[nodiscard]] F normal(F mean = 0, F stddev = 1) {
-    const auto [radius, angle] = box_muller<F>();
-    return mean + stddev * radius * std::cos(angle);
+    // The midpoint of one of 2^52 cells: strictly inside (0, 1).
+    const double p = (static_cast<double>(next_u64() >> 12) + 0.5) * 0x1p-52;
+    return mean + stddev * static_cast<F>(detail::inverse_normal_cdf(p));
   }
 
-  /// Two independent normal values for the price of one logarithm and square
-  /// root. The first one equals what normal() would return from the same state.
+  /// The same as two calls of normal().
   template <std::floating_point F = double>
   [[nodiscard]] std::array<F, 2> normal_pair(F mean = 0, F stddev = 1) {
-    const auto [radius, angle] = box_muller<F>();
-    return {mean + stddev * radius * std::cos(angle),
-            mean + stddev * radius * std::sin(angle)};
+    const F first = normal<F>(mean, stddev);
+    return {first, normal<F>(mean, stddev)};
   }
 
   /// Fills an existing buffer with normal values; no allocation.
   template <std::floating_point F, std::ranges::output_range<F> R>
     requires std::same_as<std::ranges::range_value_t<R>, F>
   void fill_normals(R &&out, F mean, F stddev) {
-    auto it = std::ranges::begin(out);
-    const auto last = std::ranges::end(out);
-    while (it != last) {
-      const auto [first, second] = normal_pair<F>(mean, stddev);
-      *it = first;
-      if (++it == last)
-        break;
-      *it = second;
-      ++it;
-    }
+    for (auto &&x : out)
+      x = normal<F>(mean, stddev);
   }
 
   /// Exponential distribution with parameter lambda.
@@ -2162,17 +2596,17 @@ public:
     return out;
   }
 
-  /// A string of characters from the alphabet (default [0-9a-zA-Z]). Empty for
-  /// an empty alphabet.
-  [[nodiscard]] std::string string(std::size_t length,
-                                   std::string_view chars = charset::alnum) {
-    std::string out;
+  /// Fills the whole buffer with characters of the alphabet; no allocation, no
+  /// terminating zero. Error::empty_range for an empty alphabet.
+  [[nodiscard]] constexpr std::expected<void, Error>
+  string_into(std::span<char> out, std::string_view chars = charset::alnum) {
     if (chars.empty())
-      return out;
+      return std::unexpected{Error::empty_range};
     const std::uint64_t n = chars.size();
-    if (n == 1)
-      return std::string(length, chars.front());
-
+    if (n == 1) {
+      std::ranges::fill(out, chars.front());
+      return {};
+    }
     // A uniform number in [0, n^per_draw) has per_draw independent base-n
     // digits.
     std::size_t per_draw = 1;
@@ -2181,15 +2615,35 @@ public:
       range *= n;
       ++per_draw;
     }
-    // The callback receives exactly `length`, not the capacity of the string.
-    out.resize_and_overwrite(length, [&](char *buf, std::size_t count) {
-      std::uint64_t word = 0;
-      for (std::size_t i = 0; i < count; ++i) {
-        if (i % per_draw == 0)
-          word = below(range);
-        buf[i] = chars[static_cast<std::size_t>(word % n)];
+    // Chunked loops avoid a `i % per_draw` division for every character.
+    char *it = out.data();
+    for (std::size_t left = out.size(); left != 0;) {
+      std::uint64_t word = below(range);
+      const std::size_t chunk = std::min(left, per_draw);
+      for (std::size_t i = 0; i < chunk; ++i) {
+        *it++ = chars[static_cast<std::size_t>(word % n)];
         word /= n;
       }
+      left -= chunk;
+    }
+    return {};
+  }
+
+  /// Fills the whole buffer with random lowercase hex digits.
+  constexpr void hex_into(std::span<char> out) {
+    (void)string_into(out, charset::hex_lower);
+  }
+
+  /// A string of characters from the alphabet (default [0-9a-zA-Z]). Empty for
+  /// an empty alphabet.
+  [[nodiscard]] std::string string(std::size_t length,
+                                   std::string_view chars = charset::alnum) {
+    std::string out;
+    if (chars.empty())
+      return out;
+    // The callback receives exactly `length`, not the capacity of the string.
+    out.resize_and_overwrite(length, [&](char *buf, std::size_t count) {
+      (void)string_into({buf, count}, chars);
       return count;
     });
     return out;
@@ -2202,8 +2656,11 @@ public:
 
   /// A random version 4 UUID.
   [[nodiscard]] Uuid uuid_v4() {
-    Uuid u;
-    fill_bytes(std::as_writable_bytes(std::span{u.bytes}));
+    std::array<std::uint64_t, 2> words{next_u64(), next_u64()};
+    if constexpr (std::endian::native == std::endian::big)
+      for (auto &word : words)
+        word = std::byteswap(word);
+    Uuid u{std::bit_cast<std::array<std::uint8_t, 16>>(words)};
     u.bytes[6] = static_cast<std::uint8_t>((u.bytes[6] & 0x0F) | 0x40);
     u.bytes[8] = static_cast<std::uint8_t>((u.bytes[8] & 0x3F) | 0x80);
     return u;
@@ -2274,6 +2731,148 @@ public:
       return D{real(a.count(), b.count())};
   }
 
+  // ---- more distributions ----
+
+  /// exp(normal(mu, sigma)).
+  template <std::floating_point F = double>
+  [[nodiscard]] F log_normal(F mu = 0, F sigma = 1) {
+    return std::exp(normal<F>(mu, sigma));
+  }
+
+  /// Triangular distribution on [lo, hi] with the peak at `mode`.
+  [[nodiscard]] std::expected<double, Error> triangular(double lo, double mode,
+                                                        double hi) {
+    if (!(lo <= mode && mode <= hi && std::isfinite(hi - lo)))
+      return std::unexpected{Error::out_of_range};
+    if (lo == hi)
+      return lo;
+    const double width = hi - lo;
+    const double u = unit<double>();
+    if (u < (mode - lo) / width)
+      return lo + std::sqrt(u * width * (mode - lo));
+    return hi - std::sqrt((1.0 - u) * width * (hi - mode));
+  }
+
+  /// Number of failures before the first success; p in (0, 1]. Saturates at
+  /// UINT64_MAX.
+  [[nodiscard]] std::expected<std::uint64_t, Error> geometric(double p) {
+    if (!(p > 0.0 && p <= 1.0))
+      return std::unexpected{Error::out_of_range};
+    if (p == 1.0)
+      return std::uint64_t{0};
+    const double v =
+        std::floor(std::log(1.0 - unit<double>()) / std::log1p(-p));
+    if (v >= 0x1p64)
+      return std::numeric_limits<std::uint64_t>::max();
+    return static_cast<std::uint64_t>(v);
+  }
+
+  /// Gamma distribution with the given shape and scale (both positive and
+  /// finite).
+  [[nodiscard]] std::expected<double, Error> gamma(double shape,
+                                                   double scale = 1.0) {
+    if (!positive(shape) || !positive(scale))
+      return std::unexpected{Error::out_of_range};
+    return std::exp(log_gamma_draw(shape)) * scale;
+  }
+
+  /// Beta distribution on [0, 1]; a and b positive and finite.
+  [[nodiscard]] std::expected<double, Error> beta(double a, double b) {
+    if (!positive(a) || !positive(b))
+      return std::unexpected{Error::out_of_range};
+    const double x = log_gamma_draw(a);
+    const double y = log_gamma_draw(b);
+    return 1.0 / (1.0 + std::exp(y - x));
+  }
+
+  // ---- 3D ----
+
+  /// A point inside a ball of the given radius (uniform by volume).
+  template <std::floating_point F = double>
+  [[nodiscard]] std::array<F, 3> in_ball(F radius = 1) {
+    const F r = radius * std::cbrt(unit<F>());
+    const auto [x, y, z] = on_sphere<F>();
+    return {r * x, r * y, r * z};
+  }
+
+  /// A uniformly distributed 3D rotation as a unit quaternion {x, y, z, w}
+  /// (Shoemake).
+  template <std::floating_point F = double>
+  [[nodiscard]] std::array<F, 4> rotation() {
+    const F u = unit<F>();
+    const F a = real<F>(0, F{2} * std::numbers::pi_v<F>);
+    const F b = real<F>(0, F{2} * std::numbers::pi_v<F>);
+    const F s = std::sqrt(F{1} - u);
+    const F t = std::sqrt(u);
+    return {s * std::sin(a), s * std::cos(a), t * std::sin(b), t * std::cos(b)};
+  }
+
+  // ---- weighted sampling without replacement ----
+
+  /// Up to k items from distinct positions; heavier items tend to come first
+  /// (Efraimidis-Spirakis). Items of weight 0 are never taken.
+  template <std::ranges::random_access_range I, std::ranges::input_range W>
+    requires std::ranges::sized_range<I> &&
+             std::convertible_to<std::ranges::range_reference_t<W>, double>
+  [[nodiscard]] std::expected<std::vector<std::ranges::range_value_t<I>>, Error>
+  weighted_sample(I &&items, W &&weights, std::size_t k) {
+    using V = std::ranges::range_value_t<I>;
+    const auto item_count = static_cast<std::size_t>(std::ranges::size(items));
+    std::vector<std::pair<double, std::size_t>> keys;
+    std::size_t index = 0;
+    for (auto &&w : weights) {
+      const auto x = static_cast<double>(w);
+      if (!std::isfinite(x) || x < 0.0)
+        return std::unexpected{Error::invalid_weight};
+      if (x > 0.0)
+        keys.emplace_back(std::log(1.0 - unit<double>()) / x, index);
+      ++index;
+    }
+    if (index != item_count)
+      return std::unexpected{Error::size_mismatch};
+    const std::size_t take = std::min(k, keys.size());
+    std::ranges::partial_sort(keys,
+                              keys.begin() + static_cast<std::ptrdiff_t>(take),
+                              std::ranges::greater{});
+    std::vector<V> out;
+    out.reserve(take);
+    for (std::size_t i = 0; i < take; ++i)
+      out.push_back(static_cast<V>(std::ranges::begin(
+          items)[static_cast<std::ranges::range_difference_t<I>>(
+          keys[i].second)]));
+    return out;
+  }
+
+  // ---- passwords ----
+
+  /// A password with at least one character of every class, uniform among all
+  /// such strings over the joined alphabet (rejection sampling). 1 to 8
+  /// classes. For real secrets: rnd::secure().password(20).
+  [[nodiscard]] std::expected<std::string, Error> password(
+      std::size_t length,
+      std::initializer_list<std::string_view> classes = {
+          charset::lower, charset::upper, charset::digits, charset::symbols}) {
+    if (classes.size() == 0)
+      return std::unexpected{Error::empty_range};
+    if (classes.size() > 8 || length < classes.size())
+      return std::unexpected{Error::out_of_range};
+    std::string alphabet;
+    for (const std::string_view cls : classes) {
+      if (cls.empty())
+        return std::unexpected{Error::empty_range};
+      alphabet += cls;
+    }
+    for (;;) {
+      std::string out = string(length, alphabet);
+      const bool complete =
+          std::ranges::all_of(classes, [&](std::string_view cls) {
+            return out.find_first_of(cls) != std::string::npos;
+          });
+      if (complete)
+        return out;
+    }
+  }
+
   // ---- dice ----
 
   /// The sum of `count` rolls of a die with `sides` faces (saturates at
@@ -2323,85 +2922,17 @@ public:
   [[nodiscard]] std::expected<std::int64_t, Error>
   roll(std::string_view spec,
        std::uint32_t approx_above = std::numeric_limits<std::uint32_t>::max()) {
-    const char *p = spec.data();
-    const char *const end = p + spec.size();
+    return DiceSpec::parse(spec).transform(
+        [&](const DiceSpec &d) { return roll(d, approx_above); });
+  }
 
-    const auto skip_ws = [&] {
-      while (p != end && (*p == ' ' || *p == '\t'))
-        ++p;
-    };
-    // Consumes `c` (case-insensitive for letters) if it is next.
-    const auto eat = [&](char c) {
-      skip_ws();
-      const bool letter = c >= 'a' && c <= 'z';
-      if (p == end || (*p != c && !(letter && *p == c - 'a' + 'A')))
-        return false;
-      ++p;
-      return true;
-    };
-    const auto digit_next = [&] {
-      skip_ws();
-      return p != end && *p >= '0' && *p <= '9';
-    };
-    const auto read = [&](std::uint32_t &out) -> std::expected<void, Error> {
-      skip_ws();
-      const auto [ptr, ec] = std::from_chars(p, end, out);
-      if (ec == std::errc::result_out_of_range)
-        return std::unexpected{Error::out_of_range};
-      if (ec != std::errc{})
-        return std::unexpected{Error::parse_error};
-      p = ptr;
-      return {};
-    };
-
-    std::uint32_t count = 1;
-    std::uint32_t sides = 0;
-    if (digit_next()) {
-      if (const auto r = read(count); !r)
-        return std::unexpected{r.error()};
-    }
-    if (!eat('d'))
-      return std::unexpected{Error::parse_error};
-    if (const auto r = read(sides); !r)
-      return std::unexpected{r.error()};
-
-    const bool exploding = eat('!');
-
-    std::uint32_t keep = 0;
-    bool keeping = false;
-    bool highest = true;
-    if (eat('k')) {
-      keeping = true;
-      highest = eat('h');
-      if (!highest && !eat('l'))
-        return std::unexpected{Error::parse_error};
-      keep = 1;
-      if (digit_next()) {
-        if (const auto r = read(keep); !r)
-          return std::unexpected{r.error()};
-      }
-    }
-
-    std::int64_t modifier = 0;
-    skip_ws();
-    if (p != end) {
-      const char sign = *p++;
-      if (sign != '+' && sign != '-')
-        return std::unexpected{Error::parse_error};
-      std::uint32_t amount = 0;
-      if (const auto r = read(amount); !r)
-        return std::unexpected{r.error()};
-      modifier = sign == '-' ? -std::int64_t{amount} : std::int64_t{amount};
-      skip_ws();
-      if (p != end)
-        return std::unexpected{Error::parse_error};
-    }
-    if (count == 0 || sides == 0 || count > 1'000'000)
-      return std::unexpected{Error::out_of_range};
-    if (exploding && sides == 1)
-      return std::unexpected{Error::out_of_range};
-    if (keeping && (keep == 0 || keep > count))
-      return std::unexpected{Error::out_of_range};
+  /// The same for an already parsed expression: rng.roll("4d6kh3+2"_dice).
+  [[nodiscard]] std::int64_t
+  roll(const DiceSpec &spec,
+       std::uint32_t approx_above = std::numeric_limits<std::uint32_t>::max()) {
+    const std::uint32_t count = spec.count(), sides = spec.sides(),
+                        keep = spec.keep();
+    const bool exploding = spec.exploding();
 
     const auto one_die = [&] {
       std::int64_t face = integer<std::int64_t>(1, sides);
@@ -2413,17 +2944,17 @@ public:
       return total;
     };
 
-    if (!keeping && !exploding && count > approx_above)
-      return dice_approx(count, sides) + modifier;
+    if (keep == 0 && !exploding && count > approx_above)
+      return dice_approx(count, sides) + spec.modifier();
 
     std::int64_t sum = 0;
-    if (keeping) {
+    if (keep != 0) {
       std::vector<std::int64_t> rolls(count);
       std::ranges::generate(rolls, one_die);
       // Only the set of kept dice matters, not their order: O(count) on
       // average.
       const auto kth = rolls.begin() + static_cast<std::ptrdiff_t>(keep);
-      if (highest)
+      if (spec.keep_highest())
         std::ranges::nth_element(rolls, kth, std::ranges::greater{});
       else
         std::ranges::nth_element(rolls, kth);
@@ -2433,15 +2964,34 @@ public:
       for (std::uint32_t i = 0; i < count; ++i)
         sum += one_die();
     }
-    return sum + modifier;
+    return sum + spec.modifier();
   }
 
 private:
-  /// The polar coordinates {radius, angle} of a standard normal point.
-  template <std::floating_point F> [[nodiscard]] std::array<F, 2> box_muller() {
-    const F u1 = F{1} - unit<F>(); // (0, 1]
-    const F u2 = unit<F>();
-    return {std::sqrt(F{-2} * std::log(u1)), F{2} * std::numbers::pi_v<F> * u2};
+  /// Logarithm of a Gamma(shape, 1) value (Marsaglia-Tsang). Working with the
+  /// logarithm keeps tiny shapes from underflowing to zero.
+  [[nodiscard]] double log_gamma_draw(double shape) {
+    double boost = 0.0;
+    if (shape < 1.0) {
+      boost = std::log(1.0 - unit<double>()) / shape;
+      shape += 1.0;
+    }
+    const double d = shape - 1.0 / 3.0;
+    const double c = 1.0 / std::sqrt(9.0 * d);
+    for (;;) {
+      const double x = normal<double>();
+      double v = 1.0 + c * x;
+      if (v <= 0.0)
+        continue;
+      v = v * v * v;
+      const double u = 1.0 - unit<double>();
+      if (std::log(u) < 0.5 * x * x + d * (1.0 - v + std::log(v)))
+        return std::log(d * v) + boost;
+    }
+  }
+
+  [[nodiscard]] static bool positive(double v) noexcept {
+    return v > 0.0 && std::isfinite(v);
   }
 
   /// Whether a range length can be handled by the 64-bit bounded generator.
@@ -2493,12 +3043,47 @@ using DefaultRng = Rng<DefaultEngine>;
 /// system.
 using SecureRng = Rng<ChaCha8>;
 
-/// A thread-local SecureRng. Throws if the system cannot provide entropy:
+/// A thread-local SecureRng. The first call in each thread reads a 256-bit key
+/// from std::random_device and THROWS if the system cannot provide it; there is
+/// deliberately no weaker fallback (unlike entropy_seed()).
 /// auto token = rnd::secure().string(32, rnd::charset::base64url);
 [[nodiscard]] inline SecureRng &secure() {
   static thread_local SecureRng instance;
   return instance;
 }
+
+} // namespace rnd
+
+namespace rnd::detail {
+
+// Process-wide seed shared by all thread-local generators (see
+// seed_all_threads).
+struct SharedSeed {
+  std::mutex mutex;
+  u64 master = 0;            // guarded by mutex
+  u64 next_stream = 0;       // guarded by mutex
+  std::atomic<u64> epoch{0}; // 0 means seed_all_threads was never called
+};
+
+inline SharedSeed &shared_seed() noexcept {
+  static SharedSeed shared;
+  return shared;
+}
+
+// State of the calling thread's global generator.
+struct ThreadState {
+  rnd::DefaultRng rng;
+  std::uint64_t seen_epoch = 0;
+};
+
+inline ThreadState &thread_state() noexcept {
+  static thread_local ThreadState state;
+  return state;
+}
+
+} // namespace rnd::detail
+
+export namespace rnd {
 
 // ------------------------------------------------------------ global generator
 // --
@@ -2508,15 +3093,17 @@ using SecureRng = Rng<ChaCha8>;
 /// next call of global(), so do not keep the reference across
 /// seed_all_threads().
 [[nodiscard]] inline DefaultRng &global() noexcept {
-  static thread_local DefaultRng instance;
-  static thread_local std::uint64_t seen_epoch = 0;
+  auto &state = detail::thread_state();
   auto &shared = detail::shared_seed();
-  if (shared.epoch.load(std::memory_order_acquire) != seen_epoch) {
+  // Relaxed is enough: the seed itself is read under the mutex, and a caller
+  // that synchronized with seed_all_threads() is guaranteed to see the new
+  // epoch.
+  if (shared.epoch.load(std::memory_order_relaxed) != state.seen_epoch) {
     const std::scoped_lock lock{shared.mutex};
-    seen_epoch = shared.epoch.load(std::memory_order_relaxed);
-    instance = DefaultRng(stream_seed(shared.master, shared.next_stream++));
+    state.seen_epoch = shared.epoch.load(std::memory_order_relaxed);
+    state.rng = DefaultRng(stream_seed(shared.master, shared.next_stream++));
   }
-  return instance;
+  return state.rng;
 }
 
 /// Reseeds the generators of ALL threads. The caller gets stream 0; other
@@ -2525,113 +3112,20 @@ using SecureRng = Rng<ChaCha8>;
 /// scheduling, results are not reproducible per task: use
 /// Rng{stream_seed(master, task_id)} instead.
 inline void seed_all_threads(std::uint64_t s) {
+  auto &state = detail::thread_state(); // constructed before taking the lock
   auto &shared = detail::shared_seed();
-  {
-    const std::scoped_lock lock{shared.mutex};
-    shared.master = s;
-    shared.next_stream = 0;
-    shared.epoch.fetch_add(1, std::memory_order_release);
-  }
-  (void)global();
+  const std::scoped_lock lock{shared.mutex};
+  shared.master = s;
+  // Stream 0 is claimed under the same lock that publishes the new seed.
+  shared.next_stream = 1;
+  state.rng = DefaultRng(stream_seed(s, 0));
+  state.seen_epoch = shared.epoch.fetch_add(1, std::memory_order_release) + 1;
 }
 
 /// Reseeds the generator of the CURRENT thread only.
 inline void seed(std::uint64_t s) { global() = DefaultRng(s); }
 inline void seed(std::string_view s) { global() = DefaultRng(seed_from(s)); }
 template <seed_sequence S> void seed(S &seq) { global() = DefaultRng(seq); }
-
-// ------------------------------------------------- shuffle bag, Markov chain
-// --
-
-/// Deals every item exactly once in random order, then starts over (the Tetris
-/// "7-bag"). With unique items the same one can appear at most twice in a row.
-template <std::copy_constructible T>
-  requires std::swappable<T>
-class ShuffleBag {
-public:
-  [[nodiscard]] static std::expected<ShuffleBag, Error>
-  make(std::vector<T> items) {
-    if (items.empty())
-      return std::unexpected{Error::empty_range};
-    return ShuffleBag{std::move(items)};
-  }
-
-  /// O(1): one step of an incremental Fisher-Yates shuffle.
-  template <std::uniform_random_bit_generator G> [[nodiscard]] T next(G &g) {
-    if (position_ == items_.size())
-      position_ = 0;
-    const auto j =
-        position_ +
-        static_cast<std::size_t>(detail::bounded(g, items_.size() - position_));
-    std::ranges::swap(items_[position_], items_[j]);
-    return items_[position_++];
-  }
-  [[nodiscard]] T next() { return next(global()); }
-
-  /// Items left before the bag is refilled.
-  [[nodiscard]] std::size_t remaining() const noexcept {
-    return items_.size() - position_;
-  }
-
-private:
-  explicit ShuffleBag(std::vector<T> items) noexcept(
-      std::is_nothrow_move_constructible_v<std::vector<T>>)
-      : items_{std::move(items)} {}
-  std::vector<T> items_;
-  std::size_t position_ = 0;
-};
-
-/// A Markov chain over states 0..n-1. matrix[from][to] is a non-negative
-/// weight; rows need not sum to 1. A row of zeros makes its state absorbing (a
-/// self-loop).
-class MarkovChain {
-public:
-  [[nodiscard]] static std::expected<MarkovChain, Error>
-  make(const std::vector<std::vector<double>> &matrix, std::size_t start = 0) {
-    if (matrix.empty())
-      return std::unexpected{Error::empty_range};
-    if (start >= matrix.size())
-      return std::unexpected{Error::out_of_range};
-    std::vector<AliasTable> rows;
-    rows.reserve(matrix.size());
-    for (const auto &row : matrix) {
-      if (row.size() != matrix.size())
-        return std::unexpected{Error::size_mismatch};
-      auto table = AliasTable::make(row);
-      if (!table && table.error() == Error::zero_total_weight) {
-        std::vector<double> self_loop(matrix.size(), 0.0);
-        self_loop[rows.size()] = 1.0;
-        table = AliasTable::make(self_loop);
-      }
-      if (!table)
-        return std::unexpected{table.error()};
-      rows.push_back(*std::move(table));
-    }
-    return MarkovChain{std::move(rows), start};
-  }
-
-  [[nodiscard]] std::size_t state() const noexcept { return state_; }
-
-  [[nodiscard]] std::expected<void, Error>
-  set_state(std::size_t state) noexcept {
-    if (state >= rows_.size())
-      return std::unexpected{Error::out_of_range};
-    state_ = state;
-    return {};
-  }
-
-  /// Moves to the next state and returns it. O(1).
-  template <std::uniform_random_bit_generator G> std::size_t next(G &g) {
-    return state_ = rows_[state_](g);
-  }
-  std::size_t next() { return next(global()); }
-
-private:
-  MarkovChain(std::vector<AliasTable> rows, std::size_t start) noexcept
-      : rows_{std::move(rows)}, state_{start} {}
-  std::vector<AliasTable> rows_;
-  std::size_t state_;
-};
 
 // ------------------------------------------------------ free-function wrappers
 // -- All of them use global(), which is predictable: for passwords, tokens and
@@ -2761,6 +3255,11 @@ string(std::size_t length, std::string_view chars = charset::alnum) {
 [[nodiscard]] inline std::string hex(std::size_t byte_count) {
   return global().hex(byte_count);
 }
+[[nodiscard]] inline std::expected<void, Error>
+string_into(std::span<char> out, std::string_view chars = charset::alnum) {
+  return global().string_into(out, chars);
+}
+inline void hex_into(std::span<char> out) { global().hex_into(out); }
 [[nodiscard]] inline Uuid uuid_v4() { return global().uuid_v4(); }
 /// Current time, strictly increasing within the calling thread.
 [[nodiscard]] inline Uuid uuid_v7() {
@@ -2776,6 +3275,36 @@ string(std::size_t length, std::string_view chars = charset::alnum) {
 roll(std::string_view spec,
      std::uint32_t approx_above = std::numeric_limits<std::uint32_t>::max()) {
   return global().roll(spec, approx_above);
+}
+[[nodiscard]] inline std::int64_t
+roll(const DiceSpec &spec,
+     std::uint32_t approx_above = std::numeric_limits<std::uint32_t>::max()) {
+  return global().roll(spec, approx_above);
+}
+
+template <std::floating_point F = double>
+[[nodiscard]] F log_normal(F mu = 0, F sigma = 1) {
+  return global().log_normal<F>(mu, sigma);
+}
+[[nodiscard]] inline std::expected<double, Error>
+triangular(double lo, double mode, double hi) {
+  return global().triangular(lo, mode, hi);
+}
+[[nodiscard]] inline std::expected<std::uint64_t, Error> geometric(double p) {
+  return global().geometric(p);
+}
+[[nodiscard]] inline std::expected<double, Error> gamma(double shape,
+                                                        double scale = 1.0) {
+  return global().gamma(shape, scale);
+}
+[[nodiscard]] inline std::expected<double, Error> beta(double a, double b) {
+  return global().beta(a, b);
+}
+
+template <class I, class W>
+[[nodiscard]] auto weighted_sample(I &&items, W &&weights, std::size_t k) {
+  return global().weighted_sample(std::forward<I>(items),
+                                  std::forward<W>(weights), k);
 }
 
 // ------------------------------------------------------- C++23 range adaptors
@@ -2853,65 +3382,99 @@ inline constexpr PickedFn picked{};
 
 } // namespace rnd
 
-// -----------------------------------------------------------------------------
-//  Standard library integration (the specializations are not exported -
-//  they are available automatically after `import Random;`)
-// -----------------------------------------------------------------------------
+export namespace rnd {
 
-/// std::format("{}", uuid). Optional flags come first: X - uppercase, B -
-/// braces. The usual string options may follow them: "{:X}", "{:XB}", "{:B>40}"
-/// (B is a fill here).
-template <>
-struct std::formatter<rnd::Uuid> : std::formatter<std::string_view> {
-  bool uppercase = false;
-  bool braces = false;
+// ------------------------------------------------- shuffle bag, Markov chain
+// --
 
-  constexpr auto parse(std::format_parse_context &ctx) {
-    auto it = ctx.begin();
-    // A letter followed by an alignment character is a fill character, not a
-    // flag.
-    const auto is_flag = [&](char c) {
-      if (it == ctx.end() || *it != c)
-        return false;
-      const auto next = it + 1;
-      return next == ctx.end() ||
-             (*next != '<' && *next != '>' && *next != '^');
-    };
-    for (;; ++it) {
-      if (is_flag('X'))
-        uppercase = true;
-      else if (is_flag('B'))
-        braces = true;
-      else
-        break;
+/// Deals every item exactly once in random order, then starts over (the Tetris
+/// "7-bag"). With unique items the same one can appear at most twice in a row.
+template <std::copy_constructible T>
+  requires std::swappable<T>
+class ShuffleBag {
+public:
+  [[nodiscard]] static std::expected<ShuffleBag, Error>
+  make(std::vector<T> items) {
+    if (items.empty())
+      return std::unexpected{Error::empty_range};
+    return ShuffleBag{std::move(items)};
+  }
+
+  /// O(1): one step of an incremental Fisher-Yates shuffle.
+  template <std::uniform_random_bit_generator G> [[nodiscard]] T next(G &g) {
+    if (position_ == items_.size())
+      position_ = 0;
+    const auto j =
+        position_ +
+        static_cast<std::size_t>(detail::bounded(g, items_.size() - position_));
+    std::ranges::swap(items_[position_], items_[j]);
+    return items_[position_++];
+  }
+  [[nodiscard]] T next() { return next(global()); }
+
+  /// Items left before the bag is refilled.
+  [[nodiscard]] std::size_t remaining() const noexcept {
+    return items_.size() - position_;
+  }
+
+private:
+  explicit ShuffleBag(std::vector<T> items) noexcept(
+      std::is_nothrow_move_constructible_v<std::vector<T>>)
+      : items_{std::move(items)} {}
+  std::vector<T> items_;
+  std::size_t position_ = 0;
+};
+
+/// A Markov chain over states 0..n-1. matrix[from][to] is a non-negative
+/// weight; rows need not sum to 1. A row of zeros makes its state absorbing (a
+/// self-loop).
+class MarkovChain {
+public:
+  [[nodiscard]] static std::expected<MarkovChain, Error>
+  make(const std::vector<std::vector<double>> &matrix, std::size_t start = 0) {
+    if (matrix.empty())
+      return std::unexpected{Error::empty_range};
+    if (start >= matrix.size())
+      return std::unexpected{Error::out_of_range};
+    std::vector<AliasTable> rows;
+    rows.reserve(matrix.size());
+    for (const auto &row : matrix) {
+      if (row.size() != matrix.size())
+        return std::unexpected{Error::size_mismatch};
+      auto table = AliasTable::make(row);
+      if (!table && table.error() == Error::zero_total_weight) {
+        std::vector<double> self_loop(matrix.size(), 0.0);
+        self_loop[rows.size()] = 1.0;
+        table = AliasTable::make(self_loop);
+      }
+      if (!table)
+        return std::unexpected{table.error()};
+      rows.push_back(*std::move(table));
     }
-    ctx.advance_to(it);
-    return std::formatter<std::string_view>::parse(ctx);
+    return MarkovChain{std::move(rows), start};
   }
 
-  template <class Context> auto format(const rnd::Uuid &u, Context &ctx) const {
-    std::array<char, 38> text{};
-    text.front() = '{';
-    text.back() = '}';
-    u.write(std::span{text}.subspan<1, 36>(), uppercase);
-    const std::string_view full{text.data(), text.size()};
-    return std::formatter<std::string_view>::format(
-        braces ? full : full.substr(1, 36), ctx);
+  [[nodiscard]] std::size_t state() const noexcept { return state_; }
+
+  [[nodiscard]] std::expected<void, Error>
+  set_state(std::size_t state) noexcept {
+    if (state >= rows_.size())
+      return std::unexpected{Error::out_of_range};
+    state_ = state;
+    return {};
   }
+
+  /// Moves to the next state and returns it. O(1).
+  template <std::uniform_random_bit_generator G> std::size_t next(G &g) {
+    return state_ = rows_[state_](g);
+  }
+  std::size_t next() { return next(global()); }
+
+private:
+  MarkovChain(std::vector<AliasTable> rows, std::size_t start) noexcept
+      : rows_{std::move(rows)}, state_{start} {}
+  std::vector<AliasTable> rows_;
+  std::size_t state_;
 };
 
-/// std::format("{}", rnd::Error::empty_range)
-template <>
-struct std::formatter<rnd::Error> : std::formatter<std::string_view> {
-  template <class Context> auto format(rnd::Error e, Context &ctx) const {
-    return std::formatter<std::string_view>::format(rnd::message(e), ctx);
-  }
-};
-
-/// std::unordered_map<rnd::Uuid, T>
-template <> struct std::hash<rnd::Uuid> {
-  std::size_t operator()(const rnd::Uuid &u) const noexcept {
-    const auto w = std::bit_cast<std::array<std::uint64_t, 2>>(u.bytes);
-    return static_cast<std::size_t>(w[0] ^ (w[1] * 0x9E37'79B9'7F4A'7C15ull));
-  }
-};
+} // namespace rnd

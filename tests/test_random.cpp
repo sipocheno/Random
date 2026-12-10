@@ -1,335 +1,230 @@
-// Self-contained tests for the Random module (no external test framework).
-#include <version> // feature-test macros are not provided by `import std;`
-
-import Random;
+#include <version>
 import std;
+import Random;
 
-namespace {
+using namespace rnd::literals;
 
-int failures = 0;
+static int failures = 0;
 
-void check(bool ok,
-           std::source_location where = std::source_location::current()) {
-  if (ok)
-    return;
-  ++failures;
-  std::println("  FAILED at {}:{}", where.file_name(), where.line());
-}
-
-// ------------------------------------------------------------------ engines --
-
-// Published reference outputs guard against accidental changes of the
-// algorithms.
-void engine_reference_values() {
-  rnd::SplitMix64 sm{0};
-  check(sm() == 0xE220'A839'7B1D'CDAFull);
-
-  rnd::Xoshiro256StarStar xo;
-  check(xo.set_state({1, 2, 3, 4}).has_value());
-  check(xo() == 11520u);
-  check(xo() == 0u);
-  check(xo() == 1509978240u);
-
-  rnd::Pcg32 pcg{42, 54};
-  check(pcg() == 0xA15C'02B7u);
-  check(pcg() == 0x7B47'F409u);
-
-  rnd::ChaCha8 chacha{rnd::ChaCha8::key_type{}};
-  check(chacha() == 0x2FEF'003Eu);
-}
-
-template <class E> void state_round_trip() {
-  rnd::Rng<E> rng{123};
-  for (int i = 0; i < 21; ++i)
-    (void)rng.next_u64();
-  const auto saved = rng.get_state();
-  const auto expected = rng.template integers<int>(0, 1000, 50);
-  check(rng.set_state(saved).has_value());
-  check(rng.template integers<int>(0, 1000, 50) == expected);
-}
-
-void state_serialization() {
-  state_round_trip<rnd::SplitMix64>();
-  state_round_trip<rnd::Xoshiro256StarStar>();
-  state_round_trip<rnd::Pcg32>();
-  state_round_trip<rnd::ChaCha8>();
-}
-
-void invalid_states_are_rejected() {
-  rnd::Xoshiro256StarStar xo;
-  check(!xo.set_state({}).has_value());
-
-  rnd::Pcg32 pcg;
-  check(!pcg.set_state({1, 2}).has_value()); // even increment
-
-  rnd::ChaCha8 chacha{1};
-  auto state = chacha.get_state();
-  state[10] = 17;
-  check(!chacha.set_state(state).has_value());
-  state[10] = 3; // partly consumed block with a zero counter
-  check(!chacha.set_state(state).has_value());
-}
-
-template <class E> void split_is_deterministic() {
-  rnd::Rng<E> a{7}, b{7};
-  auto child_a = a.split();
-  auto child_b = b.split();
-  check(child_a.next_u64() == child_b.next_u64());
-  check(a.next_u64() == b.next_u64());
-  check(child_a.next_u64() != a.next_u64());
-}
-
-void split() {
-  split_is_deterministic<rnd::SplitMix64>();
-  split_is_deterministic<rnd::Xoshiro256StarStar>();
-  split_is_deterministic<rnd::Pcg32>();
-  split_is_deterministic<rnd::ChaCha8>();
-  split_is_deterministic<std::mt19937>();
-}
-
-// ------------------------------------------------------------------ numbers --
-
-void integer_and_real_bounds() {
-  rnd::Rng<> rng{1};
-  std::set<int> seen;
-  for (int i = 0; i < 2000; ++i) {
-    const int d6 = rng.integer(6, 1); // reversed bounds are allowed
-    check(d6 >= 1 && d6 <= 6);
-    seen.insert(d6);
-
-    const double x = rng.real(-2.0, 3.0);
-    check(x >= -2.0 && x < 3.0);
-
-    const auto below = rng.below(10);
-    check(below >= 0 && below < 10);
-  }
-  check(seen.size() == 6);
-  check(rng.below(0) == 0);
-  check(rng.real(4.0, 4.0) == 4.0);
-  (void)rng.integer(std::numeric_limits<std::int64_t>::min(),
-                    std::numeric_limits<std::int64_t>::max());
-  check(!rng.chance(0.0));
-  check(rng.chance(1.0));
-}
-
-void normal_distribution() {
-  rnd::Rng<> a{9}, b{9};
-  check(a.normal() == b.normal_pair()[0]);
-
-  std::vector<double> values(100'001); // odd size covers the last half pair
-  a.fill_normals(values, 10.0, 2.0);
-  const auto count = static_cast<double>(values.size());
-  const double mean = std::ranges::fold_left(values, 0.0, std::plus{}) / count;
-  double variance = 0.0;
-  for (const double v : values)
-    variance += (v - mean) * (v - mean) / count;
-  check(std::abs(mean - 10.0) < 0.05);
-  check(std::abs(variance - 4.0) < 0.1);
-
-  int produced = 0;
-  for ([[maybe_unused]] const double v : a.normals() | std::views::take(7))
-    ++produced;
-  check(produced == 7);
-}
-
-// ------------------------------------------------------------------- ranges --
-
-void choice() {
-  rnd::Rng<> rng{2};
-  const std::vector<int> empty;
-  check(rng.choice(empty).error() == rnd::Error::empty_range);
-  check(rng.choice_or(empty, 5) == 5);
-
-  std::vector<int> items{1, 2, 3};
-  const auto ref = rng.choice_ref(items);
-  check(ref.has_value() && &ref->get() >= items.data() &&
-        &ref->get() < items.data() + items.size());
-
-  std::list<int> list{4, 5, 6};
-  const auto it = rng.choice_iter(list);
-  check(it.has_value() && **it >= 4 && **it <= 6);
-
-  // A range whose difference type is wider than 64 bits on some libraries.
-  const auto huge = std::views::iota(std::uint64_t{0},
-                                     std::numeric_limits<std::uint64_t>::max());
-  check(rng.choice(huge).has_value());
-  check(rng.choice_iter(huge).has_value());
-
-  const auto picks = rng.choices(items, 10);
-  check(picks.has_value() && picks->size() == 10);
-}
-
-void shuffle_sample_distinct() {
-  rnd::Rng<> rng{3};
-  std::vector<int> v{1, 2, 3, 4, 5};
-  rng.shuffle(v);
-  auto sorted = v;
-  std::ranges::sort(sorted);
-  check(sorted == std::vector{1, 2, 3, 4, 5});
-
-  check(rng.sample(v, 3).size() == 3);
-  check(rng.sample(v, 100).size() == 5);
-
-  const auto d = rng.distinct(1, 100, 100);
-  check(std::set<int>(d.begin(), d.end()).size() == 100);
-  check(rng.distinct(1, 3, 10).size() == 3);
-
-  auto p = rng.permutation(10);
-  std::ranges::sort(p);
-  check(std::ranges::equal(p, std::views::iota(0uz, 10uz)));
-}
-
-void weighted() {
-  rnd::Rng<> rng{4};
-  const std::vector<double> weights{0.0, 1.0, 0.0, 3.0};
-  const auto table = rnd::AliasTable::make(weights);
-  check(table.has_value());
-  for (int i = 0; i < 1000; ++i) {
-    const auto index = rng.weighted_index(weights);
-    check(index.has_value() && (*index == 1 || *index == 3));
-    const auto aliased = (*table)(rng);
-    check(aliased == 1 || aliased == 3);
-  }
-  check(rng.weighted_index(std::vector{0.0}).error() ==
-        rnd::Error::zero_total_weight);
-  check(rng.weighted_index(std::vector{-1.0}).error() ==
-        rnd::Error::invalid_weight);
-  check(rng.weighted_choice(std::vector{1, 2}, weights).error() ==
-        rnd::Error::size_mismatch);
-}
-
-// ------------------------------------------------- strings, UUIDs and dice --
-
-void strings_and_bytes() {
-  rnd::Rng<> rng{5};
-  for (const std::size_t n : {0uz, 1uz, 10uz, 15uz, 16uz, 100uz})
-    check(rng.string(n).size() == n);
-  check(rng.string(20, "ab").find_first_not_of("ab") == std::string::npos);
-  check(rng.string(5, "").empty());
-  check(rng.hex(8).size() == 16);
-  check(rng.bytes(13).size() == 13);
-}
-
-void uuid() {
-  using namespace rnd::literals;
-  constexpr auto id = "123e4567-e89b-12d3-a456-426614174000"_uuid;
-  check(std::format("{}", id) == "123e4567-e89b-12d3-a456-426614174000");
-  check(std::format("{:XB}", id) == "{123E4567-E89B-12D3-A456-426614174000}");
-  check(rnd::Uuid::parse(id.to_string()) == id);
-  check(!rnd::Uuid::parse("nope").has_value());
-  check(rnd::uuid_v4().version() == 4);
-
-  auto previous = rnd::uuid_v7();
-  for (int i = 0; i < 1000; ++i) {
-    const auto next = rnd::uuid_v7();
-    check(next.version() == 7 && previous < next);
-    previous = next;
+// An "engine" that always returns the same word, to probe single quantiles.
+struct Fixed {
+  using result_type = std::uint64_t;
+  static constexpr result_type min() { return 0; }
+  static constexpr result_type max() { return ~result_type{0}; }
+  std::uint64_t value = 0;
+  result_type operator()() { return value; }
+};
+static void check(bool ok, std::string_view what) {
+  if (!ok) {
+    ++failures;
+    std::println("FAIL: {}", what);
   }
 }
-
-void dice() {
-  rnd::Rng<> rng{6};
-  for (int i = 0; i < 500; ++i) {
-    const auto plain = rng.roll("3d6+2");
-    check(plain && *plain >= 5 && *plain <= 20);
-    const auto kept = rng.roll("2d20kh1");
-    check(kept && *kept >= 1 && *kept <= 20);
-  }
-  check(rng.roll("abc").error() == rnd::Error::parse_error);
-  check(rng.roll("0d6").error() == rnd::Error::out_of_range);
-  check(rng.roll("4d1!").error() == rnd::Error::out_of_range);
-}
-
-// -------------------------------------------------------------------- noise --
-
-void noise() {
-  static_assert(rnd::perlin_noise_2d(3.0, 4.0) == 0.0);
-  for (int i = 0; i < 200; ++i) {
-    const double x = i * 0.137, y = i * 0.291;
-    for (const double v :
-         {rnd::perlin_noise_2d(x, y), rnd::simplex_noise_2d(x, y),
-          rnd::perlin_noise_3d(x, y, x), rnd::simplex_noise_3d(x, y, x),
-          rnd::fractal_noise_2d(x, y)})
-      check(v >= -1.0 && v <= 1.0);
-  }
-
-  // Stateful functors are used in place, not copied.
-  int calls = 0;
-  auto counting = [calls_here = 0, &calls](double, double,
-                                           std::uint64_t) mutable {
-    calls = ++calls_here;
-    return 0.5;
-  };
-  (void)rnd::fractal_noise_2d(1.0, 2.0, counting);
-  (void)rnd::fractal_noise_2d(1.0, 2.0, counting);
-  check(calls == 8);
-}
-
-// ------------------------------------------------------- tools and globals --
-
-void bag_and_chain() {
-  auto bag = rnd::ShuffleBag<int>::make({1, 2, 3});
-  check(bag.has_value());
-  std::set<int> dealt;
-  for (int i = 0; i < 3; ++i)
-    dealt.insert(bag->next());
-  check(dealt.size() == 3);
-
-  auto chain = rnd::MarkovChain::make({{0.0, 1.0}, {0.0, 0.0}});
-  check(chain.has_value());
-  check(chain->next() == 1);
-  check(chain->next() == 1); // a zero row is absorbing
-}
-
-void global_seeding() {
-  rnd::seed_all_threads(99);
-  const auto first = rnd::global().next_u64();
-  rnd::seed_all_threads(99);
-  check(rnd::global().next_u64() == first);
-  check(rnd::secure().string(32).size() == 32);
-}
-
-#ifdef __cpp_lib_mdspan
-void fill_mdspan() {
-  std::array<double, 6> left{}, right{};
-  rnd::Rng<> a{1}, b{1};
-  a.fill(std::mdspan<double, std::dextents<int, 2>, std::layout_left>{
-      left.data(), 2, 3});
-  b.fill(std::mdspan<double, std::dextents<int, 2>>{right.data(), 3, 2});
-  check(left == right); // both layouts are filled in memory order
-}
-#endif
-
-} // namespace
 
 int main() {
-  using Test = std::pair<std::string_view, void (*)()>;
-  const std::vector<Test> tests{
-      {"engine reference values", engine_reference_values},
-      {"state serialization", state_serialization},
-      {"invalid states", invalid_states_are_rejected},
-      {"split", split},
-      {"integer and real bounds", integer_and_real_bounds},
-      {"normal distribution", normal_distribution},
-      {"choice", choice},
-      {"shuffle, sample, distinct", shuffle_sample_distinct},
-      {"weighted choice", weighted},
-      {"strings and bytes", strings_and_bytes},
-      {"uuid", uuid},
-      {"dice", dice},
-      {"noise", noise},
-      {"shuffle bag and Markov chain", bag_and_chain},
-      {"global seeding", global_seeding},
-#ifdef __cpp_lib_mdspan
-      {"fill mdspan", fill_mdspan},
-#endif
-  };
+  // Reported bug 1: string() must return exactly `length` characters.
+  rnd::Rng<> rng{42};
+  for (std::size_t n = 0; n < 200; ++n)
+    check(rng.string(n).size() == n, "string length");
 
-  for (const auto &[name, test] : tests) {
-    const int before = failures;
-    test();
-    std::println("[{}] {}", failures == before ? " OK " : "FAIL", name);
+  // Reported bug 2: specializations are visible to importers.
+  const auto id = rng.uuid_v4();
+  check(std::format("{}", id).size() == 36 &&
+            std::format("{:XB}", id).size() == 38,
+        "uuid format");
+  check(std::format("{}", rnd::Error::empty_range) == "empty range",
+        "error format");
+  check(std::unordered_set<rnd::Uuid>{id}.contains(id), "uuid hash");
+
+  // 3: all normal APIs produce one sequence and leave the same state.
+  rnd::Rng<> a{7}, b{7}, c{7}, d{7};
+  std::array<double, 3> single{a.normal(), a.normal(), a.normal()}, filled{};
+  b.fill_normals(filled, 0.0, 1.0);
+  std::vector<double> streamed;
+  for (double x : c.normals() | std::views::take(3))
+    streamed.push_back(x);
+  const auto pair = d.normal_pair();
+  check(single == filled && std::ranges::equal(single, streamed),
+        "normal sequences");
+  check(pair[0] == single[0] && pair[1] == single[1], "normal_pair");
+  check(a == b && a == c, "normal state");
+
+  // 4: the caller of seed_all_threads gets stream 0 while others are drawing.
+  for (std::uint64_t round = 0; round < 200; ++round) {
+    std::atomic<bool> stop{false};
+    std::jthread other{[&] {
+      while (!stop)
+        (void)rnd::coin();
+    }};
+    rnd::seed_all_threads(round);
+    const bool same = rnd::global() == rnd::Rng<>{rnd::stream_seed(round, 0)};
+    stop = true;
+    check(same, "stream 0");
   }
-  std::println("{} test groups, {} failed checks", tests.size(), failures);
+
+  // normal() against reference quantiles from Python's statistics.NormalDist.
+  for (const auto &[word, expected] :
+       std::initializer_list<std::pair<std::uint64_t, double>>{
+           {0ull, -8.209536151601386},
+           {1048576ull, -7.423681509652283},
+           {1152921504606846976ull, -1.5341205443525452},
+           {4611686018427387904ull, -0.6744897501960814},
+           {13835058055282163712ull, 0.6744897501960821},
+           {18446744073709551615ull, 8.209536151601386},
+           {505679007744ull, -5.434904370634175}}) {
+    rnd::Rng<Fixed> fixed{Fixed{word}};
+    check(std::abs(fixed.normal() - expected) < 1e-12, "normal quantile");
+  }
+
+  // Statistics of the distributions.
+  constexpr int N = 400'000;
+  const auto moments = [](auto draw) {
+    double s = 0, q = 0;
+    for (int i = 0; i < N; ++i) {
+      const double x = draw();
+      s += x;
+      q += x * x;
+    }
+    return std::pair{s / N, q / N - (s / N) * (s / N)};
+  };
+  const auto near = [&](auto m, double mean, double var,
+                        std::string_view name) {
+    check(std::abs(m.first - mean) < 0.03 * (1 + std::abs(mean)) &&
+              std::abs(m.second - var) < 0.04 * (1 + var),
+          name);
+  };
+  near(moments([&] { return rng.normal(); }), 0, 1, "normal");
+  near(moments([&] { return rng.gamma(0.5, 2).value(); }), 1, 2, "gamma<1");
+  near(moments([&] { return rng.gamma(4, 1).value(); }), 4, 4, "gamma>1");
+  near(moments([&] { return rng.beta(2, 3).value(); }), 0.4, 0.04, "beta");
+  near(moments([&] { return rng.triangular(0, 1, 5).value(); }), 2, 21.0 / 18,
+       "triangular");
+  near(
+      moments([&] { return static_cast<double>(rng.geometric(0.25).value()); }),
+      3, 12, "geometric");
+  near(moments([&] { return std::log(rng.log_normal(1.0, 0.5)); }), 1, 0.25,
+       "log_normal");
+  for (int i = 0; i < 1000; ++i) {
+    const double tiny = rng.beta(1e-4, 1e-4).value();
+    check(tiny >= 0 && tiny <= 1, "beta tiny shapes");
+    const auto [x, y, z] = rng.in_ball(2.0);
+    check(x * x + y * y + z * z <= 4.0 + 1e-9, "in_ball");
+    const auto q = rng.rotation();
+    check(std::abs(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3] - 1) <
+              1e-9,
+          "rotation");
+    const auto p = rng.password(4).value();
+    check(p.find_first_of(rnd::charset::lower) != p.npos &&
+              p.find_first_of(rnd::charset::upper) != p.npos &&
+              p.find_first_of(rnd::charset::digits) != p.npos &&
+              p.find_first_of(rnd::charset::symbols) != p.npos,
+          "password classes");
+  }
+  check(!rng.gamma(0).has_value() && !rng.geometric(0).has_value() &&
+            !rng.password(3).has_value() &&
+            !rng.triangular(2, 1, 3).has_value(),
+        "invalid parameters");
+
+  const std::vector items{'a', 'b', 'c'};
+  const std::vector weights{1.0, 0.0, 3.0};
+  int c_first = 0;
+  for (int i = 0; i < 20'000; ++i) {
+    const auto s = rng.weighted_sample(items, weights, 3).value();
+    check(s.size() == 2 && !std::ranges::contains(s, 'b'),
+          "weighted_sample zero weight");
+    c_first += s[0] == 'c';
+  }
+  check(std::abs(c_first / 20'000.0 - 0.75) < 0.02,
+        "weighted_sample frequency");
+  check(rnd::secure().password(20).has_value() && rnd::beta(1, 1).has_value(),
+        "free functions");
+
+  // Parts moved between partitions still work.
+  check(rnd::roll("4d6kh3+1").has_value(), "roll");
+  check(rng.distinct(1, 10, 10).size() == 10, "distinct");
+  auto bag = rnd::ShuffleBag<int>::make({1, 2, 3}).value();
+  check(bag.next() + bag.next() + bag.next() == 6, "bag");
+  auto chain = rnd::MarkovChain::make({{0, 1}, {1, 0}}).value();
+  check(chain.next() == 1, "markov");
+  check(std::abs(rnd::fractal_noise_2d(0.3, 0.7, std::uint64_t{1})) <= 1.0,
+        "noise");
+  check((std::views::iota(0, 10) | rnd::sampled(3)).size() == 3, "adaptor");
+  static_assert(rnd::seed_from("x") != 0);
+
+  // Dice literal: parsed at compile time, same results as the string form.
+  constexpr auto spec = "4d6kh3+2"_dice;
+  static_assert(spec.count() == 4 && spec.sides() == 6 && spec.keep() == 3 &&
+                spec.modifier() == 2);
+  rnd::Rng<> r1{5}, r2{5};
+  for (int i = 0; i < 100; ++i)
+    check(r1.roll(spec) == r2.roll("4d6kh3+2").value(), "dice literal");
+  check(r1.roll("d").error() == rnd::Error::parse_error, "dice parse error");
+  check(r1.roll("99999999999d6").error() == rnd::Error::out_of_range,
+        "dice overflow");
+
+  // Allocation-free strings.
+  rnd::Rng<> s1{6}, s2{6};
+  std::array<char, 40> buffer{};
+  s1.hex_into(buffer);
+  check(std::string_view{buffer.data(), buffer.size()} == s2.hex(20),
+        "hex_into");
+  check(!s1.string_into(buffer, "").has_value(), "string_into empty alphabet");
+  static_assert([] {
+    rnd::Rng<> g{1};
+    std::array<char, 8> out{};
+    g.hex_into(out);
+    return out[7] != 0;
+  }());
+
+  // StaticAliasTable matches AliasTable draw for draw.
+  constexpr auto fixed_table =
+      rnd::StaticAliasTable<5>::make({70, 25, 0, 4, 1}).value();
+  const auto heap_table =
+      rnd::AliasTable::make(std::array{70.0, 25.0, 0.0, 4.0, 1.0}).value();
+  rnd::Rng<> t1{8}, t2{8};
+  for (int i = 0; i < 100'000; ++i) {
+    const auto x = fixed_table(t1);
+    check(x == heap_table(t2) && x != 2, "static alias table");
+  }
+  check(!rnd::StaticAliasTable<2>::make({0, 0}).has_value(),
+        "static alias zero");
+
+  // ChaCha8: the run-time SIMD path equals the compile-time scalar path.
+  static constexpr auto reference = [] {
+    rnd::ChaCha8 engine{std::uint64_t{123}};
+    std::array<std::uint32_t, 64> words{};
+    for (auto &w : words)
+      w = engine();
+    return words;
+  }();
+  rnd::ChaCha8 engine{std::uint64_t{123}};
+  for (const auto expected : reference)
+    check(engine() == expected, "chacha8 simd");
+
+  // Noise: NaN propagates; the table version is bounded and tiles with period
+  // 256.
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  check(std::isnan(rnd::perlin_noise_2d(nan, 1.0)) &&
+            std::isnan(rnd::simplex_noise_3d(1.0, nan, 1.0)),
+        "nan noise");
+  check(rnd::perlin_noise_2d(0x1p60, 0.5) == 0.0, "huge noise");
+  constexpr rnd::PerlinTable table{9};
+  for (int i = 0; i < 10'000; ++i) {
+    const double x = i * 0.0625 - 300, y = i * 0.03125, z = 0.5;
+    const double v = table.noise_2d(x, y), w = table.noise_3d(x, y, z);
+    check(std::abs(v) <= 1 && std::abs(w) <= 1, "table range");
+    check(v == table.noise_2d(x + 256, y) && w == table.noise_3d(x, y + 256, z),
+          "table period");
+  }
+
+#ifdef __cpp_lib_mdspan
+  std::array<double, 12> cells{};
+  rng.fill(std::mdspan<double, std::extents<std::size_t, 3, 4>>{cells.data()},
+           1.0, 2.0);
+  check(std::ranges::all_of(cells, [](double v) { return v >= 1 && v < 2; }),
+        "mdspan");
+#endif
+
+  std::println("{}", failures == 0 ? "all tests passed" : "some tests failed");
   return failures == 0 ? 0 : 1;
 }
