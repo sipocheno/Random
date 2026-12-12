@@ -2,10 +2,12 @@
 //  Random.cppm - a convenient C++23 module for everything related to
 //  randomness.
 //
-//  Requirements: a compiler with `import std;`. Tested with GCC 15.3
-//  (libstdc++) and Clang 20 (libc++), warning-free with -Wall -Wextra -Werror
-//  -Wpedantic -Wshadow -Wconversion. MSVC is untested. Rng::fill(mdspan) exists
-//  only if the standard library provides <mdspan>.
+//  Requirements: a compiler with `import std;`. Tested with GCC 15.2
+//  (libstdc++) and Clang 20 (libc++) on x86-64 Linux, warning-free with -Wall
+//  -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion. MSVC (VS
+//  2022 17.10+ expected) is supported in the code but NOT yet compiled. No
+//  special compiler or linker flags are needed. Rng::fill(mdspan) exists only
+//  if the standard library provides <mdspan>.
 //
 //  Quick start:
 //
@@ -44,16 +46,22 @@
 //      }
 //
 //  Contents:
-//    * Also:          DynamicWeightedIndex, poisson, poisson_disk,
-//    partial_shuffle,
-//                     Rng::save()/load(), Uuid::timestamp().
+//    * Bulk:          Xoshiro256x4::fill (SIMD). Objects:
+//    rng(rnd::dist::Normal...).
+//    * Also:          binomial, zipf, dirichlet, worley_noise_2d,
+//    warped_noise_2d,
+//                     DynamicWeightedIndex, poisson, poisson_disk,
+//                     partial_shuffle, Rng::save()/load(), Uuid::timestamp(),
+//                     ScopedStream.
 //    * No-heap:       string_into, hex_into, StaticAliasTable, "4d6kh3"_dice.
 //    * Noise tables:  PerlinTable (faster, period 256).
 //    * Added:         log_normal, triangular, geometric, gamma, beta, in_ball,
-//                     rotation (quaternion), weighted_sample, password.
+//                     rotation (quaternion), weighted_sample, password,
+//                     negative_binomial, chi_squared, student_t, multinomial,
+//                     composition, derangement, in_triangle.
 //    * Tools:         AliasTable, ShuffleBag, MarkovChain.
-//    * Extras:        SecureRng / secure() (ChaCha8), Perlin, simplex, fractal
-//    noise,
+//    * Extras:        SecureRng / secure() (std::random_device), Perlin,
+//    simplex, fractal noise,
 //                     "..."_uuid literals, dice with kh/kl/! suffixes.
 //    * Engines:       SplitMix64, Xoshiro256StarStar (+jump), Pcg32, ChaCha8;
 //    any
@@ -70,19 +78,69 @@
 //    wrappers.
 //    * Range adaptors: v | rnd::shuffled, v | rnd::sampled(k), v | rnd::picked.
 // =============================================================================
+// Reproducibility: the same seed and calls give the same bits with every
+// compiler and CPU, for float and double on IEEE-754 hardware. The module uses
+// its own log/exp/sin/cos (rnd::math) and forbids fused multiply-add by itself
+// (see detail::mul). Check: rnd::math::bit_exact(). Exceptions: long double,
+// SecureRng, entropy seeds, std:: engines' own distributions, |angle| >= 2^20
+// in math::sin/cos. Do not build with -ffast-math, /fp:fast, or Clang's
+// -ffp-contract=fast.
+//
+// Parallel work: bind streams to TASKS, not threads:
+//     rnd::ScopedStream stream{master_seed, task_id};   // global() is now
+//     per-task
+//
+// File layout: platform layer, math, core types, engines, noise, UUID, weighted
+// tables, dice, lazy streams, Rng, distributions, global generator, free
+// functions, range adaptors, containers. There is no OS-specific code.
+// =============================================================================
+
 module;
 
-// Feature-test macros are not provided by `import std;`.
-#include <version>
+#include <version> // feature-test macros are not provided by `import std;`
 
 export module Random;
 
 import std;
 
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#elif defined(_MSC_VER)
+#pragma fp_contract(off)
+#endif
+
 namespace rnd::detail {
 
 using u32 = std::uint32_t;
 using u64 = std::uint64_t;
+
+// A product that is never fused with a following + or - into one FMA
+// instruction: fusing changes the last bits. Clang and MSVC obey the pragma
+// above. GCC does not support that pragma in modules, and
+// __builtin_assoc_barrier is dropped by its auto-vectorizer, so on GCC the
+// product passes through an empty asm statement: an opaque value in a
+// floating-point register, which cannot be fused. It also travels with
+// templates into the importing translation unit, so no -ffp-contract flag is
+// needed. The price: GCC does not vectorize these products. RULE: in
+// reproducible code every inexact floating-point product goes through mul().
+template <std::floating_point F>
+[[nodiscard]] constexpr F mul(F a, F b) noexcept {
+  F product = a * b;
+#if defined(__GNUC__) && !defined(__clang__)
+  if constexpr (std::numeric_limits<F>::digits <= 53) {
+    if (!std::is_constant_evaluated()) {
+#if defined(__SSE2_MATH__)
+      asm("" : "+x"(product));
+#elif defined(__aarch64__)
+      asm("" : "+w"(product));
+#else
+      asm("" : "+r"(product)); // every other GCC target: correct, but slower
+#endif
+    }
+  }
+#endif
+  return product;
+}
 
 struct U128 {
   u64 hi;
@@ -92,13 +150,13 @@ struct U128 {
 // Full 64x64 -> 128-bit product. A portable version is used in constant
 // evaluation.
 constexpr U128 mul128(u64 a, u64 b) noexcept {
-#ifdef __SIZEOF_INT128__
-  if !consteval {
+  if (!std::is_constant_evaluated()) {
+#if defined(__SIZEOF_INT128__)
     __extension__ typedef unsigned __int128 u128;
     const u128 p = static_cast<u128>(a) * b;
     return {static_cast<u64>(p >> 64), static_cast<u64>(p)};
-  }
 #endif
+  }
   constexpr u64 mask = 0xFFFF'FFFFull;
   const u64 a_lo = a & mask, a_hi = a >> 32;
   const u64 b_lo = b & mask, b_hi = b >> 32;
@@ -111,55 +169,209 @@ constexpr U128 mul128(u64 a, u64 b) noexcept {
           (mid << 32) | (p0 & mask)};
 }
 
-#if __has_builtin(__builtin_shufflevector)
-typedef std::uint32_t u32x4 __attribute__((vector_size(16)));
-
-// ChaCha8 block function on four lanes at once; the same output as the scalar
-// code.
-inline void chacha8_simd(const std::array<u32, 16> &in,
-                         std::array<u32, 16> &out) noexcept {
-  const u32x4 a0 = {in[0], in[1], in[2], in[3]},
-              b0 = {in[4], in[5], in[6], in[7]};
-  const u32x4 c0 = {in[8], in[9], in[10], in[11]},
-              d0 = {in[12], in[13], in[14], in[15]};
-  u32x4 a = a0, b = b0, c = c0, d = d0;
-  const auto quarters = [&] {
-    a += b;
-    d ^= a;
-    d = (d << 16) | (d >> 16);
-    c += d;
-    b ^= c;
-    b = (b << 12) | (b >> 20);
-    a += b;
-    d ^= a;
-    d = (d << 8) | (d >> 24);
-    c += d;
-    b ^= c;
-    b = (b << 7) | (b >> 25);
-  };
-  for (int round = 0; round < 8; round += 2) {
-    quarters(); // columns
-    b = __builtin_shufflevector(b, b, 1, 2, 3, 0);
-    c = __builtin_shufflevector(c, c, 2, 3, 0, 1);
-    d = __builtin_shufflevector(d, d, 3, 0, 1, 2);
-    quarters(); // diagonals
-    b = __builtin_shufflevector(b, b, 3, 0, 1, 2);
-    c = __builtin_shufflevector(c, c, 2, 3, 0, 1);
-    d = __builtin_shufflevector(d, d, 1, 2, 3, 0);
-  }
-  a += a0;
-  b += b0;
-  c += c0;
-  d += d0;
-  for (int i = 0; i < 4; ++i) {
-    const auto at = static_cast<std::size_t>(i);
-    out[at] = a[i];
-    out[at + 4] = b[i];
-    out[at + 8] = c[i];
-    out[at + 12] = d[i];
+// The same value with little-endian byte order in memory (std::byteswap is
+// missing from the std module of some libstdc++ releases).
+[[nodiscard]] constexpr u64 to_little_endian(u64 v) noexcept {
+  if constexpr (std::endian::native == std::endian::big) {
+    u64 out = 0;
+    for (int i = 0; i < 8; ++i, v >>= 8)
+      out = (out << 8) | (v & 0xFFu);
+    return out;
+  } else {
+    return v;
   }
 }
-#endif
+
+} // namespace rnd::detail
+
+/// log, exp, sin and cos that give the same bits with every compiler and
+/// standard library (fdlibm polynomials, IEEE-754 double, no fused
+/// multiply-add). float is computed in double. long double is passed to the
+/// standard library.
+export namespace rnd::math {
+
+/// False if the module's arithmetic is fused (e.g. Clang's -ffp-contract=fast),
+/// which breaks bit-exact results between CPUs. Worth a start-up check.
+[[nodiscard]] inline bool bit_exact() noexcept {
+  volatile double input = 0x1p-30;
+  const double e = input;
+  const double a = 1.0 + e, b = 1.0 - e;
+  return detail::mul(a, b) - 1.0 == 0.0; // the fused result would be -2^-60
+}
+
+template <std::floating_point F> [[nodiscard]] F log(F value) noexcept {
+  if constexpr (std::numeric_limits<F>::digits > 53)
+    return std::log(value);
+  else {
+    const auto x = static_cast<double>(value);
+    if (!(x > 0.0))
+      return static_cast<F>(x == 0.0
+                                ? -std::numeric_limits<double>::infinity()
+                                : std::numeric_limits<double>::quiet_NaN());
+    if (x > std::numeric_limits<double>::max())
+      return static_cast<F>(x);
+    int k = 0;
+    double m = std::frexp(x, &k); // exact: x = m * 2^k, m in [0.5, 1)
+    if (m < 0.70710678118654752440) {
+      m *= 2.0;
+      --k;
+    }
+    using detail::mul;
+    const double f = m - 1.0, s = f / (2.0 + f), z = mul(s, s), w = mul(z, z);
+    const double even =
+        mul(w, 3.999999999940941908e-01 +
+                   mul(w, 2.222219843214978396e-01 +
+                              mul(w, 1.531383769920937332e-01)));
+    const double odd =
+        mul(z, 6.666666666666735130e-01 +
+                   mul(w, 2.857142874366239149e-01 +
+                              mul(w, 1.818357216161805012e-01 +
+                                         mul(w, 1.479819860511658591e-01))));
+    const double half = mul(mul(0.5, f), f), n = k;
+    return static_cast<F>(mul(n, 6.93147180369123816490e-01) -
+                          ((half - (mul(s, half + odd + even) +
+                                    mul(n, 1.90821492927058770002e-10))) -
+                           f));
+  }
+}
+
+template <std::floating_point F> [[nodiscard]] F exp(F value) noexcept {
+  if constexpr (std::numeric_limits<F>::digits > 53)
+    return std::exp(value);
+  else {
+    const auto x = static_cast<double>(value);
+    if (x != x)
+      return value;
+    if (x > 709.782712893383973)
+      return std::numeric_limits<F>::infinity();
+    if (x < -745.13321910194110842)
+      return F{0};
+    using detail::mul;
+    const int k = static_cast<int>(mul(x, 1.44269504088896338700) +
+                                   (x < 0.0 ? -0.5 : 0.5));
+    const double kd = k;
+    const double hi = x - mul(kd, 6.93147180369123816490e-01),
+                 lo = mul(kd, 1.90821492927058770002e-10);
+    const double r = hi - lo, t = mul(r, r);
+    const double c =
+        r -
+        mul(t,
+            1.66666666666666019037e-01 +
+                mul(t,
+                    -2.77777777770154933936e-03 +
+                        mul(t,
+                            6.61375632143793436117e-05 +
+                                mul(t,
+                                    -1.65339022054652515390e-06 +
+                                        mul(t, 4.13813679705723846039e-08)))));
+    return static_cast<F>(
+        std::ldexp(1.0 - ((lo - mul(r, c) / (2.0 - c)) - hi), k));
+  }
+}
+
+/// log(1 + x), accurate for small x.
+template <std::floating_point F> [[nodiscard]] F log1p(F x) noexcept {
+  const F u = F{1} + x;
+  if (u == F{1})
+    return x;
+  if (!(u > F{0}) || u > std::numeric_limits<F>::max())
+    return log(u);
+  return detail::mul(log(u), x / (u - F{1}));
+}
+
+/// exp(x) - 1, accurate for small x.
+template <std::floating_point F> [[nodiscard]] F expm1(F x) noexcept {
+  const F u = exp(x);
+  if (u == F{1})
+    return x;
+  const F less = u - F{1};
+  if (less == F{-1} || u > std::numeric_limits<F>::max())
+    return less;
+  return detail::mul(less, x) / log(u);
+}
+
+template <std::floating_point F> [[nodiscard]] F cbrt(F x) noexcept {
+  if (x == F{0} || x != x || x - x != F{0})
+    return x;
+  const F a = x < F{0} ? -x : x;
+  F y = exp(log(a) / F{3});
+  y = (F{2} * y + a / detail::mul(y, y)) / F{3}; // one Newton step
+  return x < F{0} ? -y : y;
+}
+
+} // namespace rnd::math
+
+namespace rnd::detail {
+
+// sin (shift 0) or cos (shift 1) of an angle; |x| < 2^20 for the portable path.
+inline double sine(double x, int shift) noexcept {
+  const auto n = static_cast<std::int64_t>(mul(x, 6.36619772367581382433e-01) +
+                                           (x < 0.0 ? -0.5 : 0.5));
+  const double q = static_cast<double>(n);
+  const double r =
+      (x - mul(q, 1.57079632673412561417)) - mul(q, 6.07710050650619224932e-11);
+  const double z = mul(r, r);
+  const int quadrant = static_cast<int>((n + shift) & 3);
+  double v = 0.0;
+  if ((quadrant & 1) == 0) {
+    v = r +
+        mul(mul(r, z),
+            -1.66666666666666324348e-01 +
+                mul(z,
+                    8.33333333332248946124e-03 +
+                        mul(z,
+                            -1.98412698298579493134e-04 +
+                                mul(z,
+                                    2.75573137070700676789e-06 +
+                                        mul(z,
+                                            -2.50507602534068634195e-08 +
+                                                mul(z,
+                                                    1.58969099521155010221e-10))))));
+  } else {
+    v = 1.0 - 0.5 * z +
+        mul(mul(z, z),
+            4.16666666666666019037e-02 +
+                mul(z,
+                    -1.38888888888741095749e-03 +
+                        mul(z,
+                            2.48015872894767294178e-05 +
+                                mul(z,
+                                    -2.75573143513906633035e-07 +
+                                        mul(z,
+                                            2.08757232129817482790e-09 +
+                                                mul(z,
+                                                    -1.13596475577881948265e-11))))));
+  }
+  return quadrant >= 2 ? -v : v;
+}
+
+} // namespace rnd::detail
+
+export namespace rnd::math {
+
+template <std::floating_point F> [[nodiscard]] F sin(F x) noexcept {
+  if constexpr (std::numeric_limits<F>::digits > 53)
+    return std::sin(x);
+  else {
+    if (!(x > F(-0x1p20) && x < F(0x1p20)))
+      return std::sin(x);
+    return static_cast<F>(detail::sine(static_cast<double>(x), 0));
+  }
+}
+
+template <std::floating_point F> [[nodiscard]] F cos(F x) noexcept {
+  if constexpr (std::numeric_limits<F>::digits > 53)
+    return std::cos(x);
+  else {
+    if (!(x > F(-0x1p20) && x < F(0x1p20)))
+      return std::cos(x);
+    return static_cast<F>(detail::sine(static_cast<double>(x), 1));
+  }
+}
+
+} // namespace rnd::math
+
+namespace rnd::detail {
 
 // Joins two 32-bit words into one 64-bit word.
 constexpr u64 join_u32(u32 high, u32 low) noexcept {
@@ -201,7 +413,6 @@ template <std::floating_point F> constexpr F to_unit(u64 x) noexcept {
 // Unbiased number in [0, n) - Lemire's method (almost division-free).
 template <std::uniform_random_bit_generator G>
 constexpr u64 bounded(G &g, u64 n) {
-  [[assume(n != 0)]];
   auto m = mul128(draw_u64(g), n);
   if (m.lo < n) {
     const u64 threshold = (0 - n) % n;
@@ -231,6 +442,73 @@ template <class E> constexpr E make_engine(u64 seed_value) {
   }
 }
 
+constexpr bool is_ascii(std::string_view text) noexcept {
+  return std::ranges::all_of(
+      text, [](char c) { return static_cast<unsigned char>(c) < 0x80; });
+}
+
+// The code points of a UTF-8 string, each as a piece of it; nullopt if it is
+// not valid UTF-8.
+constexpr std::optional<std::vector<std::string_view>>
+utf8_split(std::string_view text) {
+  std::vector<std::string_view> out;
+  for (std::size_t i = 0; i < text.size();) {
+    const auto lead = static_cast<unsigned char>(text[i]);
+    const std::size_t length = lead < 0x80   ? 1
+                               : lead < 0xC2 ? 0
+                               : lead < 0xE0 ? 2
+                               : lead < 0xF0 ? 3
+                               : lead < 0xF5 ? 4
+                                             : 0;
+    if (length == 0 || length > text.size() - i)
+      return std::nullopt;
+    for (std::size_t k = 1; k < length; ++k)
+      if ((static_cast<unsigned char>(text[i + k]) & 0xC0) != 0x80)
+        return std::nullopt;
+    if (length > 2) { // overlong forms, surrogates, values above U+10FFFF
+      const auto second = static_cast<unsigned char>(text[i + 1]);
+      if ((lead == 0xE0 && second < 0xA0) || (lead == 0xED && second > 0x9F) ||
+          (lead == 0xF0 && second < 0x90) || (lead == 0xF4 && second > 0x8F))
+        return std::nullopt;
+    }
+    out.push_back(text.substr(i, length));
+    i += length;
+  }
+  return out;
+}
+
+// True for valid UTF-8 with at least one character longer than a byte.
+constexpr bool is_multibyte(std::string_view text) {
+  return !is_ascii(text) && utf8_split(text).has_value();
+}
+
+// False for NaN and infinities (std::isfinite is not constexpr everywhere yet).
+template <std::floating_point F> constexpr bool is_finite(F v) noexcept {
+  return v - v == F{0};
+}
+
+// ln(k!) for a non-negative integer k. std::lgamma writes a global on some
+// systems.
+inline double log_factorial(double k) noexcept {
+  if (k < 10.0) {
+    double sum = 0.0;
+    for (double i = 2.0; i <= k; i += 1.0)
+      sum += math::log(i);
+    return sum;
+  }
+  return mul(k, math::log(k)) - k +
+         mul(0.5, math::log(mul(2.0 * std::numbers::pi, k))) +
+         1.0 / mul(12.0, k) - 1.0 / mul(mul(mul(360.0, k), k), k);
+}
+
+// log1p(x) / x and expm1(x) / x, continuous at 0 (for the Zipf sampler).
+inline double log1p_over(double x) noexcept {
+  return std::fabs(x) > 1e-8 ? math::log1p(x) / x : 1.0 - x / 2.0;
+}
+inline double expm1_over(double x) noexcept {
+  return std::fabs(x) > 1e-8 ? math::expm1(x) / x : 1.0 + x / 2.0;
+}
+
 // Seed sequence that takes its words from another generator. It lets split()
 // fill the whole state of a child engine instead of expanding a single 64-bit
 // seed.
@@ -254,52 +532,84 @@ concept word_keyed_engine =
     std::same_as<std::ranges::range_value_t<typename E::key_type>, u32> &&
     std::constructible_from<E, const typename E::key_type &>;
 
+inline constexpr std::array<double, 8> normal_a{
+    {3.3871328727963666080e+0, 1.3314166789178437745e+2,
+     1.9715909503065514427e+3, 1.3731693765509461125e+4,
+     4.5921953931549871457e+4, 6.7265770927008700853e+4,
+     3.3430575583588128105e+4, 2.5090809287301226727e+3}};
+inline constexpr std::array<double, 8> normal_b{
+    {1.0, 4.2313330701600911252e+1, 6.8718700749205790830e+2,
+     5.3941960214247511077e+3, 2.1213794301586595867e+4,
+     3.9307895800092710610e+4, 2.8729085735721942674e+4,
+     5.2264952788528545610e+3}};
+inline constexpr std::array<double, 8> normal_c{
+    {1.42343711074968357734e+0, 4.63033784615654529590e+0,
+     5.76949722146069140550e+0, 3.64784832476320460504e+0,
+     1.27045825245236838258e+0, 2.41780725177450611770e-1,
+     2.27238449892691845833e-2, 7.74545014278341407640e-4}};
+inline constexpr std::array<double, 8> normal_d{
+    {1.0, 2.05319162663775882187e+0, 1.67638483018380384940e+0,
+     6.89767334985100004550e-1, 1.48103976427480074590e-1,
+     1.51986665636164571966e-2, 5.47593808499534494600e-4,
+     1.05075007164441684324e-9}};
+inline constexpr std::array<double, 8> normal_e{
+    {6.65790464350110377720e+0, 5.46378491116411436990e+0,
+     1.78482653991729133580e+0, 2.96560571828504891230e-1,
+     2.65321895265761230930e-2, 1.24266094738807843860e-3,
+     2.71155556874348757815e-5, 2.01033439929228813265e-7}};
+inline constexpr std::array<double, 8> normal_f{
+    {1.0, 5.99832206555887937690e-1, 1.36929880922735805310e-1,
+     1.48753612908506148525e-2, 7.86869131145613259100e-4,
+     1.84631831751005468180e-5, 1.42151175831644588870e-7,
+     2.04426310338993978564e-15}};
+
+[[nodiscard]] constexpr double horner(double x,
+                                      const std::array<double, 8> &c) noexcept {
+  double r = c[7];
+  for (std::size_t i = 7; i-- > 0;)
+    r = mul(r, x) + c[i];
+  return r;
+}
+
+// Central region |q| <= 0.425 (85 % of draws): only + - * /.
+[[nodiscard]] constexpr double normal_central(double q) noexcept {
+  const double r = 0.180625 - mul(q, q);
+  return mul(q, horner(r, normal_a)) / horner(r, normal_b);
+}
+
 // Inverse CDF of the standard normal distribution for p in (0, 1): algorithm
-// AS241 (M. Wichura, 1988). The central 85 % of the range uses only + - * /.
-inline double inverse_normal_cdf(double p) noexcept {
-  const auto poly = [](double x, const std::array<double, 8> &c) {
-    double r = c[7];
-    for (std::size_t i = 7; i-- > 0;)
-      r = r * x + c[i];
-    return r;
-  };
+// AS241 (M. Wichura, 1988).
+[[nodiscard]] inline double inverse_normal_cdf(double p) noexcept {
   const double q = p - 0.5;
-  if (std::fabs(q) <= 0.425) {
-    const double r = 0.180625 - q * q;
-    return q *
-           poly(r, {3.3871328727963666080e+0, 1.3314166789178437745e+2,
-                    1.9715909503065514427e+3, 1.3731693765509461125e+4,
-                    4.5921953931549871457e+4, 6.7265770927008700853e+4,
-                    3.3430575583588128105e+4, 2.5090809287301226727e+3}) /
-           poly(r, {1.0, 4.2313330701600911252e+1, 6.8718700749205790830e+2,
-                    5.3941960214247511077e+3, 2.1213794301586595867e+4,
-                    3.9307895800092710610e+4, 2.8729085735721942674e+4,
-                    5.2264952788528545610e+3});
-  }
-  double r = std::sqrt(-std::log(q < 0.0 ? p : 1.0 - p));
+  if (std::fabs(q) <= 0.425)
+    return normal_central(q);
+  double r = std::sqrt(-math::log(q < 0.0 ? p : 1.0 - p));
   double x = 0.0;
   if (r <= 5.0) {
     r -= 1.6;
-    x = poly(r, {1.42343711074968357734e+0, 4.63033784615654529590e+0,
-                 5.76949722146069140550e+0, 3.64784832476320460504e+0,
-                 1.27045825245236838258e+0, 2.41780725177450611770e-1,
-                 2.27238449892691845833e-2, 7.74545014278341407640e-4}) /
-        poly(r, {1.0, 2.05319162663775882187e+0, 1.67638483018380384940e+0,
-                 6.89767334985100004550e-1, 1.48103976427480074590e-1,
-                 1.51986665636164571966e-2, 5.47593808499534494600e-4,
-                 1.05075007164441684324e-9});
+    x = horner(r, normal_c) / horner(r, normal_d);
   } else {
     r -= 5.0;
-    x = poly(r, {6.65790464350110377720e+0, 5.46378491116411436990e+0,
-                 1.78482653991729133580e+0, 2.96560571828504891230e-1,
-                 2.65321895265761230930e-2, 1.24266094738807843860e-3,
-                 2.71155556874348757815e-5, 2.01033439929228813265e-7}) /
-        poly(r, {1.0, 5.99832206555887937690e-1, 1.36929880922735805310e-1,
-                 1.48753612908506148525e-2, 7.86869131145613259100e-4,
-                 1.84631831751005468180e-5, 1.42151175831644588870e-7,
-                 2.04426310338993978564e-15});
+    x = horner(r, normal_e) / horner(r, normal_f);
   }
   return q < 0.0 ? -x : x;
+}
+
+// The midpoint of one of 2^52 cells: strictly inside (0, 1).
+[[nodiscard]] constexpr double open_unit(u64 word) noexcept {
+  return (static_cast<double>(word >> 12) + 0.5) * 0x1p-52;
+}
+
+// Parameter checks shared by Rng and rnd::dist.
+[[nodiscard]] inline bool positive(double v) noexcept {
+  return v > 0.0 && std::isfinite(v);
+}
+[[nodiscard]] inline bool valid_weight(double v) noexcept {
+  return v >= 0.0 && std::isfinite(v);
+}
+// Below 1e-300 the logarithm of a gamma value is not representable.
+[[nodiscard]] inline bool valid_shape(double v) noexcept {
+  return v >= 1e-300 && std::isfinite(v);
 }
 
 } // namespace rnd::detail
@@ -308,10 +618,11 @@ export namespace rnd {
 
 // ----------------------------------------------------------------- concepts --
 
-/// Integral types except bool.
+/// Integral types up to 64 bits, except bool.
 template <class T>
 concept integer_type =
-    std::integral<T> && !std::same_as<std::remove_cv_t<T>, bool>;
+    std::integral<T> && !std::same_as<std::remove_cv_t<T>, bool> &&
+    sizeof(T) <= sizeof(std::uint64_t); // 128-bit integers would be truncated
 
 /// Anything with a std::seed_seq-style `generate(first, last)` member.
 template <class S>
@@ -329,6 +640,8 @@ enum class Error : std::uint8_t {
   parse_error,       ///< the string could not be parsed
   out_of_range,      ///< a parameter is outside the allowed limits
   invalid_state,     ///< an engine state that the engine cannot work with
+  invalid_alphabet,  ///< multi-byte characters where one byte per character is
+                     ///< required
 };
 
 [[nodiscard]] constexpr std::string_view message(Error e) noexcept {
@@ -347,6 +660,8 @@ enum class Error : std::uint8_t {
     return "value out of range";
   case Error::invalid_state:
     return "invalid engine state";
+  case Error::invalid_alphabet:
+    return "alphabet has multi-byte characters";
   }
   std::unreachable();
 }
@@ -378,7 +693,7 @@ summarize_weights(W &&weights) {
   std::size_t count = 0;
   for (auto &&w : weights) {
     const auto x = static_cast<double>(w);
-    if (!std::isfinite(x) || x < 0.0)
+    if (!valid_weight(x))
       return std::unexpected{Error::invalid_weight};
     total += x;
     ++count;
@@ -611,6 +926,21 @@ public:
     return std::rotr(xorshifted, rot);
   }
 
+  /// The same as `delta` calls of operator(), in O(log delta).
+  constexpr void advance(std::uint64_t delta) noexcept {
+    std::uint64_t multiplier = 6364136223846793005ull, increment = inc_;
+    std::uint64_t total_multiplier = 1, total_increment = 0;
+    for (; delta != 0; delta >>= 1) {
+      if ((delta & 1u) != 0) {
+        total_multiplier *= multiplier;
+        total_increment = total_increment * multiplier + increment;
+      }
+      increment *= multiplier + 1;
+      multiplier *= multiplier;
+    }
+    state_ = total_multiplier * state_ + total_increment;
+  }
+
   /// Exports {state, increment}; feeding them to set_state() resumes the exact
   /// sequence.
   [[nodiscard]] constexpr state_type get_state() const noexcept {
@@ -647,7 +977,7 @@ private:
 };
 
 /// ChaCha8 - a stream cipher used as a cryptographically strong generator.
-/// It is secure ONLY with a secret 256-bit key: use SecureRng{} or
+/// Rng<ChaCha8> is the reproducible variant; for secrets use SecureRng or
 /// rnd::secure(). Seeding from a 64-bit number is for reproducible tests, never
 /// for secrets. No forward secrecy or fork() protection; the implementation is
 /// not audited.
@@ -742,12 +1072,6 @@ private:
         static_cast<std::uint32_t>(counter >> 32),
         0u,
         0u};
-#if __has_builtin(__builtin_shufflevector)
-    if !consteval {
-      detail::chacha8_simd(input, block_);
-      return;
-    }
-#endif
     auto x = input;
     const auto quarter = [&x](std::size_t a, std::size_t b, std::size_t c,
                               std::size_t d) {
@@ -788,6 +1112,173 @@ static_assert(std::uniform_random_bit_generator<Pcg32>);
 static_assert(serializable_engine<SplitMix64>);
 static_assert(serializable_engine<Xoshiro256StarStar>);
 static_assert(serializable_engine<Pcg32>);
+
+/// Four xoshiro256** generators advanced together (auto-vectorized), for
+/// filling large buffers. Lane i is the seeded generator after i jumps, so the
+/// lanes never overlap. Output order: lane 0, 1, 2, 3, 0, ... on every
+/// platform.
+class Xoshiro256x4 {
+public:
+  using result_type = std::uint64_t;
+  using state_type =
+      std::array<std::uint64_t, 21>; ///< {words[16], buffer[4], used}
+  static constexpr result_type min() noexcept { return 0; }
+  static constexpr result_type max() noexcept {
+    return std::numeric_limits<result_type>::max();
+  }
+
+  [[nodiscard]] state_type get_state() const noexcept {
+    state_type state{};
+    for (std::size_t i = 0; i < 16; ++i)
+      state[i] = s_[i / 4][i % 4];
+    std::ranges::copy(buffer_, state.begin() + 16);
+    state[20] = used_;
+    return state;
+  }
+
+  [[nodiscard]] std::expected<void, Error>
+  set_state(const state_type &state) noexcept {
+    if (state[20] > 4)
+      return std::unexpected{Error::invalid_state};
+    for (std::size_t lane = 0; lane < 4;
+         ++lane) // an all-zero lane would stay zero
+      if ((state[lane] | state[4 + lane] | state[8 + lane] |
+           state[12 + lane]) == 0)
+        return std::unexpected{Error::invalid_state};
+    for (std::size_t i = 0; i < 16; ++i)
+      s_[i / 4][i % 4] = state[i];
+    std::ranges::copy_n(state.begin() + 16, 4, buffer_.begin());
+    used_ = static_cast<std::size_t>(state[20]);
+    return {};
+  }
+
+  friend bool operator==(const Xoshiro256x4 &a,
+                         const Xoshiro256x4 &b) noexcept {
+    return a.get_state() == b.get_state();
+  }
+
+  explicit Xoshiro256x4(std::uint64_t seed = 0) noexcept {
+    Xoshiro256StarStar lane{seed};
+    for (std::size_t i = 0; i < 4; ++i) {
+      const auto words = lane.get_state();
+      for (std::size_t w = 0; w < 4; ++w)
+        s_[w][i] = words[w];
+      lane.jump();
+    }
+  }
+
+  result_type operator()() noexcept {
+    if (used_ == 4) {
+      blocks(buffer_.data(), 1);
+      used_ = 0;
+    }
+    return buffer_[used_++];
+  }
+
+  /// The same values as out.size() calls of operator(), without the per-call
+  /// overhead.
+  void fill(std::span<std::uint64_t> out) noexcept {
+    std::size_t i = 0;
+    while (i < out.size() && used_ != 4)
+      out[i++] = buffer_[used_++];
+    const std::size_t whole = (out.size() - i) / 4;
+    if (whole != 0)
+      blocks(out.data() + i, whole);
+    for (i += whole * 4; i < out.size(); ++i)
+      out[i] = (*this)();
+  }
+
+  /// Doubles in [0, 1), the same mapping as Rng::unit().
+  void fill_unit(std::span<double> out) noexcept {
+    std::array<std::uint64_t, 256> words{};
+    while (!out.empty()) {
+      const std::size_t n = std::min(out.size(), words.size());
+      fill(std::span{words}.first(n));
+      for (std::size_t i = 0; i < n; ++i)
+        out[i] = detail::to_unit<double>(words[i]);
+      out = out.subspan(n);
+    }
+  }
+
+private:
+  // Plain C++ on pairs of lanes: compilers turn it into SIMD instructions
+  // (SSE2, AVX2, NEON) without intrinsics or vector extensions.
+  struct Pair {
+    std::uint64_t v[2];
+    static Pair xored(Pair x, Pair y) noexcept {
+      return {{x.v[0] ^ y.v[0], x.v[1] ^ y.v[1]}};
+    }
+    static Pair sum(Pair x, Pair y) noexcept {
+      return {{x.v[0] + y.v[0], x.v[1] + y.v[1]}};
+    }
+    static Pair shifted(Pair x, int k) noexcept {
+      return {{x.v[0] << k, x.v[1] << k}};
+    }
+    static Pair rotated(Pair x, int k) noexcept {
+      return {{std::rotl(x.v[0], k), std::rotl(x.v[1], k)}};
+    }
+  };
+
+  void blocks(std::uint64_t *out, std::size_t count) noexcept {
+    using State =
+        std::array<std::array<Pair, 2>, 4>; // state word, pair of lanes
+    auto v = std::bit_cast<State>(s_);
+    for (; count != 0; --count, out += 4) {
+      for (std::size_t half = 0; half < 2; ++half) {
+        Pair a = v[0][half], b = v[1][half], c = v[2][half], d = v[3][half];
+        Pair r =
+            Pair::rotated(Pair::sum(b, Pair::shifted(b, 2)), 7); // * 5, rotl 7
+        r = Pair::sum(r, Pair::shifted(r, 3));                   // * 9
+        out[2 * half] = r.v[0];
+        out[2 * half + 1] = r.v[1];
+        const Pair t = Pair::shifted(b, 17);
+        c = Pair::xored(c, a);
+        d = Pair::xored(d, b);
+        b = Pair::xored(b, c);
+        a = Pair::xored(a, d);
+        c = Pair::xored(c, t);
+        d = Pair::rotated(d, 45);
+        v[0][half] = a;
+        v[1][half] = b;
+        v[2][half] = c;
+        v[3][half] = d;
+      }
+    }
+    s_ = std::bit_cast<std::array<std::array<std::uint64_t, 4>, 4>>(v);
+  }
+
+  std::array<std::array<std::uint64_t, 4>, 4> s_{}; // s_[word][lane]
+  std::array<std::uint64_t, 4> buffer_{};
+  std::size_t used_ = 4;
+};
+static_assert(std::uniform_random_bit_generator<Xoshiro256x4>);
+static_assert(serializable_engine<Xoshiro256x4>);
+
+/// The engine of SecureRng: every value comes from std::random_device, which
+/// the major standard libraries back with a hardware or OS generator. No key
+/// and no buffer is kept here. The C++ standard itself does not promise
+/// cryptographic quality: check your library (libstdc++ on x86 normally uses
+/// the CPU generator).
+class SecureEngine {
+public:
+  using result_type = std::uint64_t;
+  using secure_tag = void;
+  static constexpr result_type min() noexcept { return 0; }
+  static constexpr result_type max() noexcept {
+    return std::numeric_limits<result_type>::max();
+  }
+
+  [[nodiscard]] static SecureEngine from_entropy() noexcept { return {}; }
+
+  /// Throws if the system cannot provide random numbers.
+  result_type operator()() {
+    static_assert(std::random_device::min() == 0 &&
+                  std::random_device::max() == 0xFFFF'FFFFu);
+    static thread_local std::random_device device;
+    const std::uint64_t high = device();
+    return (high << 32) | device();
+  }
+};
 
 using DefaultEngine = Xoshiro256StarStar;
 
@@ -860,7 +1351,7 @@ constexpr F grad2(std::size_t index, F dx, F dy) noexcept {
   constexpr std::array<std::array<F, 2>, 8> gradients{
       {{1, 0}, {-1, 0}, {0, 1}, {0, -1}, {d, d}, {-d, d}, {d, -d}, {-d, -d}}};
   const auto &g = gradients[index];
-  return g[0] * dx + g[1] * dy;
+  return mul(g[0], dx) + mul(g[1], dy);
 }
 
 // The 3D version uses the 12 cube-edge directions; index is 0..11.
@@ -870,11 +1361,11 @@ constexpr F grad3(std::size_t index, F dx, F dy, F dz) noexcept {
   const F b = (index & 2u) != 0 ? F{-1} : F{1};
   switch (index >> 2) {
   case 0:
-    return a * dx + b * dy;
+    return mul(a, dx) + mul(b, dy);
   case 1:
-    return a * dx + b * dz;
+    return mul(a, dx) + mul(b, dz);
   default:
-    return a * dy + b * dz;
+    return mul(a, dy) + mul(b, dz);
   }
 }
 
@@ -897,6 +1388,45 @@ constexpr F gradient_dot(u64 seed, std::int64_t cx, std::int64_t cy,
   return grad3(static_cast<std::size_t>(((h >> 32) * 12) >> 32), dx, dy, dz);
 }
 
+template <std::floating_point F> constexpr F fade(F t) noexcept {
+  return mul(mul(mul(t, t), t), mul(t, mul(t, F{6}) - F{15}) + F{10});
+}
+
+template <std::floating_point F> constexpr F lerp_fast(F a, F b, F t) noexcept {
+  return a + mul(b - a, t);
+}
+
+// The result of a noise function for coordinates outside its domain.
+template <std::floating_point F, class... C>
+constexpr F noise_invalid(C... v) noexcept {
+  return ((v != v) || ...) ? std::numeric_limits<F>::quiet_NaN() : F{0};
+}
+
+// Perlin interpolation over one lattice cell; corner(i, j[, k]) is the gradient
+// dot product at that corner. Shared by the hashing and the table variants.
+template <std::floating_point F, class Corner>
+constexpr F perlin_cell(F fx, F fy, Corner corner) noexcept {
+  const F u = fade(fx);
+  const F bottom = lerp_fast(corner(0, 0), corner(1, 0), u);
+  const F top = lerp_fast(corner(0, 1), corner(1, 1), u);
+  return std::clamp(
+      mul(lerp_fast(bottom, top, fade(fy)), std::numbers::sqrt2_v<F>), F{-1},
+      F{1});
+}
+
+template <std::floating_point F, class Corner>
+constexpr F perlin_cell(F fx, F fy, F fz, Corner corner) noexcept {
+  const F u = fade(fx), v = fade(fy);
+  const F front = lerp_fast(lerp_fast(corner(0, 0, 0), corner(1, 0, 0), u),
+                            lerp_fast(corner(0, 1, 0), corner(1, 1, 0), u), v);
+  const F back = lerp_fast(lerp_fast(corner(0, 0, 1), corner(1, 0, 1), u),
+                           lerp_fast(corner(0, 1, 1), corner(1, 1, 1), u), v);
+  // The raw maximum is about 1.03635.
+  return std::clamp(
+      mul(lerp_fast(front, back, fade(fz)), static_cast<F>(0.964L)), F{-1},
+      F{1});
+}
+
 } // namespace rnd::detail
 
 export namespace rnd {
@@ -909,24 +1439,13 @@ struct PerlinNoiseFn {
   [[nodiscard]] constexpr F operator()(F x, F y,
                                        std::uint64_t seed = 0) const noexcept {
     if (!detail::noise_domain(x) || !detail::noise_domain(y))
-      return (x != x || y != y) ? std::numeric_limits<F>::quiet_NaN() : F{0};
+      return detail::noise_invalid<F>(x, y);
     const std::int64_t x0 = detail::floor_int(x), y0 = detail::floor_int(y);
     const F fx = x - static_cast<F>(x0), fy = y - static_cast<F>(y0);
-
-    const auto fade = [](F t) {
-      return t * t * t * (t * (t * F{6} - F{15}) + F{10});
-    };
-    const auto mix = [](F a, F b, F t) { return a + (b - a) * t; };
-
-    const F u = fade(fx);
-    const F bottom =
-        mix(detail::gradient_dot(seed, x0, y0, fx, fy),
-            detail::gradient_dot(seed, x0 + 1, y0, fx - F{1}, fy), u);
-    const F top = mix(
-        detail::gradient_dot(seed, x0, y0 + 1, fx, fy - F{1}),
-        detail::gradient_dot(seed, x0 + 1, y0 + 1, fx - F{1}, fy - F{1}), u);
-    return std::clamp(mix(bottom, top, fade(fy)) * std::numbers::sqrt2_v<F>,
-                      F{-1}, F{1});
+    return detail::perlin_cell(fx, fy, [&](int i, int j) {
+      return detail::gradient_dot(seed, x0 + i, y0 + j, fx - static_cast<F>(i),
+                                  fy - static_cast<F>(j));
+    });
   }
 };
 inline constexpr PerlinNoiseFn perlin_noise_2d{};
@@ -944,10 +1463,10 @@ struct SimplexNoiseFn {
     constexpr F unskew =
         static_cast<F>(0.211324865405187118L); // (3 - sqrt(3)) / 6
 
-    const F s = (x + y) * skew;
+    const F s = detail::mul(x + y, skew);
     const std::int64_t i = detail::floor_int(x + s),
                        j = detail::floor_int(y + s);
-    const F t = static_cast<F>(i + j) * unskew;
+    const F t = detail::mul(static_cast<F>(i + j), unskew);
     const F x0 = x - (static_cast<F>(i) - t), y0 = y - (static_cast<F>(j) - t);
 
     // Which of the two triangles of the skewed cell contains the point.
@@ -955,18 +1474,19 @@ struct SimplexNoiseFn {
     const std::int64_t j1 = 1 - i1;
 
     const auto corner = [seed](std::int64_t cx, std::int64_t cy, F dx, F dy) {
-      F falloff = F{1} / F{2} - dx * dx - dy * dy;
+      F falloff = F{1} / F{2} - detail::mul(dx, dx) - detail::mul(dy, dy);
       if (falloff <= F{0})
         return F{0};
-      falloff *= falloff;
-      return falloff * falloff * detail::gradient_dot(seed, cx, cy, dx, dy);
+      falloff = detail::mul(falloff, falloff);
+      return detail::mul(detail::mul(falloff, falloff),
+                         detail::gradient_dot(seed, cx, cy, dx, dy));
     };
     const F sum = corner(i, j, x0, y0) +
                   corner(i + i1, j + j1, x0 - static_cast<F>(i1) + unskew,
                          y0 - static_cast<F>(j1) + unskew) +
                   corner(i + 1, j + 1, x0 - F{1} + F{2} * unskew,
                          y0 - F{1} + F{2} * unskew);
-    return std::clamp(sum * F{99}, F{-1}, F{1});
+    return std::clamp(detail::mul(sum, F{99}), F{-1}, F{1});
   }
 };
 inline constexpr SimplexNoiseFn simplex_noise_2d{};
@@ -978,31 +1498,16 @@ struct PerlinNoise3Fn {
                                        std::uint64_t seed = 0) const noexcept {
     if (!detail::noise_domain(x) || !detail::noise_domain(y) ||
         !detail::noise_domain(z))
-      return (x != x || y != y || z != z) ? std::numeric_limits<F>::quiet_NaN()
-                                          : F{0};
+      return detail::noise_invalid<F>(x, y, z);
     const std::int64_t x0 = detail::floor_int(x), y0 = detail::floor_int(y),
                        z0 = detail::floor_int(z);
     const F fx = x - static_cast<F>(x0), fy = y - static_cast<F>(y0),
             fz = z - static_cast<F>(z0);
-
-    const auto fade = [](F t) {
-      return t * t * t * (t * (t * F{6} - F{15}) + F{10});
-    };
-    const auto mix = [](F a, F b, F t) { return a + (b - a) * t; };
-    const auto corner = [&](std::int64_t i, std::int64_t j, std::int64_t k) {
+    return detail::perlin_cell(fx, fy, fz, [&](int i, int j, int k) {
       return detail::gradient_dot(
           seed, x0 + i, y0 + j, z0 + k, fx - static_cast<F>(i),
           fy - static_cast<F>(j), fz - static_cast<F>(k));
-    };
-
-    const F u = fade(fx), v = fade(fy);
-    const F front = mix(mix(corner(0, 0, 0), corner(1, 0, 0), u),
-                        mix(corner(0, 1, 0), corner(1, 1, 0), u), v);
-    const F back = mix(mix(corner(0, 0, 1), corner(1, 0, 1), u),
-                       mix(corner(0, 1, 1), corner(1, 1, 1), u), v);
-    // The raw maximum is about 1.03635.
-    return std::clamp(mix(front, back, fade(fz)) * static_cast<F>(0.964L),
-                      F{-1}, F{1});
+    });
   }
 };
 inline constexpr PerlinNoise3Fn perlin_noise_3d{};
@@ -1019,11 +1524,11 @@ struct SimplexNoise3Fn {
     constexpr F skew = F{1} / F{3};
     constexpr F unskew = F{1} / F{6};
 
-    const F s = (x + y + z) * skew;
+    const F s = detail::mul(x + y + z, skew);
     const std::int64_t i = detail::floor_int(x + s),
                        j = detail::floor_int(y + s),
                        k = detail::floor_int(z + s);
-    const F t = static_cast<F>(i + j + k) * unskew;
+    const F t = detail::mul(static_cast<F>(i + j + k), unskew);
     const F x0 = x - (static_cast<F>(i) - t), y0 = y - (static_cast<F>(j) - t),
             z0 = z - (static_cast<F>(k) - t);
 
@@ -1031,16 +1536,18 @@ struct SimplexNoise3Fn {
     // 0..3.
     const auto corner = [&](std::int64_t a, std::int64_t b, std::int64_t c,
                             int step) {
-      const F shift = static_cast<F>(step) * unskew;
+      const F shift = detail::mul(static_cast<F>(step), unskew);
       const F dx = x0 - static_cast<F>(a) + shift;
       const F dy = y0 - static_cast<F>(b) + shift;
       const F dz = z0 - static_cast<F>(c) + shift;
-      F falloff = F{1} / F{2} - dx * dx - dy * dy - dz * dz;
+      F falloff = F{1} / F{2} - detail::mul(dx, dx) - detail::mul(dy, dy) -
+                  detail::mul(dz, dz);
       if (falloff <= F{0})
         return F{0};
-      falloff *= falloff;
-      return falloff * falloff *
-             detail::gradient_dot(seed, i + a, j + b, k + c, dx, dy, dz);
+      falloff = detail::mul(falloff, falloff);
+      return detail::mul(
+          detail::mul(falloff, falloff),
+          detail::gradient_dot(seed, i + a, j + b, k + c, dx, dy, dz));
     };
 
     // Ranks of the coordinates choose which of the six tetrahedra contains the
@@ -1052,7 +1559,7 @@ struct SimplexNoise3Fn {
     const F sum = corner(0, 0, 0, 0) + corner(rx >= 2, ry >= 2, rz >= 2, 1) +
                   corner(rx >= 1, ry >= 1, rz >= 1, 2) + corner(1, 1, 1, 3);
     // The raw maximum is about 1 / 76.88.
-    return std::clamp(sum * static_cast<F>(76.8L), F{-1}, F{1});
+    return std::clamp(detail::mul(sum, static_cast<F>(76.8L)), F{-1}, F{1});
   }
 };
 inline constexpr SimplexNoise3Fn simplex_noise_3d{};
@@ -1076,59 +1583,93 @@ public:
   template <std::floating_point F = double>
   [[nodiscard]] constexpr F noise_2d(F x, F y) const noexcept {
     if (!detail::noise_domain(x) || !detail::noise_domain(y))
-      return (x != x || y != y) ? std::numeric_limits<F>::quiet_NaN() : F{0};
+      return detail::noise_invalid<F>(x, y);
     const std::int64_t x0 = detail::floor_int(x), y0 = detail::floor_int(y);
     const F fx = x - static_cast<F>(x0), fy = y - static_cast<F>(y0);
     const std::size_t xi = cell(x0), yi = cell(y0);
-    const auto corner = [&](std::size_t i, std::size_t j) {
+    return detail::perlin_cell(fx, fy, [&](std::size_t i, std::size_t j) {
       return detail::grad2(perm_[perm_[xi + i] + yi + j] & 7u,
                            fx - static_cast<F>(i), fy - static_cast<F>(j));
-    };
-    const F u = fade(fx);
-    const F bottom = mix(corner(0, 0), corner(1, 0), u);
-    const F top = mix(corner(0, 1), corner(1, 1), u);
-    return std::clamp(mix(bottom, top, fade(fy)) * std::numbers::sqrt2_v<F>,
-                      F{-1}, F{1});
+    });
   }
 
   template <std::floating_point F = double>
   [[nodiscard]] constexpr F noise_3d(F x, F y, F z) const noexcept {
     if (!detail::noise_domain(x) || !detail::noise_domain(y) ||
         !detail::noise_domain(z))
-      return (x != x || y != y || z != z) ? std::numeric_limits<F>::quiet_NaN()
-                                          : F{0};
+      return detail::noise_invalid<F>(x, y, z);
     const std::int64_t x0 = detail::floor_int(x), y0 = detail::floor_int(y),
                        z0 = detail::floor_int(z);
     const F fx = x - static_cast<F>(x0), fy = y - static_cast<F>(y0),
             fz = z - static_cast<F>(z0);
     const std::size_t xi = cell(x0), yi = cell(y0), zi = cell(z0);
-    const auto corner = [&](std::size_t i, std::size_t j, std::size_t k) {
-      const std::size_t h = perm_[perm_[perm_[xi + i] + yi + j] + zi + k];
-      return detail::grad3(h % 12, fx - static_cast<F>(i),
-                           fy - static_cast<F>(j), fz - static_cast<F>(k));
-    };
-    const F u = fade(fx), v = fade(fy);
-    const F front = mix(mix(corner(0, 0, 0), corner(1, 0, 0), u),
-                        mix(corner(0, 1, 0), corner(1, 1, 0), u), v);
-    const F back = mix(mix(corner(0, 0, 1), corner(1, 0, 1), u),
-                       mix(corner(0, 1, 1), corner(1, 1, 1), u), v);
-    return std::clamp(mix(front, back, fade(fz)) * static_cast<F>(0.964L),
-                      F{-1}, F{1});
+    return detail::perlin_cell(
+        fx, fy, fz, [&](std::size_t i, std::size_t j, std::size_t k) {
+          const std::size_t h = perm_[perm_[perm_[xi + i] + yi + j] + zi + k];
+          return detail::grad3(h % 12, fx - static_cast<F>(i),
+                               fy - static_cast<F>(j), fz - static_cast<F>(k));
+        });
   }
 
 private:
   static constexpr std::size_t cell(std::int64_t v) noexcept {
     return static_cast<std::size_t>(static_cast<std::uint64_t>(v) & 255u);
   }
-  template <class F> static constexpr F fade(F t) noexcept {
-    return t * t * t * (t * (t * F{6} - F{15}) + F{10});
-  }
-  template <class F> static constexpr F mix(F a, F b, F t) noexcept {
-    return a + (b - a) * t;
-  }
-
   std::array<std::uint8_t, 512> perm_{};
 };
+
+/// Worley (cellular) noise: the distance to the nearest of the feature points,
+/// one per unit cell. 0 at a point, at most sqrt(2): cells, stones, cracked
+/// ground. NaN and huge coordinates behave as in the other noise functions.
+struct WorleyNoiseFn {
+  template <std::floating_point F>
+  [[nodiscard]] constexpr F operator()(F x, F y,
+                                       std::uint64_t seed = 0) const noexcept {
+    if (!detail::noise_domain(x) || !detail::noise_domain(y))
+      return (x != x || y != y) ? std::numeric_limits<F>::quiet_NaN() : F{0};
+    const std::int64_t x0 = detail::floor_int(x), y0 = detail::floor_int(y);
+    const F fx = x - static_cast<F>(x0), fy = y - static_cast<F>(y0);
+    F best = 8; // squared; the own cell alone gives at most 2
+    // Points further than two cells away are at distance >= 2, so 5x5 is
+    // enough.
+    for (const int j : {0, -1, 1, -2, 2}) {
+      for (const int i : {0, -1, 1, -2, 2}) {
+        if (gap(fx, i) + gap(fy, j) >= best)
+          continue;
+        const std::uint64_t h =
+            stream_seed(stream_seed(seed, static_cast<std::uint64_t>(x0 + i)),
+                        static_cast<std::uint64_t>(y0 + j));
+        const F dx = static_cast<F>(i) + detail::to_unit<F>(h) - fx;
+        const F dy =
+            static_cast<F>(j) + detail::to_unit<F>(SplitMix64{h}()) - fy;
+        best = std::min(best, detail::mul(dx, dx) + detail::mul(dy, dy));
+      }
+    }
+    return root(best);
+  }
+
+private:
+  // Squared distance from the position f in [0, 1) to the cell `offset` away.
+  template <class F> static constexpr F gap(F f, int offset) noexcept {
+    if (offset == 0)
+      return F{0};
+    const F d = offset < 0 ? f - static_cast<F>(offset + 1)
+                           : static_cast<F>(offset) - f;
+    return detail::mul(d, d);
+  }
+  // std::sqrt is not constexpr everywhere yet.
+  template <class F> static constexpr F root(F v) noexcept {
+    if (!std::is_constant_evaluated())
+      return std::sqrt(v);
+    if (v <= F{0})
+      return F{0};
+    F r = v < F{1} ? F{1} : v;
+    for (int i = 0; i < 64; ++i)
+      r = (r + v / r) / F{2};
+    return r;
+  }
+};
+inline constexpr WorleyNoiseFn worley_noise_2d{};
 
 /// Fractal 3D noise over any base noise(x, y, z, seed).
 /// The functor is not copied, so a stateful one keeps its changes.
@@ -1141,12 +1682,15 @@ fractal_noise_3d(F x, F y, F z, Noise &&noise, std::uint64_t seed = 0,
                  std::type_identity_t<F> lacunarity = F{2}) {
   F sum = 0, amplitude = 1, norm = 0;
   for (unsigned i = 0; i < octaves; ++i) {
-    sum += amplitude * std::invoke_r<F>(noise, x, y, z, stream_seed(seed, i));
+    if (!detail::is_finite(norm + (amplitude < F{0} ? -amplitude : amplitude)))
+      break; // overflow
+    sum += detail::mul(amplitude,
+                       std::invoke_r<F>(noise, x, y, z, stream_seed(seed, i)));
     norm += amplitude < F{0} ? -amplitude : amplitude;
-    amplitude *= persistence;
-    x *= lacunarity;
-    y *= lacunarity;
-    z *= lacunarity;
+    amplitude = detail::mul(amplitude, persistence);
+    x = detail::mul(x, lacunarity);
+    y = detail::mul(y, lacunarity);
+    z = detail::mul(z, lacunarity);
   }
   return norm > F{0} ? sum / norm : F{0};
 }
@@ -1164,13 +1708,32 @@ fractal_noise_2d(F x, F y, Noise &&noise, std::uint64_t seed = 0,
                  std::type_identity_t<F> lacunarity = F{2}) {
   F sum = 0, amplitude = 1, norm = 0;
   for (unsigned i = 0; i < octaves; ++i) {
-    sum += amplitude * std::invoke_r<F>(noise, x, y, stream_seed(seed, i));
+    if (!detail::is_finite(norm + (amplitude < F{0} ? -amplitude : amplitude)))
+      break; // overflow
+    sum += detail::mul(amplitude,
+                       std::invoke_r<F>(noise, x, y, stream_seed(seed, i)));
     norm += amplitude < F{0} ? -amplitude : amplitude;
-    amplitude *= persistence;
-    x *= lacunarity;
-    y *= lacunarity;
+    amplitude = detail::mul(amplitude, persistence);
+    x = detail::mul(x, lacunarity);
+    y = detail::mul(y, lacunarity);
   }
   return norm > F{0} ? sum / norm : F{0};
+}
+
+/// Domain warping: samples the noise at coordinates shifted by fractal noise,
+/// which bends straight features into swirls. strength 0 gives plain noise(x,
+/// y, seed).
+template <std::floating_point F, class Noise = PerlinNoiseFn>
+  requires std::is_invocable_r_v<F, Noise &, F, F, std::uint64_t>
+[[nodiscard]] constexpr F
+warped_noise_2d(F x, F y, std::type_identity_t<F> strength = F{1},
+                std::uint64_t seed = 0, Noise &&noise = {}) {
+  const F dx = fractal_noise_2d(x, y, noise, stream_seed(seed, 101));
+  const F dy =
+      fractal_noise_2d(x + static_cast<F>(5.2L), y + static_cast<F>(1.3L),
+                       noise, stream_seed(seed, 202));
+  return std::invoke_r<F>(noise, x + detail::mul(strength, dx),
+                          y + detail::mul(strength, dy), seed);
 }
 
 /// Fractal Perlin noise.
@@ -1422,7 +1985,7 @@ public:
     double total = 0.0;
     for (auto &&w : weights) {
       const auto x = static_cast<double>(w);
-      if (!std::isfinite(x) || x < 0.0)
+      if (!detail::valid_weight(x))
         return std::unexpected{Error::invalid_weight};
       total += x;
       cumulative.push_back(total);
@@ -1441,7 +2004,8 @@ public:
 
   template <std::uniform_random_bit_generator G>
   [[nodiscard]] std::size_t operator()(G &g) const {
-    double target = detail::to_unit<double>(detail::draw_u64(g)) * total();
+    double target =
+        detail::mul(detail::to_unit<double>(detail::draw_u64(g)), total());
     // Rounding may produce total() itself, which could select a trailing zero
     // weight.
     if (target >= total())
@@ -1533,7 +2097,7 @@ public:
     const auto heaviest = static_cast<std::size_t>(
         std::ranges::max_element(scaled) - scaled.begin());
     for (double &x : scaled)
-      x = x / summary->total * static_cast<double>(n);
+      x = detail::mul(x / summary->total, static_cast<double>(n));
     std::vector<std::size_t> work(n);
     std::vector<detail::AliasColumn> columns(n);
     detail::build_alias(scaled, work, columns, heaviest);
@@ -1579,7 +2143,7 @@ public:
       return std::unexpected{Error::zero_total_weight};
     std::array<double, N> scaled{};
     for (std::size_t i = 0; i < N; ++i)
-      scaled[i] = weights[i] / total * static_cast<double>(N);
+      scaled[i] = detail::mul(weights[i] / total, static_cast<double>(N));
     std::array<std::size_t, N> work{};
     StaticAliasTable table;
     detail::build_alias(scaled, work, table.columns_, heaviest);
@@ -1616,7 +2180,7 @@ public:
     out.leaves_ = std::bit_ceil(values.size());
     out.tree_.assign(2 * out.leaves_, 0.0);
     for (std::size_t i = 0; i < values.size(); ++i) {
-      if (!(values[i] >= 0.0 && std::isfinite(values[i])))
+      if (!detail::valid_weight(values[i]))
         return std::unexpected{Error::invalid_weight};
       out.tree_[out.leaves_ + i] = values[i];
     }
@@ -1637,7 +2201,7 @@ public:
                                                double w) noexcept {
     if (i >= size_)
       return std::unexpected{Error::out_of_range};
-    if (!(w >= 0.0 && std::isfinite(w)))
+    if (!detail::valid_weight(w))
       return std::unexpected{Error::invalid_weight};
     const double old = tree_[leaves_ + i];
     update(i, w);
@@ -1653,7 +2217,8 @@ public:
   [[nodiscard]] std::expected<std::size_t, Error> operator()(G &g) const {
     if (!(total() > 0.0))
       return std::unexpected{Error::zero_total_weight};
-    double target = detail::to_unit<double>(detail::draw_u64(g)) * total();
+    double target =
+        detail::mul(detail::to_unit<double>(detail::draw_u64(g)), total());
     std::size_t node = 1;
     while (node < leaves_) {
       node *= 2;
@@ -2075,19 +2640,8 @@ public:
     return std::numeric_limits<result_type>::max();
   }
 
-  /// Entropy-keyed engines (ChaCha8) hold a secret: copying one would silently
-  /// repeat its output, so such an Rng is move-only. Write `auto& r =
-  /// rnd::secure();`.
-  static constexpr bool is_secure = requires { Engine::from_entropy(); };
-
-  Rng(const Rng &)
-    requires(!is_secure)
-  = default;
-  Rng &operator=(const Rng &)
-    requires(!is_secure)
-  = default;
-  Rng(Rng &&) = default;
-  Rng &operator=(Rng &&) = default;
+  /// True for SecureRng: no seed, no state export, no derived streams.
+  static constexpr bool is_secure = requires { typename Engine::secure_tag; };
 
   // ---- constructors and seeding ----
 
@@ -2131,48 +2685,74 @@ public:
     engine_ = Engine(seq);
   }
 
-  /// Engine access (deducing this: preserves the const/ref category).
-  [[nodiscard]] constexpr auto &&engine(this auto &&self) noexcept {
-    return std::forward<decltype(self)>(self).engine_;
+  /// Engine access; preserves the const/ref category.
+  [[nodiscard]] constexpr Engine &engine() & noexcept { return engine_; }
+  [[nodiscard]] constexpr const Engine &engine() const & noexcept {
+    return engine_;
+  }
+  [[nodiscard]] constexpr Engine &&engine() && noexcept {
+    return std::move(engine_);
+  }
+  [[nodiscard]] constexpr const Engine &&engine() const && noexcept {
+    return std::move(engine_);
   }
 
   /// A new generator seeded from this one. Engines that accept a seed sequence
   /// or a key of 32-bit words get as many words as they ask for; others get a
   /// 64-bit seed.
   [[nodiscard]] Rng split()
-    requires std::constructible_from<Engine, std::uint64_t>
+    requires(std::constructible_from<Engine, std::uint64_t> || is_secure)
   {
-    using Sequence = detail::DrawnSeedSequence<Rng>;
-    if constexpr (std::constructible_from<Engine, Sequence &>) {
-      Sequence seq{this};
-      return Rng(Engine(seq));
-    } else if constexpr (detail::word_keyed_engine<Engine>) {
-      typename Engine::key_type key{};
-      for (auto &&word : key)
-        word = next_u32();
-      return Rng(Engine(key));
+    if constexpr (is_secure) {
+      return Rng(Engine::from_entropy());
     } else {
-      return Rng(next_u64());
+      using Sequence = detail::DrawnSeedSequence<Rng>;
+      if constexpr (std::constructible_from<Engine, Sequence &>) {
+        Sequence seq{this};
+        return Rng(Engine(seq));
+      } else if constexpr (detail::word_keyed_engine<Engine>) {
+        typename Engine::key_type key{};
+        for (auto &&word : key)
+          word = next_u32();
+        return Rng(Engine(key));
+      } else {
+        return Rng(next_u64());
+      }
     }
+  }
+
+  /// An independent generator for a subsystem: rng.stream("loot"). The parent
+  /// is not advanced, and the result depends only on its current state and the
+  /// name, so derive the streams right after seeding.
+  [[nodiscard]] Rng stream(std::string_view name) const
+    requires(serializable_engine<Engine> && !is_secure &&
+             std::constructible_from<Engine, std::uint64_t>)
+  {
+    std::uint64_t key = seed_from(name);
+    auto state = engine_.get_state();
+    for_each_word(state, [&](auto word) { key = stream_seed(key, word); });
+    return Rng(key);
   }
 
   /// A copy that has "jumped" ahead (xoshiro): non-overlapping streams for
   /// parallel tasks.
-  [[nodiscard]] constexpr Rng jumped(this Rng self, unsigned times = 1)
+  [[nodiscard]] constexpr Rng jumped(unsigned times = 1) const
     requires requires(Engine &e) { e.jump(); }
   {
+    Rng copy = *this;
     while (times--)
-      self.engine_.jump();
-    return self;
+      copy.engine_.jump();
+    return copy;
   }
 
   /// Like jumped(), but with long jumps (2^192 steps each).
-  [[nodiscard]] constexpr Rng long_jumped(this Rng self, unsigned times = 1)
+  [[nodiscard]] constexpr Rng long_jumped(unsigned times = 1) const
     requires requires(Engine &e) { e.long_jump(); }
   {
+    Rng copy = *this;
     while (times--)
-      self.engine_.long_jump();
-    return self;
+      copy.engine_.long_jump();
+    return copy;
   }
 
   // ---- state export / import ----
@@ -2238,6 +2818,26 @@ public:
   // ---- raw bits ----
 
   constexpr result_type operator()() { return next_u64(); }
+
+  /// Draws from a distribution object or any callable taking the generator:
+  /// rng(table), rng(normal) where normal = rnd::dist::Normal::make(0,
+  /// 1).value().
+  template <class D>
+    requires std::invocable<D &, Rng &>
+  decltype(auto) operator()(D &&distribution) {
+    return std::invoke(distribution, *this);
+  }
+
+  /// n independent draws from the distribution.
+  template <class D>
+    requires std::invocable<D &, Rng &>
+  [[nodiscard]] auto many(D &&distribution, std::size_t n) {
+    std::vector<std::remove_cvref_t<std::invoke_result_t<D &, Rng &>>> out;
+    out.reserve(n);
+    for (std::size_t i = 0; i < n; ++i)
+      out.push_back(std::invoke(distribution, *this));
+    return out;
+  }
   [[nodiscard]] constexpr std::uint64_t next_u64() {
     return detail::draw_u64(engine_);
   }
@@ -2279,6 +2879,7 @@ public:
 
   /// Syntactic sugar (C++23 multidimensional subscript): rng[1, 6],
   /// rng[0.0, 1.0].
+#if defined(__cpp_multidimensional_subscript)
   template <integer_type T> [[nodiscard]] constexpr T operator[](T lo, T hi) {
     return integer(lo, hi);
   }
@@ -2286,6 +2887,7 @@ public:
   [[nodiscard]] constexpr F operator[](F lo, F hi) {
     return real(lo, hi);
   }
+#endif
 
   // ---- floating point ----
 
@@ -2294,8 +2896,13 @@ public:
     return detail::to_unit<F>(next_u64());
   }
 
-  /// [lo, hi); returns lo if lo == hi.
+  // Invalid parameters: functions that return a plain number give NaN and draw
+  // nothing; functions that return std::expected report an Error.
+
+  /// [lo, hi); returns lo if lo == hi. NaN for a NaN or infinite bound.
   template <std::floating_point F> [[nodiscard]] constexpr F real(F lo, F hi) {
+    if (!detail::is_finite(lo) || !detail::is_finite(hi))
+      return std::numeric_limits<F>::quiet_NaN();
     if (hi < lo)
       std::swap(lo, hi);
     if (lo == hi)
@@ -2303,10 +2910,11 @@ public:
     const F u = unit<F>();
     const F width = hi - lo;
     // The width of a huge range overflows to infinity; interpolate in that
-    // case.
+    // case. Not std::lerp: its formula differs between standard libraries. The
+    // width only overflows when lo < 0 < hi, so this form cannot overflow.
     const F result = width <= std::numeric_limits<F>::max()
-                         ? lo + width * u
-                         : std::lerp(lo, hi, u);
+                         ? lo + detail::mul(width, u)
+                         : detail::mul(u, hi) + detail::mul(F{1} - u, lo);
     // Rounding may produce hi itself, which lies outside [lo, hi).
     if (result >= hi)
       return std::nextafter(hi, lo);
@@ -2319,9 +2927,10 @@ public:
   /// precision.
   template <std::floating_point F = double>
   [[nodiscard]] F normal(F mean = 0, F stddev = 1) {
-    // The midpoint of one of 2^52 cells: strictly inside (0, 1).
-    const double p = (static_cast<double>(next_u64() >> 12) + 0.5) * 0x1p-52;
-    return mean + stddev * static_cast<F>(detail::inverse_normal_cdf(p));
+    if (!detail::is_finite(mean) || !detail::is_finite(stddev) || stddev < 0)
+      return std::numeric_limits<F>::quiet_NaN();
+    const double z = detail::inverse_normal_cdf(detail::open_unit(next_u64()));
+    return mean + detail::mul(stddev, static_cast<F>(z));
   }
 
   /// The same as two calls of normal().
@@ -2339,10 +2948,12 @@ public:
       x = normal<F>(mean, stddev);
   }
 
-  /// Exponential distribution with parameter lambda.
+  /// Exponential distribution with parameter lambda > 0 (NaN otherwise).
   template <std::floating_point F = double>
   [[nodiscard]] F exponential(F lambda = 1) {
-    return -std::log(F{1} - unit<F>()) / lambda;
+    if (!detail::is_finite(lambda) || !(lambda > 0))
+      return std::numeric_limits<F>::quiet_NaN();
+    return (F{0} - math::log(F{1} - unit<F>())) / lambda; // never -0.0
   }
 
   /// Any distribution from <random>:
@@ -2377,15 +2988,15 @@ public:
   template <std::floating_point F = double>
   [[nodiscard]] std::array<F, 2> on_circle() {
     const F a = real<F>(0, F{2} * std::numbers::pi_v<F>);
-    return {std::cos(a), std::sin(a)};
+    return {math::cos(a), math::sin(a)};
   }
 
   /// A point inside a disk of the given radius (uniform by area).
   template <std::floating_point F = double>
   [[nodiscard]] std::array<F, 2> in_disk(F radius = 1) {
-    const F r = radius * std::sqrt(unit<F>());
+    const F r = detail::mul(radius, std::sqrt(unit<F>()));
     const F a = real<F>(0, F{2} * std::numbers::pi_v<F>);
-    return {r * std::cos(a), r * std::sin(a)};
+    return {detail::mul(r, math::cos(a)), detail::mul(r, math::sin(a))};
   }
 
   /// A point on the unit sphere (uniform).
@@ -2393,8 +3004,8 @@ public:
   [[nodiscard]] std::array<F, 3> on_sphere() {
     const F z = real<F>(-1, 1);
     const F a = real<F>(0, F{2} * std::numbers::pi_v<F>);
-    const F s = std::sqrt(std::max(F{0}, F{1} - z * z));
-    return {s * std::cos(a), s * std::sin(a), z};
+    const F s = std::sqrt(std::max(F{0}, F{1} - detail::mul(z, z)));
+    return {detail::mul(s, math::cos(a)), detail::mul(s, math::sin(a)), z};
   }
 
   // ---- ranges ----
@@ -2526,7 +3137,8 @@ public:
 
   /// A random permutation of 0..n-1.
   [[nodiscard]] std::vector<std::size_t> permutation(std::size_t n) {
-    auto p = std::views::iota(0uz, n) | std::ranges::to<std::vector>();
+    auto p =
+        std::views::iota(std::size_t{0}, n) | std::ranges::to<std::vector>();
     shuffle(p);
     return p;
   }
@@ -2560,7 +3172,7 @@ public:
   /// `reserve_hint` is the number of values you expect to pull, so the internal
   /// buffer is allocated once. The Rng must outlive the view.
   [[nodiscard]] auto distinct_indices(std::uint64_t n,
-                                      std::size_t reserve_hint = 0) {
+                                      std::size_t reserve_hint = 0) & {
     return GenerateView<DistinctStream<Rng>>{
         DistinctStream<Rng>{this, n, reserve_hint}};
   }
@@ -2638,19 +3250,19 @@ public:
 
   /// An infinite lazy stream: for (int x : rng.integers(1, 6) |
   /// std::views::take(10)). The Rng must outlive the view.
-  template <integer_type T> [[nodiscard]] auto integers(T lo, T hi) {
+  template <integer_type T> [[nodiscard]] auto integers(T lo, T hi) & {
     return GenerateView<IntegerStream<Rng, T>>{
         IntegerStream<Rng, T>{this, lo, hi}};
   }
 
-  template <std::floating_point F> [[nodiscard]] auto reals(F lo, F hi) {
+  template <std::floating_point F> [[nodiscard]] auto reals(F lo, F hi) & {
     return GenerateView<RealStream<Rng, F>>{RealStream<Rng, F>{this, lo, hi}};
   }
 
   /// Infinite lazy stream of normally distributed values. The Rng must outlive
   /// the view.
   template <std::floating_point F = double>
-  [[nodiscard]] auto normals(F mean = 0, F stddev = 1) {
+  [[nodiscard]] auto normals(F mean = 0, F stddev = 1) & {
     return GenerateView<NormalStream<Rng, F>>{
         NormalStream<Rng, F>{this, mean, stddev}};
   }
@@ -2681,11 +3293,12 @@ public:
     if constexpr (std::same_as<Layout, std::layout_left>) {
       for (index_type j = 0; j < matrix.extent(1); ++j)
         for (index_type i = 0; i < matrix.extent(0); ++i)
-          matrix[i, j] = real<F>(lo, hi); // C++23: multidimensional operator[]
+          matrix[std::array{i, j}] =
+              real<F>(lo, hi); // works without P2128 support
     } else {
       for (index_type i = 0; i < matrix.extent(0); ++i)
         for (index_type j = 0; j < matrix.extent(1); ++j)
-          matrix[i, j] = real<F>(lo, hi);
+          matrix[std::array{i, j}] = real<F>(lo, hi);
     }
   }
 #endif
@@ -2742,8 +3355,7 @@ public:
   constexpr void fill_bytes(std::span<std::byte> out) {
     while (!out.empty()) {
       std::uint64_t w = next_u64();
-      if constexpr (std::endian::native == std::endian::big)
-        w = std::byteswap(w);
+      w = detail::to_little_endian(w);
       const auto raw = std::bit_cast<std::array<std::byte, 8>>(w);
       const std::size_t n = std::min(out.size(), raw.size());
       std::copy_n(raw.begin(), n, out.begin());
@@ -2758,11 +3370,14 @@ public:
   }
 
   /// Fills the whole buffer with characters of the alphabet; no allocation, no
-  /// terminating zero. Error::empty_range for an empty alphabet.
+  /// terminating zero. Error::empty_range for an empty alphabet,
+  /// Error::invalid_alphabet for a UTF-8 alphabet with multi-byte characters.
   [[nodiscard]] constexpr std::expected<void, Error>
   string_into(std::span<char> out, std::string_view chars = charset::alnum) {
     if (chars.empty())
       return std::unexpected{Error::empty_range};
+    if (detail::is_multibyte(chars))
+      return std::unexpected{Error::invalid_alphabet};
     const std::uint64_t n = chars.size();
     if (n == 1) {
       std::ranges::fill(out, chars.front());
@@ -2795,18 +3410,25 @@ public:
     (void)string_into(out, charset::hex_lower);
   }
 
-  /// A string of characters from the alphabet (default [0-9a-zA-Z]). Empty for
-  /// an empty alphabet.
+  /// `length` characters from the alphabet (default [0-9a-zA-Z]); empty for an
+  /// empty alphabet. A valid UTF-8 alphabet ("абв") is used by code points, so
+  /// the result can be longer than `length` bytes. Other non-ASCII bytes are
+  /// used one by one.
   [[nodiscard]] std::string string(std::size_t length,
                                    std::string_view chars = charset::alnum) {
     std::string out;
     if (chars.empty())
       return out;
-    // The callback receives exactly `length`, not the capacity of the string.
-    out.resize_and_overwrite(length, [&](char *buf, std::size_t count) {
-      (void)string_into({buf, count}, chars);
-      return count;
-    });
+    if (!detail::is_ascii(chars)) {
+      if (const auto units = detail::utf8_split(chars)) {
+        for (std::size_t i = 0; i < length; ++i)
+          out += (*units)[below(units->size())];
+        return out;
+      }
+    }
+    // Not resize_and_overwrite: its callback must not throw, but an engine may.
+    out.resize(length);
+    (void)string_into(out, chars);
     return out;
   }
 
@@ -2820,9 +3442,8 @@ public:
   /// A random version 4 UUID.
   [[nodiscard]] Uuid uuid_v4() {
     std::array<std::uint64_t, 2> words{next_u64(), next_u64()};
-    if constexpr (std::endian::native == std::endian::big)
-      for (auto &word : words)
-        word = std::byteswap(word);
+    for (auto &word : words)
+      word = detail::to_little_endian(word);
     Uuid u{std::bit_cast<std::array<std::uint8_t, 16>>(words)};
     u.bytes[6] = static_cast<std::uint8_t>((u.bytes[6] & 0x0F) | 0x40);
     u.bytes[8] = static_cast<std::uint8_t>((u.bytes[8] & 0x3F) | 0x80);
@@ -2899,7 +3520,7 @@ public:
   /// exp(normal(mu, sigma)).
   template <std::floating_point F = double>
   [[nodiscard]] F log_normal(F mu = 0, F sigma = 1) {
-    return std::exp(normal<F>(mu, sigma));
+    return math::exp(normal<F>(mu, sigma));
   }
 
   /// Triangular distribution on [lo, hi] with the peak at `mode`.
@@ -2911,9 +3532,11 @@ public:
       return lo;
     const double width = hi - lo;
     const double u = unit<double>();
-    if (u < (mode - lo) / width)
-      return lo + std::sqrt(u * width * (mode - lo));
-    return hi - std::sqrt((1.0 - u) * width * (hi - mode));
+    const double rise = (mode - lo) / width, fall = (hi - mode) / width;
+    // Scaled so that width * width is never formed: it would overflow.
+    if (u < rise)
+      return lo + detail::mul(width, std::sqrt(detail::mul(u, rise)));
+    return hi - detail::mul(width, std::sqrt(detail::mul(1.0 - u, fall)));
   }
 
   /// Number of failures before the first success; p in (0, 1]. Saturates at
@@ -2924,7 +3547,7 @@ public:
     if (p == 1.0)
       return std::uint64_t{0};
     const double v =
-        std::floor(std::log(1.0 - unit<double>()) / std::log1p(-p));
+        std::floor(math::log(1.0 - unit<double>()) / math::log1p(-p));
     if (v >= 0x1p64)
       return std::numeric_limits<std::uint64_t>::max();
     return static_cast<std::uint64_t>(v);
@@ -2934,18 +3557,26 @@ public:
   /// finite).
   [[nodiscard]] std::expected<double, Error> gamma(double shape,
                                                    double scale = 1.0) {
-    if (!positive(shape) || !positive(scale))
+    if (!detail::valid_shape(shape) || !detail::positive(scale))
       return std::unexpected{Error::out_of_range};
-    return std::exp(log_gamma_draw(shape)) * scale;
+    if (shape > huge_shape)
+      return detail::mul(huge_gamma_draw(shape), scale);
+    return detail::mul(math::exp(log_gamma_draw(shape)), scale);
   }
 
   /// Beta distribution on [0, 1]; a and b positive and finite.
   [[nodiscard]] std::expected<double, Error> beta(double a, double b) {
-    if (!positive(a) || !positive(b))
+    if (!detail::valid_shape(a) || !detail::valid_shape(b))
       return std::unexpected{Error::out_of_range};
+    if (a > huge_shape &&
+        b > huge_shape) { // the logarithms would lose the spread
+      const double x = huge_gamma_draw(a);
+      const double y = huge_gamma_draw(b);
+      return 1.0 / (1.0 + y / x);
+    }
     const double x = log_gamma_draw(a);
     const double y = log_gamma_draw(b);
-    return 1.0 / (1.0 + std::exp(y - x));
+    return 1.0 / (1.0 + math::exp(y - x));
   }
 
   // ---- 3D ----
@@ -2953,9 +3584,9 @@ public:
   /// A point inside a ball of the given radius (uniform by volume).
   template <std::floating_point F = double>
   [[nodiscard]] std::array<F, 3> in_ball(F radius = 1) {
-    const F r = radius * std::cbrt(unit<F>());
+    const F r = detail::mul(radius, math::cbrt(unit<F>()));
     const auto [x, y, z] = on_sphere<F>();
-    return {r * x, r * y, r * z};
+    return {detail::mul(r, x), detail::mul(r, y), detail::mul(r, z)};
   }
 
   /// A uniformly distributed 3D rotation as a unit quaternion {x, y, z, w}
@@ -2967,7 +3598,8 @@ public:
     const F b = real<F>(0, F{2} * std::numbers::pi_v<F>);
     const F s = std::sqrt(F{1} - u);
     const F t = std::sqrt(u);
-    return {s * std::sin(a), s * std::cos(a), t * std::sin(b), t * std::cos(b)};
+    return {detail::mul(s, math::sin(a)), detail::mul(s, math::cos(a)),
+            detail::mul(t, math::sin(b)), detail::mul(t, math::cos(b))};
   }
 
   // ---- weighted sampling without replacement ----
@@ -2981,18 +3613,20 @@ public:
   weighted_sample(I &&items, W &&weights, std::size_t k) {
     using V = std::ranges::range_value_t<I>;
     const auto item_count = static_cast<std::size_t>(std::ranges::size(items));
-    std::vector<std::pair<double, std::size_t>> keys;
-    std::size_t index = 0;
+    std::vector<double> values;
     for (auto &&w : weights) {
       const auto x = static_cast<double>(w);
-      if (!std::isfinite(x) || x < 0.0)
+      if (!detail::valid_weight(x))
         return std::unexpected{Error::invalid_weight};
-      if (x > 0.0)
-        keys.emplace_back(std::log(1.0 - unit<double>()) / x, index);
-      ++index;
+      values.push_back(x);
     }
-    if (index != item_count)
+    if (values.size() != item_count)
       return std::unexpected{Error::size_mismatch};
+    // Only now draw: an error leaves the generator untouched.
+    std::vector<std::pair<double, std::size_t>> keys;
+    for (std::size_t i = 0; i < values.size(); ++i)
+      if (values[i] > 0.0)
+        keys.emplace_back(math::log(1.0 - unit<double>()) / values[i], i);
     const std::size_t take = std::min(k, keys.size());
     std::ranges::partial_sort(keys,
                               keys.begin() + static_cast<std::ptrdiff_t>(take),
@@ -3010,7 +3644,9 @@ public:
 
   /// A password with at least one character of every class, uniform among all
   /// such strings over the joined alphabet (rejection sampling). 1 to 8
-  /// classes. For real secrets: rnd::secure().password(20).
+  /// classes. Error::out_of_range if fewer than 1 in 10^7 random strings would
+  /// qualify (the rejection loop would practically never end). For real
+  /// secrets: rnd::secure().password(20).
   [[nodiscard]] std::expected<std::string, Error> password(
       std::size_t length,
       std::initializer_list<std::string_view> classes = {
@@ -3023,8 +3659,32 @@ public:
     for (const std::string_view cls : classes) {
       if (cls.empty())
         return std::unexpected{Error::empty_range};
+      if (detail::is_multibyte(cls))
+        return std::unexpected{Error::invalid_alphabet};
       alphabet += cls;
     }
+    // Inclusion-exclusion over the sets of missing classes; draws nothing.
+    double acceptance = 0.0;
+    for (unsigned missing = 0; missing < (1u << classes.size()); ++missing) {
+      const auto allowed = std::ranges::count_if(alphabet, [&](char c) {
+        unsigned bit = 1u;
+        for (const std::string_view cls : classes) {
+          if ((missing & bit) != 0 && cls.contains(c))
+            return false;
+          bit <<= 1;
+        }
+        return true;
+      });
+      const double term =
+          allowed == 0
+              ? 0.0
+              : std::exp(static_cast<double>(length) *
+                         std::log(static_cast<double>(allowed) /
+                                  static_cast<double>(alphabet.size())));
+      acceptance += std::popcount(missing) % 2 == 0 ? term : -term;
+    }
+    if (!(acceptance >= 1e-7))
+      return std::unexpected{Error::out_of_range};
     for (;;) {
       std::string out = string(length, alphabet);
       const bool complete =
@@ -3036,6 +3696,36 @@ public:
     }
   }
 
+  // ---- short identifiers ----
+
+  /// NanoID: URL-safe characters, 21 by default. For secrets use rnd::secure().
+  [[nodiscard]] std::string nanoid(std::size_t length = 21) {
+    return string(length, charset::base64url);
+  }
+
+  /// ULID: 26 Crockford base32 characters, 48-bit milliseconds then 80 random
+  /// bits, so text order follows time. Not monotonic within one millisecond.
+  [[nodiscard]] std::string
+  ulid(std::chrono::sys_time<std::chrono::milliseconds> when) {
+    constexpr std::string_view digits = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    std::string out(26, '0');
+    const auto put = [&](std::size_t first, std::size_t count,
+                         std::uint64_t value) {
+      for (std::size_t i = count; i-- > 0; value >>= 5)
+        out[first + i] = digits[static_cast<std::size_t>(value & 31u)];
+    };
+    const std::int64_t ms =
+        std::max<std::int64_t>(when.time_since_epoch().count(), 0);
+    put(0, 10, static_cast<std::uint64_t>(ms) & 0xFFFF'FFFF'FFFFull);
+    put(10, 8, next_u64() >> 24);
+    put(18, 8, next_u64() >> 24);
+    return out;
+  }
+  [[nodiscard]] std::string ulid() {
+    return ulid(std::chrono::floor<std::chrono::milliseconds>(
+        std::chrono::system_clock::now()));
+  }
+
   // ---- Poisson ----
 
   /// Poisson distribution, mean in [0, 1e9]. Unlike std::poisson_distribution
@@ -3045,40 +3735,223 @@ public:
     if (!(mean >= 0.0 && mean <= 1e9))
       return std::unexpected{Error::out_of_range};
     if (mean < 30.0) {
-      const double limit = std::exp(-mean);
+      const double limit = math::exp(-mean);
       std::uint64_t k = 0;
-      for (double p = unit<double>(); p > limit; p *= unit<double>())
+      for (double p = unit<double>(); p > limit;
+           p = detail::mul(p, unit<double>()))
         ++k;
       return k;
     }
-    const double b = 0.931 + 2.53 * std::sqrt(mean);
-    const double a = -0.059 + 0.02483 * b;
+    const double b = 0.931 + detail::mul(2.53, std::sqrt(mean));
+    const double a = -0.059 + detail::mul(0.02483, b);
     const double inv_alpha = 1.1239 + 1.1328 / (b - 3.4);
     const double v_r = 0.9277 - 3.6224 / (b - 2.0);
-    // Own ln(k!): std::lgamma writes a global variable on some systems.
-    const auto log_factorial = [](double k) {
-      if (k < 10.0) {
-        double sum = 0.0;
-        for (double i = 2.0; i <= k; i += 1.0)
-          sum += std::log(i);
-        return sum;
-      }
-      return k * std::log(k) - k + 0.5 * std::log(2.0 * std::numbers::pi * k) +
-             1.0 / (12.0 * k) - 1.0 / (360.0 * k * k * k);
-    };
     for (;;) {
       const double u = unit<double>() - 0.5;
       const double v = unit<double>();
       const double us = 0.5 - std::fabs(u);
-      const double k = std::floor((2.0 * a / us + b) * u + mean + 0.43);
+      const double k =
+          std::floor(detail::mul(2.0 * a / us + b, u) + mean + 0.43);
       if (us >= 0.07 && v <= v_r)
         return static_cast<std::uint64_t>(k);
       if (k < 0.0 || (us < 0.013 && v > us))
         continue;
-      if (std::log(v * inv_alpha / (a / (us * us) + b)) <=
-          k * std::log(mean) - mean - log_factorial(k))
+      if (math::log(detail::mul(v, inv_alpha) /
+                    (a / detail::mul(us, us) + b)) <=
+          detail::mul(k, math::log(mean)) - mean - detail::log_factorial(k))
         return static_cast<std::uint64_t>(k);
     }
+  }
+
+  // ---- binomial, Zipf, Dirichlet ----
+
+  /// Number of successes in `trials` independent tries; trials <= 1e9, p in [0,
+  /// 1].
+  [[nodiscard]] std::expected<std::uint64_t, Error>
+  binomial(std::uint64_t trials, double p) {
+    if (trials > 1'000'000'000 || !(p >= 0.0 && p <= 1.0))
+      return std::unexpected{Error::out_of_range};
+    const bool flipped = p > 0.5;
+    const double q = flipped ? 1.0 - p : p;
+    const std::uint64_t k =
+        q == 0.0 || trials == 0 ? 0 : binomial_small_p(trials, q);
+    return flipped ? trials - k : k;
+  }
+
+  /// Zipf: a rank in [1, n] with probability proportional to rank^-exponent
+  /// (word frequencies, popularity of items). n in [1, 2^52], exponent in (0,
+  /// 100]. Rejection-inversion (Hormann, Derflinger): no tables, O(1) per
+  /// value.
+  [[nodiscard]] std::expected<std::uint64_t, Error>
+  zipf(std::uint64_t n, double exponent = 1.0) {
+    if (n == 0 || n > (std::uint64_t{1} << 52) ||
+        !(exponent > 0.0 && exponent <= 100.0))
+      return std::unexpected{Error::out_of_range};
+    const auto h = [&](double x) {
+      return math::exp(detail::mul(-exponent, math::log(x)));
+    };
+    const auto integral = [&](double x) {
+      const double lx = math::log(x);
+      return detail::mul(detail::expm1_over(detail::mul(1.0 - exponent, lx)),
+                         lx);
+    };
+    const auto inverse = [&](double x) {
+      const double t = std::max(detail::mul(x, 1.0 - exponent), -1.0);
+      return math::exp(detail::mul(detail::log1p_over(t), x));
+    };
+    const double last = static_cast<double>(n);
+    const double low = integral(1.5) - 1.0;
+    const double high = integral(last + 0.5);
+    const double squeeze = 2.0 - inverse(integral(2.5) - h(2.0));
+    for (;;) {
+      const double u = high + detail::mul(unit<double>(), low - high);
+      const double x = inverse(u);
+      const double k = std::clamp(std::floor(x + 0.5), 1.0, last);
+      if (k - x <= squeeze || u >= integral(k + 0.5) - h(k))
+        return static_cast<std::uint64_t>(k);
+    }
+  }
+
+  /// Random shares that sum to 1 (Dirichlet distribution); every alpha
+  /// positive.
+  template <std::ranges::input_range W>
+    requires std::convertible_to<std::ranges::range_reference_t<W>, double>
+  [[nodiscard]] std::expected<std::vector<double>, Error>
+  dirichlet(W &&alphas) {
+    std::vector<double> out;
+    for (auto &&a : alphas)
+      out.push_back(static_cast<double>(a));
+    if (out.empty())
+      return std::unexpected{Error::empty_range};
+    if (!std::ranges::all_of(out,
+                             [](double a) { return detail::valid_shape(a); }))
+      return std::unexpected{Error::out_of_range};
+    // In log space, so that tiny alphas do not turn every share into 0 / 0.
+    for (double &v : out)
+      v = log_gamma_draw(v);
+    const double top = std::ranges::max(out);
+    double total = 0.0;
+    for (double &v : out) {
+      v = math::exp(v - top);
+      total += v;
+    }
+    for (double &v : out)
+      v /= total;
+    return out;
+  }
+
+  // ---- more counts and shares ----
+
+  /// Failures before the r-th success (r > 0 may be fractional), p in (0, 1].
+  /// Error::out_of_range also if the drawn Poisson rate exceeds 1e9.
+  [[nodiscard]] std::expected<std::uint64_t, Error>
+  negative_binomial(double r, double p) {
+    if (!detail::valid_shape(r) || !(p > 0.0 && p <= 1.0))
+      return std::unexpected{Error::out_of_range};
+    if (p == 1.0)
+      return std::uint64_t{0};
+    return gamma(r, (1.0 - p) / p).and_then([this](double rate) {
+      return poisson(rate);
+    });
+  }
+
+  /// Chi-squared with k > 0 degrees of freedom.
+  [[nodiscard]] std::expected<double, Error> chi_squared(double k) {
+    return gamma(k / 2.0, 2.0);
+  }
+
+  /// Student's t with nu > 0 degrees of freedom.
+  [[nodiscard]] std::expected<double, Error> student_t(double nu) {
+    return chi_squared(nu).transform(
+        [&](double chi) { return normal<double>() / std::sqrt(chi / nu); });
+  }
+
+  /// Splits `trials` (<= 1e9) into one count per weight; the counts sum to
+  /// trials.
+  template <std::ranges::input_range W>
+    requires std::convertible_to<std::ranges::range_reference_t<W>, double>
+  [[nodiscard]] std::expected<std::vector<std::uint64_t>, Error>
+  multinomial(std::uint64_t trials, W &&weights) {
+    if (trials > 1'000'000'000)
+      return std::unexpected{Error::out_of_range};
+    std::vector<double> values;
+    for (auto &&w : weights)
+      values.push_back(static_cast<double>(w));
+    const auto summary = detail::summarize_weights(values);
+    if (!summary)
+      return std::unexpected{summary.error()};
+    // rest[i] = sum of values[i..]: summing from the back keeps tiny tails
+    // exact.
+    std::vector<double> rest(values.size() + 1, 0.0);
+    for (std::size_t i = values.size(); i-- > 0;)
+      rest[i] = rest[i + 1] + values[i];
+    std::vector<std::uint64_t> counts(values.size(), 0);
+    for (std::size_t i = 0; i < values.size() && trials != 0; ++i) {
+      if (values[i] <= 0.0)
+        continue;
+      const double p =
+          std::min(values[i] / rest[i], 1.0); // 1 for the last positive weight
+      const auto taken = binomial(trials, p);
+      if (!taken)
+        return std::unexpected{taken.error()};
+      counts[i] = *taken;
+      trials -= *taken;
+    }
+    return counts;
+  }
+
+  /// `parts` non-negative integers that sum to `total`, every such split
+  /// equally likely (stat points, loot shares). parts in [1, 2^20], total <=
+  /// 2^62.
+  [[nodiscard]] std::expected<std::vector<std::uint64_t>, Error>
+  composition(std::uint64_t total, std::size_t parts) {
+    if (parts == 0 || parts > (1u << 20) || total > (std::uint64_t{1} << 62))
+      return std::unexpected{Error::out_of_range};
+    // Stars and bars: choose the places of parts - 1 bars.
+    const std::uint64_t places = total + (parts - 1);
+    std::vector<std::uint64_t> bars;
+    if (parts > 1)
+      bars = distinct<std::uint64_t>(0, places - 1, parts - 1);
+    std::ranges::sort(bars);
+    std::vector<std::uint64_t> out;
+    out.reserve(parts);
+    std::uint64_t next = 0;
+    for (const std::uint64_t bar : bars) {
+      out.push_back(bar - next);
+      next = bar + 1;
+    }
+    out.push_back(places - next);
+    return out;
+  }
+
+  /// A permutation of 0..n-1 that leaves no element in place (Secret Santa),
+  /// uniform among all of them. Error::out_of_range for n == 1.
+  [[nodiscard]] std::expected<std::vector<std::size_t>, Error>
+  derangement(std::size_t n) {
+    if (n == 1)
+      return std::unexpected{Error::out_of_range};
+    for (;;) { // about e attempts on average
+      auto p = permutation(n);
+      bool fixed = false;
+      for (std::size_t i = 0; i < n && !fixed; ++i)
+        fixed = p[i] == i;
+      if (!fixed)
+        return p;
+    }
+  }
+
+  /// A point inside the triangle abc, uniform by area.
+  template <std::floating_point F = double>
+  [[nodiscard]] std::array<F, 2>
+  in_triangle(std::array<F, 2> a, std::array<F, 2> b, std::array<F, 2> c) {
+    F u = unit<F>();
+    F v = unit<F>();
+    if (u + v > F{1}) { // fold the other half of the parallelogram back
+      u = F{1} - u;
+      v = F{1} - v;
+    }
+    return {a[0] + detail::mul(u, b[0] - a[0]) + detail::mul(v, c[0] - a[0]),
+            a[1] + detail::mul(u, b[1] - a[1]) + detail::mul(v, c[1] - a[1])};
   }
 
   // ---- evenly spread points ----
@@ -3089,11 +3962,12 @@ public:
   /// cells.
   [[nodiscard]] std::expected<std::vector<std::array<double, 2>>, Error>
   poisson_disk(double width, double height, double min_distance) {
-    if (!positive(width) || !positive(height) || !positive(min_distance))
+    if (!detail::positive(width) || !detail::positive(height) ||
+        !detail::positive(min_distance))
       return std::unexpected{Error::out_of_range};
     const double cell = min_distance / std::numbers::sqrt2;
-    const double columns_f = std::ceil(width / cell),
-                 rows_f = std::ceil(height / cell);
+    const double columns_f = std::max(std::ceil(width / cell), 1.0),
+                 rows_f = std::max(std::ceil(height / cell), 1.0);
     if (!(columns_f * rows_f <= 0x1p22))
       return std::unexpected{Error::out_of_range};
     const auto columns = static_cast<std::ptrdiff_t>(columns_f),
@@ -3125,8 +3999,10 @@ public:
           if (index == 0)
             continue;
           const auto &[px, py] = points[index - 1];
-          if ((px - x) * (px - x) + (py - y) * (py - y) <
-              min_distance * min_distance)
+          // In units of min_distance, so that the squares cannot underflow.
+          const double ex = (px - x) / min_distance,
+                       ey = (py - y) / min_distance;
+          if (detail::mul(ex, ex) + detail::mul(ey, ey) < 1.0)
             return false;
         }
       return true;
@@ -3139,9 +4015,11 @@ public:
       const auto [ox, oy] = points[active[slot]];
       bool placed = false;
       for (int attempt = 0; attempt < 30 && !placed; ++attempt) {
-        const double radius = min_distance * std::sqrt(real(1.0, 4.0));
+        const double radius =
+            detail::mul(min_distance, std::sqrt(real(1.0, 4.0)));
         const auto [dx, dy] = on_circle<double>();
-        const double x = ox + radius * dx, y = oy + radius * dy;
+        const double x = ox + detail::mul(radius, dx),
+                     y = oy + detail::mul(radius, dy);
         if (x >= 0.0 && x < width && y >= 0.0 && y < height && is_free(x, y)) {
           add(x, y);
           placed = true;
@@ -3173,16 +4051,17 @@ public:
   }
 
   /// Like dice(), but O(1) for more than 20 dice: a rounded normal
-  /// approximation (central limit theorem). Extreme totals are not exact, and
-  /// results may differ between math libraries; use dice() where that matters.
+  /// approximation (central limit theorem). Extreme totals are not exact; use
+  /// dice() where that matters.
   [[nodiscard]] std::int64_t dice_approx(std::uint32_t count,
                                          std::uint32_t sides) {
     if (count <= 20 || sides <= 1)
       return sides == 1 ? std::int64_t{count} : dice(count, sides);
     const double n = count;
     const double s = sides;
-    const double value =
-        std::round(normal(n * (s + 1) / 2, std::sqrt(n * (s * s - 1) / 12)));
+    const double value = std::round(
+        normal(detail::mul(n, s + 1) / 2,
+               std::sqrt(detail::mul(n, detail::mul(s, s) - 1) / 12)));
     const auto highest = static_cast<std::int64_t>(
         std::min<std::uint64_t>(std::uint64_t{count} * sides,
                                 std::numeric_limits<std::int64_t>::max()));
@@ -3253,23 +4132,33 @@ private:
   /// Logarithm of a Gamma(shape, 1) value (Marsaglia-Tsang). Working with the
   /// logarithm keeps tiny shapes from underflowing to zero.
   [[nodiscard]] double log_gamma_draw(double shape) {
+    if (shape > huge_shape)
+      return math::log(huge_gamma_draw(shape));
     double boost = 0.0;
     if (shape < 1.0) {
-      boost = std::log(1.0 - unit<double>()) / shape;
+      boost = math::log(1.0 - unit<double>()) / shape;
       shape += 1.0;
     }
     const double d = shape - 1.0 / 3.0;
-    const double c = 1.0 / std::sqrt(9.0 * d);
+    const double c = 1.0 / std::sqrt(detail::mul(9.0, d));
     for (;;) {
       const double x = normal<double>();
-      double v = 1.0 + c * x;
+      double v = 1.0 + detail::mul(c, x);
       if (v <= 0.0)
         continue;
-      v = v * v * v;
+      v = detail::mul(detail::mul(v, v), v);
       const double u = 1.0 - unit<double>();
-      if (std::log(u) < 0.5 * x * x + d * (1.0 - v + std::log(v)))
-        return std::log(d * v) + boost;
+      if (math::log(u) <
+          detail::mul(0.5 * x, x) + detail::mul(d, 1.0 - v + math::log(v)))
+        return math::log(detail::mul(d, v)) + boost;
     }
+  }
+
+  /// Above this shape Marsaglia-Tsang runs out of double precision, while the
+  /// normal limit is already accurate (its skew is below 2e-5).
+  static constexpr double huge_shape = 1e10;
+  [[nodiscard]] double huge_gamma_draw(double shape) {
+    return shape + detail::mul(std::sqrt(shape), normal<double>());
   }
 
   /// Calls fn for the state itself if it is one integer, else for each of its
@@ -3283,8 +4172,64 @@ private:
         fn(word);
   }
 
-  [[nodiscard]] static bool positive(double v) noexcept {
-    return v > 0.0 && std::isfinite(v);
+  /// binomial() for 0 < p <= 0.5: inversion for a small mean, BTRS (Hormann)
+  /// above.
+  [[nodiscard]] std::uint64_t binomial_small_p(std::uint64_t trials, double p) {
+    const double n = static_cast<double>(trials);
+    const double odds = p / (1.0 - p);
+    if (detail::mul(n, p) < 15.0) {
+      const double first = math::exp(detail::mul(n, math::log1p(-p)));
+      for (;;) {
+        double u = unit<double>();
+        double mass = first;
+        // The bound only guards against rounding in the far tail.
+        for (std::uint64_t k = 0; k <= std::min<std::uint64_t>(trials, 200);
+             ++k) {
+          if (u < mass)
+            return k;
+          u -= mass;
+          mass = detail::mul(
+              mass, detail::mul(odds, static_cast<double>(trials - k)) /
+                        static_cast<double>(k + 1));
+        }
+      }
+    }
+    using detail::mul;
+    const double deviation = std::sqrt(mul(mul(n, p), 1.0 - p));
+    const double b = 1.15 + mul(2.53, deviation);
+    const double a = -0.0873 + mul(0.0248, b) + mul(0.01, p);
+    const double c = mul(n, p) + 0.5;
+    const double v_r = 0.92 - 4.2 / b;
+    const double alpha = mul(2.83 + 5.1 / b, deviation);
+    const double mode = std::floor(mul(n + 1.0, p));
+    // The error of Stirling's formula for ln(k!).
+    const auto tail = [](double k) {
+      const double next = k + 1.0;
+      if (k < 10.0)
+        return detail::log_factorial(k) -
+               (detail::mul(k + 0.5, math::log(next)) - next +
+                detail::mul(0.5, math::log(2.0 * std::numbers::pi)));
+      const double square = detail::mul(next, next);
+      return (1.0 / 12.0 - (1.0 / 360.0 - 1.0 / 1260.0 / square) / square) /
+             next;
+    };
+    for (;;) {
+      const double u = unit<double>() - 0.5;
+      const double v = unit<double>();
+      const double us = 0.5 - std::fabs(u);
+      const double k = std::floor(mul(2.0 * a / us + b, u) + c);
+      if (!(k >= 0.0 && k <= n))
+        continue;
+      if (us >= 0.07 && v <= v_r)
+        return static_cast<std::uint64_t>(k);
+      const double bound =
+          mul(mode + 0.5, math::log((mode + 1.0) / mul(odds, n - mode + 1.0))) +
+          mul(n + 1.0, math::log((n - mode + 1.0) / (n - k + 1.0))) +
+          mul(k + 0.5, math::log(mul(odds, n - k + 1.0) / (k + 1.0))) +
+          tail(mode) + tail(n - mode) - tail(k) - tail(n - k);
+      if (math::log(mul(v, alpha) / (a / mul(us, us) + b)) <= bound)
+        return static_cast<std::uint64_t>(k);
+    }
   }
 
   /// Whether a range length can be handled by the 64-bit bounded generator.
@@ -3308,7 +4253,7 @@ private:
   /// remainder.
   template <std::ranges::forward_range W>
   [[nodiscard]] std::size_t pick_weighted(W &weights, double total) {
-    double target = unit<double>() * total;
+    double target = detail::mul(unit<double>(), total);
     std::size_t index = 0;
     std::size_t last_positive = 0;
     for (auto &&w : weights) {
@@ -3332,20 +4277,222 @@ static_assert(std::uniform_random_bit_generator<Rng<Pcg32>>);
 static_assert(serializable_engine<DefaultEngine>);
 
 using DefaultRng = Rng<DefaultEngine>;
-/// For passwords, tokens and keys. SecureRng{} takes a 256-bit key from the
-/// system.
-using SecureRng = Rng<ChaCha8>;
+/// For passwords, tokens and keys: draws from std::random_device (see
+/// SecureEngine).
+using SecureRng = Rng<SecureEngine>;
 
-/// A thread-local SecureRng. The first call in each thread reads a 256-bit key
-/// from std::random_device and THROWS if the system cannot provide it; there is
-/// deliberately no weaker fallback (unlike entropy_seed()).
-/// auto token = rnd::secure().string(32, rnd::charset::base64url);
+/// A thread-local SecureRng. Drawing from it THROWS if the system cannot
+/// provide random bytes; there is deliberately no weaker fallback (unlike
+/// entropy_seed()).
 [[nodiscard]] inline SecureRng &secure() {
   static thread_local SecureRng instance;
   return instance;
 }
 
 } // namespace rnd
+
+// ----------------------------------------------------- distribution objects --
+
+/// Distributions as values: parameters are checked once in make(), drawing
+/// cannot fail. Use rng(d), rng.many(d, n) or d(rng). Write your own the same
+/// way.
+export namespace rnd::dist {
+
+class Uniform {
+public:
+  [[nodiscard]] static std::expected<Uniform, Error> make(double lo,
+                                                          double hi) {
+    if (!(lo <= hi && detail::is_finite(lo) && detail::is_finite(hi)))
+      return std::unexpected{Error::out_of_range};
+    return Uniform{lo, hi};
+  }
+  template <class R> [[nodiscard]] double operator()(R &rng) const {
+    return rng.real(lo_, hi_);
+  }
+
+private:
+  Uniform(double lo, double hi) : lo_{lo}, hi_{hi} {}
+  double lo_, hi_;
+};
+
+class Normal {
+public:
+  [[nodiscard]] static std::expected<Normal, Error> make(double mean = 0.0,
+                                                         double stddev = 1.0) {
+    if (!(stddev >= 0.0 && detail::is_finite(stddev) &&
+          detail::is_finite(mean)))
+      return std::unexpected{Error::out_of_range};
+    return Normal{mean, stddev};
+  }
+  template <class R> [[nodiscard]] double operator()(R &rng) const {
+    return rng.normal(mean_, stddev_);
+  }
+
+private:
+  Normal(double mean, double stddev) : mean_{mean}, stddev_{stddev} {}
+  double mean_, stddev_;
+};
+
+class Exponential {
+public:
+  [[nodiscard]] static std::expected<Exponential, Error>
+  make(double lambda = 1.0) {
+    if (!(lambda > 0.0 && detail::is_finite(lambda)))
+      return std::unexpected{Error::out_of_range};
+    return Exponential{lambda};
+  }
+  template <class R> [[nodiscard]] double operator()(R &rng) const {
+    return rng.exponential(lambda_);
+  }
+
+private:
+  explicit Exponential(double lambda) : lambda_{lambda} {}
+  double lambda_;
+};
+
+class Poisson {
+public:
+  [[nodiscard]] static std::expected<Poisson, Error> make(double mean) {
+    if (!(mean >= 0.0 && mean <= 1e9))
+      return std::unexpected{Error::out_of_range};
+    return Poisson{mean};
+  }
+  template <class R> [[nodiscard]] std::uint64_t operator()(R &rng) const {
+    return *rng.poisson(mean_);
+  }
+
+private:
+  explicit Poisson(double mean) : mean_{mean} {}
+  double mean_;
+};
+
+class Binomial {
+public:
+  [[nodiscard]] static std::expected<Binomial, Error> make(std::uint64_t trials,
+                                                           double p) {
+    if (trials > 1'000'000'000 || !(p >= 0.0 && p <= 1.0))
+      return std::unexpected{Error::out_of_range};
+    return Binomial{trials, p};
+  }
+  template <class R> [[nodiscard]] std::uint64_t operator()(R &rng) const {
+    return *rng.binomial(trials_, p_);
+  }
+
+private:
+  Binomial(std::uint64_t trials, double p) : trials_{trials}, p_{p} {}
+  std::uint64_t trials_;
+  double p_;
+};
+
+class Gamma {
+public:
+  [[nodiscard]] static std::expected<Gamma, Error> make(double shape,
+                                                        double scale = 1.0) {
+    if (!detail::valid_shape(shape) || !detail::positive(scale))
+      return std::unexpected{Error::out_of_range};
+    return Gamma{shape, scale};
+  }
+  template <class R> [[nodiscard]] double operator()(R &rng) const {
+    return *rng.gamma(shape_, scale_);
+  }
+
+private:
+  Gamma(double shape, double scale) : shape_{shape}, scale_{scale} {}
+  double shape_, scale_;
+};
+
+class Weibull {
+public:
+  [[nodiscard]] static std::expected<Weibull, Error> make(double shape,
+                                                          double scale = 1.0) {
+    if (!(shape > 0.0 && detail::is_finite(shape) && scale > 0.0 &&
+          detail::is_finite(scale)))
+      return std::unexpected{Error::out_of_range};
+    return Weibull{shape, scale};
+  }
+  template <class R> [[nodiscard]] double operator()(R &rng) const {
+    const double e = -math::log(1.0 - rng.template unit<double>());
+    return e > 0.0 ? detail::mul(scale_, math::exp(math::log(e) / shape_))
+                   : 0.0;
+  }
+
+private:
+  Weibull(double shape, double scale) : shape_{shape}, scale_{scale} {}
+  double shape_, scale_;
+};
+
+class Cauchy {
+public:
+  [[nodiscard]] static std::expected<Cauchy, Error> make(double location = 0.0,
+                                                         double scale = 1.0) {
+    if (!(scale > 0.0 && detail::is_finite(scale) &&
+          detail::is_finite(location)))
+      return std::unexpected{Error::out_of_range};
+    return Cauchy{location, scale};
+  }
+  template <class R> [[nodiscard]] double operator()(R &rng) const {
+    // tan of a uniform angle in (-pi/2, pi/2); the cell midpoint avoids the
+    // poles.
+    const double u = detail::open_unit(rng.next_u64());
+    const double angle = detail::mul(std::numbers::pi, u - 0.5);
+    return location_ + detail::mul(scale_, math::sin(angle) / math::cos(angle));
+  }
+
+private:
+  Cauchy(double location, double scale) : location_{location}, scale_{scale} {}
+  double location_, scale_;
+};
+
+class LogNormal {
+public:
+  [[nodiscard]] static std::expected<LogNormal, Error>
+  make(double mu = 0.0, double sigma = 1.0) {
+    if (!(sigma >= 0.0 && detail::is_finite(sigma) && detail::is_finite(mu)))
+      return std::unexpected{Error::out_of_range};
+    return LogNormal{mu, sigma};
+  }
+  template <class R> [[nodiscard]] double operator()(R &rng) const {
+    return rng.log_normal(mu_, sigma_);
+  }
+
+private:
+  LogNormal(double mu, double sigma) : mu_{mu}, sigma_{sigma} {}
+  double mu_, sigma_;
+};
+
+class Beta {
+public:
+  [[nodiscard]] static std::expected<Beta, Error> make(double a, double b) {
+    if (!detail::valid_shape(a) || !detail::valid_shape(b))
+      return std::unexpected{Error::out_of_range};
+    return Beta{a, b};
+  }
+  template <class R> [[nodiscard]] double operator()(R &rng) const {
+    return *rng.beta(a_, b_);
+  }
+
+private:
+  Beta(double a, double b) : a_{a}, b_{b} {}
+  double a_, b_;
+};
+
+class Geometric {
+public:
+  [[nodiscard]] static std::expected<Geometric, Error> make(double p) {
+    if (!(p > 0.0 && p <= 1.0))
+      return std::unexpected{Error::out_of_range};
+    return Geometric{p};
+  }
+  template <class R> [[nodiscard]] std::uint64_t operator()(R &rng) const {
+    return *rng.geometric(p_);
+  }
+
+private:
+  explicit Geometric(double p) : p_{p} {}
+  double p_;
+};
+
+} // namespace rnd::dist
 
 namespace rnd::detail {
 
@@ -3367,6 +4514,8 @@ inline SharedSeed &shared_seed() noexcept {
 struct ThreadState {
   rnd::DefaultRng rng;
   std::uint64_t seen_epoch = 0;
+  std::size_t scopes =
+      0; // live ScopedStream objects: they defer process-wide reseeds
 };
 
 inline ThreadState &thread_state() noexcept {
@@ -3391,7 +4540,8 @@ export namespace rnd {
   // Relaxed is enough: the seed itself is read under the mutex, and a caller
   // that synchronized with seed_all_threads() is guaranteed to see the new
   // epoch.
-  if (shared.epoch.load(std::memory_order_relaxed) != state.seen_epoch) {
+  if (state.scopes == 0 &&
+      shared.epoch.load(std::memory_order_relaxed) != state.seen_epoch) {
     const std::scoped_lock lock{shared.mutex};
     state.seen_epoch = shared.epoch.load(std::memory_order_relaxed);
     state.rng = DefaultRng(stream_seed(shared.master, shared.next_stream++));
@@ -3402,8 +4552,8 @@ export namespace rnd {
 /// Reseeds the generators of ALL threads. The caller gets stream 0; other
 /// threads get streams 1, 2, ... in the order of their next use of global().
 /// Call it while no other thread is drawing numbers. If that order depends on
-/// scheduling, results are not reproducible per task: use
-/// Rng{stream_seed(master, task_id)} instead.
+/// scheduling, results are not reproducible per task: use ScopedStream{master,
+/// task_id} instead.
 inline void seed_all_threads(std::uint64_t s) {
   auto &state = detail::thread_state(); // constructed before taking the lock
   auto &shared = detail::shared_seed();
@@ -3414,6 +4564,38 @@ inline void seed_all_threads(std::uint64_t s) {
   state.rng = DefaultRng(stream_seed(s, 0));
   state.seen_epoch = shared.epoch.fetch_add(1, std::memory_order_release) + 1;
 }
+
+/// Makes global() (and every free function) of the current thread use the
+/// stream stream_seed(master, task_id) until the end of the scope. Results then
+/// depend on the task, not on the thread that runs it or the order of thread
+/// creation, so they are reproducible with thread pools and job systems. Scopes
+/// nest.
+///     parallel_for(tasks, [&](std::size_t id) {
+///         const rnd::ScopedStream stream{master, id};
+///         use(rnd::integer(1, 6));
+///     });
+/// Destroy it on the thread that created it; do not hold one across co_await,
+/// and do not call seed_all_threads() inside it. (rnd::uuid_v7() stays
+/// time-based and is not reproducible.)
+class [[nodiscard]] ScopedStream {
+public:
+  ScopedStream(std::uint64_t master, std::uint64_t task_id) noexcept
+      : previous_{detail::thread_state().rng} {
+    auto &state = detail::thread_state();
+    ++state.scopes;
+    state.rng = DefaultRng(stream_seed(master, task_id));
+  }
+  ~ScopedStream() {
+    auto &state = detail::thread_state();
+    state.rng = previous_;
+    --state.scopes;
+  }
+  ScopedStream(const ScopedStream &) = delete;
+  ScopedStream &operator=(const ScopedStream &) = delete;
+
+private:
+  DefaultRng previous_;
+};
 
 /// Reseeds the generator of the CURRENT thread only.
 inline void seed(std::uint64_t s) { global() = DefaultRng(s); }
@@ -3612,6 +4794,50 @@ template <std::ranges::random_access_range R>
            std::permutable<std::ranges::iterator_t<R>>
 auto partial_shuffle(R &&r, std::size_t k) {
   return global().partial_shuffle(std::forward<R>(r), k);
+}
+
+[[nodiscard]] inline std::expected<std::uint64_t, Error>
+negative_binomial(double r, double p) {
+  return global().negative_binomial(r, p);
+}
+[[nodiscard]] inline std::expected<double, Error> chi_squared(double k) {
+  return global().chi_squared(k);
+}
+[[nodiscard]] inline std::expected<double, Error> student_t(double nu) {
+  return global().student_t(nu);
+}
+template <class W>
+[[nodiscard]] auto multinomial(std::uint64_t trials, W &&weights) {
+  return global().multinomial(trials, std::forward<W>(weights));
+}
+[[nodiscard]] inline std::expected<std::vector<std::uint64_t>, Error>
+composition(std::uint64_t total, std::size_t parts) {
+  return global().composition(total, parts);
+}
+[[nodiscard]] inline std::expected<std::vector<std::size_t>, Error>
+derangement(std::size_t n) {
+  return global().derangement(n);
+}
+template <std::floating_point F = double>
+[[nodiscard]] std::array<F, 2>
+in_triangle(std::array<F, 2> a, std::array<F, 2> b, std::array<F, 2> c) {
+  return global().in_triangle<F>(a, b, c);
+}
+[[nodiscard]] inline std::string nanoid(std::size_t length = 21) {
+  return global().nanoid(length);
+}
+[[nodiscard]] inline std::string ulid() { return global().ulid(); }
+
+[[nodiscard]] inline std::expected<std::uint64_t, Error>
+binomial(std::uint64_t trials, double p) {
+  return global().binomial(trials, p);
+}
+[[nodiscard]] inline std::expected<std::uint64_t, Error>
+zipf(std::uint64_t n, double exponent = 1.0) {
+  return global().zipf(n, exponent);
+}
+template <class W> [[nodiscard]] auto dirichlet(W &&alphas) {
+  return global().dirichlet(std::forward<W>(alphas));
 }
 
 // ------------------------------------------------------- C++23 range adaptors
