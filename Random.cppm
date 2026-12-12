@@ -58,10 +58,14 @@
 //    * Added:         log_normal, triangular, geometric, gamma, beta, in_ball,
 //                     rotation (quaternion), weighted_sample, password,
 //                     negative_binomial, chi_squared, student_t, multinomial,
-//                     composition, derangement, in_triangle.
+//                     composition, derangement, in_triangle, in_annulus,
+//                     in_cone, cosine_hemisphere, hypergeometric, hash_at /
+//                     rng_at, value / tileable / cellular noise, halton,
+//                     r2_point, WeightedTable, StreakChance, parallel_generate,
+//                     simulate, StreamSet, DiceExpression (exact odds).
 //    * Tools:         AliasTable, ShuffleBag, MarkovChain.
-//    * Extras:        SecureRng / secure() (std::random_device), Perlin,
-//    simplex, fractal noise,
+//    * Extras:        SecureRng / secure() (system generator), Perlin, simplex,
+//    fractal noise,
 //                     "..."_uuid literals, dice with kh/kl/! suffixes.
 //    * Engines:       SplitMix64, Xoshiro256StarStar (+jump), Pcg32, ChaCha8;
 //    any
@@ -92,12 +96,25 @@
 //
 // File layout: platform layer, math, core types, engines, noise, UUID, weighted
 // tables, dice, lazy streams, Rng, distributions, global generator, free
-// functions, range adaptors, containers. There is no OS-specific code.
+// functions, range adaptors, containers. OS-specific: only detail::os_random.
 // =============================================================================
 
 module;
 
+// The operating system's generator for SecureRng: the only OS-specific code.
+#if defined(_WIN32) && !defined(_CRT_RAND_S)
+#define _CRT_RAND_S // rand_s: no extra library to link
+#endif
+
 #include <version> // feature-test macros are not provided by `import std;`
+
+#if defined(__linux__)
+#include <errno.h>
+#include <sys/random.h>
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) ||    \
+    defined(__NetBSD__) || defined(_WIN32)
+#include <stdlib.h>
+#endif
 
 export module Random;
 
@@ -180,6 +197,39 @@ constexpr U128 mul128(u64 a, u64 b) noexcept {
   } else {
     return v;
   }
+}
+
+// Fills the buffer from the operating system's generator; throws if it cannot.
+inline void os_random(void *data, std::size_t size) {
+#if defined(__linux__)
+  auto *out = static_cast<unsigned char *>(data);
+  while (size != 0) {
+    const auto got = ::getrandom(out, size, 0);
+    if (got < 0) {
+      if (errno == EINTR)
+        continue;
+      throw std::system_error{errno, std::generic_category(), "rnd: getrandom"};
+    }
+    out += got;
+    size -= static_cast<std::size_t>(got);
+  }
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) ||    \
+    defined(__NetBSD__)
+  ::arc4random_buf(data, size);
+#elif defined(_WIN32)
+  auto *out = static_cast<unsigned char *>(data);
+  for (std::size_t i = 0; i < size; i += 4) {
+    unsigned int word = 0;
+    if (::rand_s(&word) != 0)
+      throw std::runtime_error{"rnd: rand_s failed"};
+    for (std::size_t k = 0; k < 4 && i + k < size; ++k)
+      out[i + k] = static_cast<unsigned char>(word >> (8 * k));
+  }
+#else
+  (void)data;
+  (void)size;
+  throw std::runtime_error{"rnd: no secure random source for this platform"};
+#endif
 }
 
 } // namespace rnd::detail
@@ -1005,13 +1055,12 @@ public:
     seq.generate(key_.begin(), key_.end());
   }
 
-  /// A full 256-bit key from std::random_device. Unlike entropy_seed() there is
-  /// no fallback: it throws if the system cannot provide entropy.
+  /// A full 256-bit key from the operating system's generator. Unlike
+  /// entropy_seed() there is no fallback: it throws if the system cannot
+  /// provide one.
   [[nodiscard]] static ChaCha8 from_entropy() {
-    std::random_device rd;
     key_type key{};
-    for (auto &word : key)
-      word = static_cast<std::uint32_t>(rd());
+    detail::os_random(key.data(), sizeof key);
     return ChaCha8{key};
   }
 
@@ -1254,11 +1303,10 @@ private:
 static_assert(std::uniform_random_bit_generator<Xoshiro256x4>);
 static_assert(serializable_engine<Xoshiro256x4>);
 
-/// The engine of SecureRng: every value comes from std::random_device, which
-/// the major standard libraries back with a hardware or OS generator. No key
-/// and no buffer is kept here. The C++ standard itself does not promise
-/// cryptographic quality: check your library (libstdc++ on x86 normally uses
-/// the CPU generator).
+/// The engine of SecureRng: every value is read from the operating system
+/// (getrandom, arc4random_buf). It keeps no key and no buffer, so there is
+/// nothing to leak, to repeat after a copy or move, or to share with a fork()ed
+/// child. Slower than the other engines: use it for secrets only.
 class SecureEngine {
 public:
   using result_type = std::uint64_t;
@@ -1270,13 +1318,11 @@ public:
 
   [[nodiscard]] static SecureEngine from_entropy() noexcept { return {}; }
 
-  /// Throws if the system cannot provide random numbers.
+  /// Throws if the system cannot provide random bytes.
   result_type operator()() {
-    static_assert(std::random_device::min() == 0 &&
-                  std::random_device::max() == 0xFFFF'FFFFu);
-    static thread_local std::random_device device;
-    const std::uint64_t high = device();
-    return (high << 32) | device();
+    result_type value = 0;
+    detail::os_random(&value, sizeof value);
+    return value;
   }
 };
 
@@ -3954,6 +4000,65 @@ public:
             a[1] + detail::mul(u, b[1] - a[1]) + detail::mul(v, c[1] - a[1])};
   }
 
+  // ---- directions and rings ----
+
+  /// Uniform by area between two circles, 0 <= inner <= outer.
+  template <std::floating_point F = double>
+  [[nodiscard]] std::array<F, 2> in_annulus(F inner, F outer) {
+    const F low = detail::mul(inner, inner), high = detail::mul(outer, outer);
+    if (!(inner >= F{0} && inner <= outer && detail::is_finite(high))) {
+      const F nan = std::numeric_limits<F>::quiet_NaN();
+      return {nan, nan};
+    }
+    const F r = std::sqrt(low + detail::mul(unit<F>(), high - low));
+    const auto [x, y] = on_circle<F>();
+    return {detail::mul(r, x), detail::mul(r, y)};
+  }
+
+  /// A unit vector within `half_angle` radians (0..pi) of +z, uniform over the
+  /// cap: bullet spread, emitters. pi/2 gives a hemisphere, pi the whole
+  /// sphere.
+  template <std::floating_point F = double>
+  [[nodiscard]] std::array<F, 3> in_cone(F half_angle) {
+    if (!(half_angle >= F{0} && half_angle <= std::numbers::pi_v<F>)) {
+      const F nan = std::numeric_limits<F>::quiet_NaN();
+      return {nan, nan, nan};
+    }
+    const F drop =
+        detail::mul(unit<F>(), F{1} - math::cos(half_angle)); // 1 - z
+    const F s = std::sqrt(std::max(F{0}, detail::mul(drop, F{2} - drop)));
+    const auto [x, y] = on_circle<F>();
+    return {detail::mul(s, x), detail::mul(s, y), F{1} - drop};
+  }
+
+  /// Cosine-weighted direction on the hemisphere around +z (diffuse
+  /// reflection).
+  template <std::floating_point F = double>
+  [[nodiscard]] std::array<F, 3> cosine_hemisphere() {
+    const F u = unit<F>();
+    const F r = std::sqrt(u);
+    const auto [x, y] = on_circle<F>();
+    return {detail::mul(r, x), detail::mul(r, y), std::sqrt(F{1} - u)};
+  }
+
+  /// Successes in `draws` cards taken without replacement from `population`
+  /// cards of which `successes` are wanted. population <= 1e7.
+  [[nodiscard]] std::expected<std::uint64_t, Error>
+  hypergeometric(std::uint64_t population, std::uint64_t successes,
+                 std::uint64_t draws) {
+    if (population > 10'000'000 || successes > population || draws > population)
+      return std::unexpected{Error::out_of_range};
+    const bool complement = draws > population / 2; // simulate the smaller side
+    std::uint64_t left = complement ? population - draws : draws;
+    std::uint64_t wanted = successes, cards = population, hits = 0;
+    for (; left != 0; --left, --cards)
+      if (below(cards) < wanted) {
+        ++hits;
+        --wanted;
+      }
+    return complement ? successes - hits : hits;
+  }
+
   // ---- evenly spread points ----
 
   /// Points in [0, width) x [0, height) no closer than min_distance to each
@@ -4277,8 +4382,7 @@ static_assert(std::uniform_random_bit_generator<Rng<Pcg32>>);
 static_assert(serializable_engine<DefaultEngine>);
 
 using DefaultRng = Rng<DefaultEngine>;
-/// For passwords, tokens and keys: draws from std::random_device (see
-/// SecureEngine).
+/// For passwords, tokens and keys: reads the operating system's generator.
 using SecureRng = Rng<SecureEngine>;
 
 /// A thread-local SecureRng. Drawing from it THROWS if the system cannot
@@ -4598,9 +4702,29 @@ private:
 };
 
 /// Reseeds the generator of the CURRENT thread only.
-inline void seed(std::uint64_t s) { global() = DefaultRng(s); }
-inline void seed(std::string_view s) { global() = DefaultRng(seed_from(s)); }
-template <seed_sequence S> void seed(S &seq) { global() = DefaultRng(seq); }
+} // namespace rnd
+
+namespace rnd::detail {
+// Replaces the thread's generator without claiming a stream number first
+// (global() would do that after seed_all_threads and shift the streams of other
+// threads).
+inline void set_thread_rng(const DefaultRng &rng) noexcept {
+  auto &state = thread_state();
+  state.rng = rng;
+  if (state.scopes == 0)
+    state.seen_epoch = shared_seed().epoch.load(std::memory_order_relaxed);
+}
+} // namespace rnd::detail
+
+export namespace rnd {
+
+inline void seed(std::uint64_t s) { detail::set_thread_rng(DefaultRng(s)); }
+inline void seed(std::string_view s) {
+  detail::set_thread_rng(DefaultRng(seed_from(s)));
+}
+template <seed_sequence S> void seed(S &seq) {
+  detail::set_thread_rng(DefaultRng(seq));
+}
 
 // ------------------------------------------------------ free-function wrappers
 // -- All of them use global(), which is predictable: for passwords, tokens and
@@ -4840,6 +4964,596 @@ template <class W> [[nodiscard]] auto dirichlet(W &&alphas) {
   return global().dirichlet(std::forward<W>(alphas));
 }
 
+// ------------------------------------------------------------ random by
+// address -- No state and no order of calls: the same address always gives the
+// same values.
+
+/// 64 well-mixed bits for a seed and any number of integer coordinates.
+///     rnd::hash_at(world_seed, chunk_x, chunk_y)
+template <integer_type... C>
+[[nodiscard]] constexpr std::uint64_t hash_at(std::uint64_t seed,
+                                              C... coords) noexcept {
+  ((seed = stream_seed(seed, static_cast<std::uint64_t>(coords))), ...);
+  return seed;
+}
+
+/// A whole generator for one address, with every distribution of Rng:
+///     auto r = rnd::rng_at(world_seed, x, y); r.chance(0.1); r.integer(1, 6);
+template <integer_type... C>
+[[nodiscard]] constexpr Rng<SplitMix64> rng_at(std::uint64_t seed,
+                                               C... coords) noexcept {
+  return Rng<SplitMix64>{hash_at(seed, coords...)};
+}
+
+// ------------------------------------------------------------------ more noise
+// --
+
+/// Value noise in [-1, 1]: cheaper and blockier than Perlin noise.
+struct ValueNoise2Fn {
+  template <std::floating_point F = double>
+  [[nodiscard]] constexpr F operator()(F x, F y,
+                                       std::uint64_t seed = 0) const noexcept {
+    if (!detail::noise_domain(x) || !detail::noise_domain(y))
+      return detail::noise_invalid<F>(x, y);
+    const std::int64_t x0 = detail::floor_int(x), y0 = detail::floor_int(y);
+    const F u = detail::fade(x - static_cast<F>(x0)),
+            v = detail::fade(y - static_cast<F>(y0));
+    const auto corner = [&](int i, int j) {
+      return F{2} * detail::to_unit<F>(hash_at(seed, x0 + i, y0 + j)) - F{1};
+    };
+    return detail::lerp_fast(detail::lerp_fast(corner(0, 0), corner(1, 0), u),
+                             detail::lerp_fast(corner(0, 1), corner(1, 1), u),
+                             v);
+  }
+};
+inline constexpr ValueNoise2Fn value_noise_2d{};
+
+/// Perlin noise that repeats every (period_x, period_y) units: seamless
+/// textures and wrapping maps. Periods are >= 1; otherwise the result is NaN.
+template <std::floating_point F = double>
+[[nodiscard]] constexpr F tileable_noise_2d(F x, F y, std::int64_t period_x,
+                                            std::int64_t period_y,
+                                            std::uint64_t seed = 0) noexcept {
+  if (period_x < 1 || period_y < 1)
+    return std::numeric_limits<F>::quiet_NaN();
+  if (!detail::noise_domain(x) || !detail::noise_domain(y))
+    return detail::noise_invalid<F>(x, y);
+  const std::int64_t x0 = detail::floor_int(x), y0 = detail::floor_int(y);
+  const F fx = x - static_cast<F>(x0), fy = y - static_cast<F>(y0);
+  const auto wrap = [](std::int64_t v, std::int64_t period) {
+    const std::int64_t m = v % period;
+    return m < 0 ? m + period : m;
+  };
+  return detail::perlin_cell(fx, fy, [&](int i, int j) {
+    return detail::gradient_dot(seed, wrap(x0 + i, period_x),
+                                wrap(y0 + j, period_y), fx - static_cast<F>(i),
+                                fy - static_cast<F>(j));
+  });
+}
+
+template <std::floating_point F> struct Cellular {
+  F f1; ///< distance to the nearest feature point
+  F f2; ///< distance to the second nearest; f2 - f1 draws cell borders
+  std::uint64_t id; ///< identifies the nearest cell: colour, biome, region
+};
+
+/// Voronoi / cellular noise with one feature point per unit cell. Its points
+/// differ from those of worley_noise_2d. Invalid coordinates give NaN
+/// distances.
+template <std::floating_point F = double>
+[[nodiscard]] Cellular<F> cellular_noise_2d(F x, F y,
+                                            std::uint64_t seed = 0) noexcept {
+  if (!detail::noise_domain(x) || !detail::noise_domain(y)) {
+    const F nan = std::numeric_limits<F>::quiet_NaN();
+    return {nan, nan, 0};
+  }
+  const std::int64_t x0 = detail::floor_int(x), y0 = detail::floor_int(y);
+  const F fx = x - static_cast<F>(x0), fy = y - static_cast<F>(y0);
+  F best = 64, second = 64;
+  std::uint64_t id = 0;
+  for (int j = -2; j <= 2; ++j)
+    for (int i = -2; i <= 2; ++i) {
+      const std::uint64_t cell = hash_at(seed, x0 + i, y0 + j);
+      const F dx = static_cast<F>(i) + detail::to_unit<F>(cell) - fx;
+      const F dy =
+          static_cast<F>(j) + detail::to_unit<F>(stream_seed(cell, 1)) - fy;
+      const F d = detail::mul(dx, dx) + detail::mul(dy, dy);
+      if (d < best) {
+        second = best;
+        best = d;
+        id = cell;
+      } else if (d < second) {
+        second = d;
+      }
+    }
+  return {std::sqrt(best), std::sqrt(second), id};
+}
+
+// ------------------------------------------------------ low-discrepancy points
+// -- Sample positions that cover an area more evenly than random ones.
+
+/// Term `index` of the Halton (van der Corput) sequence in [0, 1); base >= 2.
+/// Use bases 2 and 3 for 2D points.
+[[nodiscard]] constexpr double halton(std::uint64_t index,
+                                      std::uint32_t base) noexcept {
+  if (base < 2)
+    return std::numeric_limits<double>::quiet_NaN();
+  double result = 0.0, digit = 1.0;
+  for (; index != 0; index /= base) {
+    digit /= base;
+    result += detail::mul(digit, static_cast<double>(index % base));
+  }
+  return std::min(result, 0x1.fffffffffffffp-1);
+}
+
+/// Point `index` of the R2 sequence (M. Roberts) in [0, 1)^2, in exact fixed
+/// point.
+[[nodiscard]] constexpr std::array<double, 2>
+r2_point(std::uint64_t index) noexcept {
+  constexpr std::uint64_t half = std::uint64_t{1} << 63;
+  return {detail::to_unit<double>(half + index * 0xC13F'A9A9'02A6'328Full),
+          detail::to_unit<double>(half + index * 0x91E1'0DA5'C79E'7B1Dull)};
+}
+
+// ------------------------------------------------------ new free-function
+// forms --
+
+template <std::floating_point F = double>
+[[nodiscard]] std::array<F, 2> in_annulus(F inner, F outer) {
+  return global().in_annulus<F>(inner, outer);
+}
+template <std::floating_point F = double>
+[[nodiscard]] std::array<F, 3> in_cone(F half_angle) {
+  return global().in_cone<F>(half_angle);
+}
+template <std::floating_point F = double>
+[[nodiscard]] std::array<F, 3> cosine_hemisphere() {
+  return global().cosine_hemisphere<F>();
+}
+[[nodiscard]] inline std::expected<std::uint64_t, Error>
+hypergeometric(std::uint64_t population, std::uint64_t successes,
+               std::uint64_t draws) {
+  return global().hypergeometric(population, successes, draws);
+}
+
+// ------------------------------------------- free forms of the remaining
+// methods --
+
+template <std::floating_point F = double>
+[[nodiscard]] std::array<F, 2> on_circle() {
+  return global().on_circle<F>();
+}
+template <std::floating_point F = double>
+[[nodiscard]] std::array<F, 2> in_disk(F radius = 1) {
+  return global().in_disk<F>(radius);
+}
+template <std::floating_point F = double>
+[[nodiscard]] std::array<F, 3> on_sphere() {
+  return global().on_sphere<F>();
+}
+template <std::floating_point F = double>
+[[nodiscard]] std::array<F, 3> in_ball(F radius = 1) {
+  return global().in_ball<F>(radius);
+}
+template <std::floating_point F = double>
+[[nodiscard]] std::array<F, 4> rotation() {
+  return global().rotation<F>();
+}
+template <std::ranges::input_range R>
+[[nodiscard]] auto choice_or(R &&r, std::ranges::range_value_t<R> fallback) {
+  return global().choice_or(std::forward<R>(r), std::move(fallback));
+}
+template <std::ranges::forward_range R>
+  requires std::ranges::borrowed_range<R>
+[[nodiscard]] auto choice_iter(R &&r) {
+  return global().choice_iter(std::forward<R>(r));
+}
+template <std::ranges::random_access_range R>
+  requires std::ranges::sized_range<R>
+[[nodiscard]] auto choices(R &&r, std::size_t k) {
+  return global().choices(std::forward<R>(r), k);
+}
+template <std::ranges::input_range W>
+  requires std::convertible_to<std::ranges::range_reference_t<W>, double>
+[[nodiscard]] auto weighted_index(W &&weights) {
+  return global().weighted_index(std::forward<W>(weights));
+}
+template <class E>
+  requires std::is_enum_v<E>
+[[nodiscard]] E contiguous_enumerator(E lo, E hi) {
+  return global().contiguous_enumerator(lo, hi);
+}
+template <class E>
+  requires std::is_enum_v<E>
+[[nodiscard]] std::expected<E, Error>
+enumerator(std::initializer_list<E> values) {
+  return global().enumerator(values);
+}
+template <class R1, class P1, class R2, class P2>
+[[nodiscard]] auto duration(std::chrono::duration<R1, P1> lo,
+                            std::chrono::duration<R2, P2> hi) {
+  return global().duration(lo, hi);
+}
+template <std::size_t N> [[nodiscard]] std::bitset<N> bits() {
+  return global().bits<N>();
+}
+
+} // namespace rnd
+
+// ---------------------------------------------------------------- parallel
+// work --
+
+namespace rnd::detail {
+
+// Work is split into fixed chunks, each with its own stream, so results do not
+// depend on the number of threads or on scheduling.
+inline constexpr std::uint64_t chunk_size = 4096;
+
+[[nodiscard]] constexpr std::uint64_t
+chunk_count(std::uint64_t items) noexcept {
+  return items / chunk_size + (items % chunk_size != 0 ? 1 : 0);
+}
+
+// Calls body(chunk) for every chunk, on up to `threads` threads (0: all cores).
+// The first exception thrown by body is rethrown after all threads have
+// stopped.
+template <class Body>
+void run_chunks(std::uint64_t chunks, unsigned threads, const Body &body) {
+  if (chunks == 0)
+    return;
+  if (threads == 0)
+    threads = std::max(1u, std::thread::hardware_concurrency());
+  std::atomic<std::uint64_t> next{0};
+  std::atomic<bool> failed{false};
+  std::exception_ptr error;
+  std::mutex error_mutex;
+  const auto work = [&]() noexcept {
+    try {
+      while (!failed.load(std::memory_order_relaxed)) {
+        const std::uint64_t chunk =
+            next.fetch_add(1, std::memory_order_relaxed);
+        if (chunk >= chunks)
+          break;
+        body(chunk);
+      }
+    } catch (...) {
+      const std::scoped_lock lock{error_mutex};
+      if (!error)
+        error = std::current_exception();
+      failed = true;
+    }
+  };
+  {
+    struct Pool { // joins even if starting a thread throws
+      std::vector<std::thread> threads;
+      ~Pool() {
+        for (auto &t : threads)
+          t.join();
+      }
+    } pool;
+    const std::uint64_t extra = std::min<std::uint64_t>(threads, chunks) - 1;
+    pool.threads.reserve(static_cast<std::size_t>(extra));
+    for (std::uint64_t i = 0; i < extra; ++i)
+      pool.threads.emplace_back(work);
+    work(); // the calling thread helps
+  }
+  if (error)
+    std::rethrow_exception(error);
+}
+
+} // namespace rnd::detail
+
+export namespace rnd {
+
+/// Fills `out` with fn(rng), in parallel. The result depends only on the seed
+/// and fn, never on the thread count. fn is called from several threads at
+/// once.
+///     std::vector<double> v(10'000'000);
+///     rnd::parallel_generate(v, 42, [](auto& r) { return r.normal(); });
+template <std::ranges::random_access_range R, class Fn>
+  requires std::ranges::sized_range<R> &&
+           std::is_lvalue_reference_v<
+               std::ranges::range_reference_t<R>> // not vector<bool>: bits race
+           && std::assignable_from<std::ranges::range_reference_t<R>,
+                                   std::invoke_result_t<Fn &, DefaultRng &>>
+void parallel_generate(R &&out, std::uint64_t seed_value, Fn fn,
+                       unsigned threads = 0) {
+  const auto size = static_cast<std::uint64_t>(std::ranges::size(out));
+  const auto first = std::ranges::begin(out);
+  detail::run_chunks(
+      detail::chunk_count(size), threads, [&](std::uint64_t chunk) {
+        DefaultRng rng{stream_seed(seed_value, chunk)};
+        const std::uint64_t begin = chunk * detail::chunk_size;
+        const std::uint64_t end = std::min(begin + detail::chunk_size, size);
+        for (std::uint64_t i = begin; i < end; ++i)
+          first[static_cast<std::ranges::range_difference_t<R>>(i)] =
+              std::invoke(fn, rng);
+      });
+}
+
+/// Result of a Monte Carlo run.
+struct Estimate {
+  double mean = 0.0;
+  double variance = 0.0; ///< sample variance of one trial
+  double standard_error =
+      0.0; ///< of the mean: about 95 % of runs fall within 2 of these
+  std::uint64_t trials = 0;
+};
+
+/// Runs fn(rng) `trials` times in parallel and summarizes the results (bool
+/// counts as 0 or 1, so the mean is then a probability). Reproducible on any
+/// thread count.
+///     auto e = rnd::simulate(1'000'000, 7, [](auto& r) { return r.dice(3, 6)
+///     >= 15; });
+template <class Fn>
+  requires std::convertible_to<std::invoke_result_t<Fn &, DefaultRng &>, double>
+[[nodiscard]] Estimate simulate(std::uint64_t trials, std::uint64_t seed_value,
+                                Fn fn, unsigned threads = 0) {
+  struct Part {
+    double count = 0.0, mean = 0.0, m2 = 0.0;
+  };
+  std::vector<Part> parts(
+      static_cast<std::size_t>(detail::chunk_count(trials)));
+  detail::run_chunks(parts.size(), threads, [&](std::uint64_t chunk) {
+    DefaultRng rng{stream_seed(seed_value, chunk)};
+    const std::uint64_t n =
+        std::min(detail::chunk_size, trials - chunk * detail::chunk_size);
+    Part part; // local: neighbouring elements of parts share cache lines
+    for (std::uint64_t i = 0; i < n; ++i) { // Welford's update
+      const auto x = static_cast<double>(std::invoke(fn, rng));
+      part.count += 1.0;
+      const double delta = x - part.mean;
+      part.mean += delta / part.count;
+      part.m2 += detail::mul(delta, x - part.mean);
+    }
+    parts[static_cast<std::size_t>(chunk)] = part;
+  });
+  Part total; // merged in chunk order, so rounding is the same on every run
+  for (const Part &p : parts) {
+    const double n = total.count + p.count;
+    const double delta = p.mean - total.mean;
+    total.mean += detail::mul(delta, p.count / n);
+    total.m2 += p.m2 + detail::mul(detail::mul(delta, delta),
+                                   detail::mul(total.count, p.count) / n);
+    total.count = n;
+  }
+  Estimate result{total.mean, 0.0, 0.0, trials};
+  if (trials > 1) {
+    result.variance = total.m2 / (total.count - 1.0);
+    result.standard_error = std::sqrt(result.variance / total.count);
+  }
+  return result;
+}
+
+// ------------------------------------------------------------------ stream set
+// --
+
+/// All the random streams of a game or simulation under one master seed. Each
+/// name gets its own independent stream, so drawing loot never changes what the
+/// AI does. save() / load() store every stream for save games and replays.
+///     rnd::StreamSet random{world_seed};
+///     random["loot"].chance(0.1);
+///     random["ai"].integer(0, 3);
+/// Not thread-safe.
+class StreamSet {
+public:
+  explicit StreamSet(std::uint64_t master) noexcept : master_{master} {}
+
+  /// The stream of that name, created on first use. The reference stays valid.
+  [[nodiscard]] DefaultRng &operator[](std::string_view name) {
+    if (const auto found = streams_.find(name); found != streams_.end())
+      return found->second;
+    return streams_
+        .emplace(std::string{name},
+                 DefaultRng{stream_seed(master_, seed_from(name))})
+        .first->second;
+  }
+
+  [[nodiscard]] std::uint64_t master() const noexcept { return master_; }
+  [[nodiscard]] std::size_t size() const noexcept { return streams_.size(); }
+
+  /// Text form: "rnd1:<master>" then ";<name length>:<name><state>" per stream.
+  [[nodiscard]] std::string save() const {
+    std::string out = std::format("rnd1:{:016x}", master_);
+    for (const auto &[name, rng] : streams_)
+      out += std::format(";{}:{}{}", name.size(), name, rng.save());
+    return out;
+  }
+
+  [[nodiscard]] static std::expected<StreamSet, Error>
+  load(std::string_view text) {
+    const auto fail = [] { return std::unexpected{Error::parse_error}; };
+    constexpr std::size_t state_length = 64; // four 64-bit words in hex
+    if (!text.starts_with("rnd1:") || text.size() < 21)
+      return fail();
+    std::uint64_t master = 0;
+    for (const char c : text.substr(5, 16)) {
+      const int digit = detail::hex_value(c);
+      if (digit < 0)
+        return fail();
+      master = (master << 4) | static_cast<std::uint64_t>(digit);
+    }
+    StreamSet set{master};
+    text.remove_prefix(21);
+    while (!text.empty()) {
+      if (text.front() != ';')
+        return fail();
+      text.remove_prefix(1);
+      std::size_t length = 0, digits = 0;
+      while (digits < text.size() && text[digits] >= '0' &&
+             text[digits] <= '9') {
+        length = length * 10 + static_cast<std::size_t>(text[digits++] - '0');
+        if (length > text.size())
+          return fail();
+      }
+      if (digits == 0 || digits == text.size() || text[digits] != ':')
+        return fail();
+      text.remove_prefix(digits + 1);
+      if (text.size() < length + state_length)
+        return fail();
+      DefaultRng rng{std::uint64_t{0}};
+      if (const auto loaded = rng.load(text.substr(length, state_length));
+          !loaded)
+        return std::unexpected{loaded.error()};
+      if (!set.streams_.emplace(std::string{text.substr(0, length)}, rng)
+               .second)
+        return fail();
+      text.remove_prefix(length + state_length);
+    }
+    return set;
+  }
+
+private:
+  std::uint64_t master_;
+  std::map<std::string, DefaultRng, std::less<>> streams_;
+};
+
+// ------------------------------------------------------------- dice
+// expressions --
+
+/// Exact probabilities of every total of a dice expression.
+struct DiceOdds {
+  std::int64_t lowest = 0;
+  std::vector<double>
+      probability; ///< probability[i] belongs to the total lowest + i
+
+  // Moves are spelled with swap: GCC 15 fails to emit the vector's move
+  // constructor for an implicit one imported from a module (link error).
+  DiceOdds() = default;
+  DiceOdds(std::int64_t low, std::vector<double> &table) noexcept
+      : lowest{low} {
+    probability.swap(table);
+  }
+  DiceOdds(const DiceOdds &) = default;
+  DiceOdds(DiceOdds &&other) noexcept : lowest{other.lowest} {
+    probability.swap(other.probability);
+  }
+  DiceOdds &operator=(DiceOdds other) noexcept {
+    lowest = other.lowest;
+    probability.swap(other.probability);
+    return *this;
+  }
+
+  [[nodiscard]] std::int64_t highest() const noexcept {
+    return lowest + static_cast<std::int64_t>(probability.size()) - 1;
+  }
+  [[nodiscard]] double exactly(std::int64_t total) const noexcept {
+    if (total < lowest || total > highest())
+      return 0.0;
+    return probability[static_cast<std::size_t>(total - lowest)];
+  }
+  [[nodiscard]] double at_least(std::int64_t total) const noexcept {
+    double sum = 0.0; // added from the far end: small terms first
+    for (std::int64_t t = highest(); t >= std::max(total, lowest); --t)
+      sum += exactly(t);
+    return std::min(sum, 1.0);
+  }
+  [[nodiscard]] double mean() const noexcept {
+    double sum = 0.0;
+    for (std::size_t i = 0; i < probability.size(); ++i)
+      sum += detail::mul(
+          probability[i],
+          static_cast<double>(lowest + static_cast<std::int64_t>(i)));
+    return sum;
+  }
+};
+
+/// A sum of dice terms and constants: "2d6+1d8-1d4+3", "4d6kh3+2". Up to 32
+/// terms.
+class DiceExpression {
+public:
+  [[nodiscard]] static std::expected<DiceExpression, Error>
+  parse(std::string_view text) {
+    DiceExpression out;
+    int sign = 1;
+    for (std::size_t terms = 1;; ++terms) {
+      if (terms > 32)
+        return std::unexpected{Error::out_of_range};
+      const std::size_t end = text.find_first_of("+-");
+      std::string_view term = text.substr(0, end);
+      while (!term.empty() && term.front() == ' ')
+        term.remove_prefix(1);
+      while (!term.empty() && term.back() == ' ')
+        term.remove_suffix(1);
+      if (term.empty())
+        return std::unexpected{Error::parse_error};
+      if (term.find_first_of("dD") != std::string_view::npos) {
+        const auto spec = DiceSpec::parse(term);
+        if (!spec)
+          return std::unexpected{spec.error()};
+        out.dice_.push_back({*spec, sign});
+      } else {
+        std::int64_t value = 0;
+        for (const char c : term) {
+          if (c < '0' || c > '9')
+            return std::unexpected{Error::parse_error};
+          value = value * 10 + (c - '0');
+          if (value > 1'000'000'000)
+            return std::unexpected{Error::out_of_range};
+        }
+        out.constant_ += sign * value;
+      }
+      if (end == std::string_view::npos)
+        return out;
+      sign = text[end] == '-' ? -1 : 1;
+      text.remove_prefix(end + 1);
+    }
+  }
+
+  template <std::uniform_random_bit_generator Engine>
+  [[nodiscard]] std::int64_t roll(Rng<Engine> &rng) const {
+    std::int64_t total = constant_;
+    for (const auto &[spec, sign] : dice_)
+      total += sign * rng.roll(spec);
+    return total;
+  }
+  [[nodiscard]] std::int64_t roll() const { return roll(global()); }
+
+  /// Exact odds. Error::out_of_range for keep and exploding dice (use
+  /// simulate() for those) and for expressions too large to tabulate.
+  [[nodiscard]] std::expected<DiceOdds, Error> odds() const {
+    std::uint64_t width = 1, work = 0;
+    std::int64_t lowest = constant_;
+    for (const auto &[spec, sign] : dice_) {
+      if (spec.keep() != 0 || spec.exploding() || spec.sides() > 100'000)
+        return std::unexpected{Error::out_of_range};
+      for (std::uint32_t i = 0; i < spec.count(); ++i) {
+        work += width * spec.sides();
+        width += spec.sides() - 1;
+        if (work > 50'000'000 || width > 1'000'000)
+          return std::unexpected{Error::out_of_range};
+      }
+      const std::int64_t count = spec.count();
+      lowest += sign > 0 ? count : -count * std::int64_t{spec.sides()};
+    }
+    // Every die is a uniform 0..sides-1 on top of the lowest total (also when
+    // subtracted: the distribution is symmetric).
+    std::vector<double> table{1.0};
+    for (const auto &[spec, sign] : dice_) {
+      const double share = 1.0 / spec.sides();
+      for (std::uint32_t i = 0; i < spec.count(); ++i) {
+        std::vector<double> next(table.size() + spec.sides() - 1, 0.0);
+        for (std::size_t a = 0; a < table.size(); ++a) {
+          const double p = detail::mul(table[a], share);
+          for (std::uint32_t face = 0; face < spec.sides(); ++face)
+            next[a + face] += p;
+        }
+        table = std::move(next);
+      }
+    }
+    return std::expected<DiceOdds, Error>{std::in_place, lowest, table};
+  }
+
+private:
+  struct Term {
+    DiceSpec spec;
+    int sign;
+  };
+  DiceExpression() = default;
+  std::vector<Term> dice_;
+  std::int64_t constant_ = 0;
+};
+
 // ------------------------------------------------------- C++23 range adaptors
 // --
 
@@ -5008,6 +5722,100 @@ private:
       : rows_{std::move(rows)}, state_{start} {}
   std::vector<AliasTable> rows_;
   std::size_t state_;
+};
+
+// ------------------------------------------------- loot table, streak control
+// --
+
+/// Items with weights; picking is O(1) and returns a reference into the table.
+///     auto loot = rnd::WeightedTable<std::string>::make({{"common", 90},
+///     {"rare", 10}}); const std::string& drop = loot->pick();
+template <std::copy_constructible T> class WeightedTable {
+public:
+  [[nodiscard]] static std::expected<WeightedTable, Error>
+  make(std::vector<std::pair<T, double>> entries) {
+    std::vector<T> items;
+    std::vector<double> weights;
+    items.reserve(entries.size());
+    weights.reserve(entries.size());
+    for (auto &[item, weight] : entries) {
+      items.push_back(std::move(item));
+      weights.push_back(weight);
+    }
+    auto table = AliasTable::make(weights);
+    if (!table)
+      return std::unexpected{table.error()};
+    return WeightedTable{std::move(items), *std::move(table)};
+  }
+
+  template <std::uniform_random_bit_generator G>
+  [[nodiscard]] const T &pick(G &g) const {
+    return items_[table_(g)];
+  }
+  [[nodiscard]] const T &pick() const { return pick(global()); }
+
+  [[nodiscard]] std::size_t size() const noexcept { return items_.size(); }
+
+private:
+  WeightedTable(std::vector<T> items, AliasTable table)
+      : items_{std::move(items)}, table_{std::move(table)} {}
+  std::vector<T> items_;
+  AliasTable table_;
+};
+
+/// Pseudo-random distribution (as used for critical hits in games): the chance
+/// grows with every failure and resets on success. The long-run rate equals p,
+/// but both lucky and unlucky streaks are much shorter than with independent
+/// rolls.
+class StreakChance {
+public:
+  /// p in [0.0001, 1].
+  [[nodiscard]] static std::expected<StreakChance, Error> make(double p) {
+    if (!(p >= 1e-4 && p <= 1.0))
+      return std::unexpected{Error::out_of_range};
+    if (p == 1.0)
+      return StreakChance{1.0};
+    double low = 0.0, high = p;
+    for (int i = 0; i < 60; ++i) { // bisection on the increment
+      const double mid = 0.5 * (low + high);
+      (rate(mid) > p ? high : low) = mid;
+    }
+    return StreakChance{high};
+  }
+
+  template <std::uniform_random_bit_generator G> [[nodiscard]] bool roll(G &g) {
+    ++attempt_;
+    const bool hit = detail::to_unit<double>(detail::draw_u64(g)) <
+                     detail::mul(increment_, static_cast<double>(attempt_));
+    if (hit)
+      attempt_ = 0;
+    return hit;
+  }
+  [[nodiscard]] bool roll() { return roll(global()); }
+
+  [[nodiscard]] std::uint32_t failures() const noexcept {
+    return attempt_;
+  } ///< save this with the game
+  void set_failures(std::uint32_t n) noexcept { attempt_ = n; }
+
+private:
+  explicit StreakChance(double increment) noexcept : increment_{increment} {}
+
+  // The long-run success rate for a given increment: 1 / expected attempts.
+  static double rate(double increment) noexcept {
+    double alive = 1.0, expected = 0.0;
+    for (std::uint32_t n = 1; alive > 1e-17; ++n) {
+      expected +=
+          alive; // E[attempts] = sum of P(still failing before attempt n)
+      alive = detail::mul(
+          alive,
+          1.0 - std::min(1.0, detail::mul(increment, static_cast<double>(n))));
+    }
+    return 1.0 / expected;
+  }
+
+  double increment_;
+  std::uint32_t attempt_ = 0;
 };
 
 } // namespace rnd
