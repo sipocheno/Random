@@ -56,6 +56,8 @@
 //                     MarkovChain, StreamSet, Polygon and other geometry.
 //    * Noise:         Perlin, simplex, value, cellular, curl, fractal,
 //    fill_noise_2d.
+//    * Services:      Backoff, jump_hash, assign_bucket.
+//    * Engines:       Philox4x32 (counter-based, O(1) discard) and those below.
 //    * Extras:        SecureRng / secure() (system generator), hash_at, Sobol,
 //    Halton.
 //    * Engines:       SplitMix64, Xoshiro256StarStar (+jump), Pcg32, ChaCha8;
@@ -105,6 +107,9 @@ module;
     defined(__NetBSD__) || defined(_WIN32)
 #include <stdlib.h>
 #endif
+#if defined(__unix__) || defined(__APPLE__)
+#include <pthread.h> // pthread_atfork
+#endif
 
 export module Random;
 
@@ -135,13 +140,15 @@ template <std::floating_point F>
   F product = a * b;
 #if defined(__GNUC__) && !defined(__clang__)
   if constexpr (std::numeric_limits<F>::digits <= 53) {
-    if (!std::is_constant_evaluated()) {
+    if !consteval {
 #if defined(__SSE2_MATH__)
       asm("" : "+x"(product));
 #elif defined(__aarch64__)
       asm("" : "+w"(product));
 #else
-      asm("" : "+r"(product)); // every other GCC target: correct, but slower
+      asm(""
+          : "+m"(product)); // every other GCC target (32-bit x86 without SSE2,
+                            // ...): slower
 #endif
     }
   }
@@ -157,7 +164,7 @@ struct U128 {
 // Full 64x64 -> 128-bit product. A portable version is used in constant
 // evaluation.
 constexpr U128 mul128(u64 a, u64 b) noexcept {
-  if (!std::is_constant_evaluated()) {
+  if !consteval {
 #if defined(__SIZEOF_INT128__)
     __extension__ typedef unsigned __int128 u128;
     const u128 p = static_cast<u128>(a) * b;
@@ -179,6 +186,9 @@ constexpr U128 mul128(u64 a, u64 b) noexcept {
 // The same value with little-endian byte order in memory (std::byteswap is
 // missing from the std module of some libstdc++ releases).
 [[nodiscard]] constexpr u64 to_little_endian(u64 v) noexcept {
+  static_assert(std::endian::native == std::endian::little ||
+                    std::endian::native == std::endian::big,
+                "mixed-endian machines are not supported");
   if constexpr (std::endian::native == std::endian::big) {
     u64 out = 0;
     for (int i = 0; i < 8; ++i, v >>= 8)
@@ -191,6 +201,8 @@ constexpr U128 mul128(u64 a, u64 b) noexcept {
 
 // Fills the buffer from the operating system's generator; throws if it cannot.
 inline void os_random(void *data, std::size_t size) {
+  if (size == 0)
+    return;
 #if defined(__linux__)
   auto *out = static_cast<unsigned char *>(data);
   while (size != 0) {
@@ -200,6 +212,8 @@ inline void os_random(void *data, std::size_t size) {
         continue;
       throw std::system_error{errno, std::generic_category(), "rnd: getrandom"};
     }
+    if (got == 0)
+      throw std::runtime_error{"rnd: getrandom returned nothing"};
     out += got;
     size -= static_cast<std::size_t>(got);
   }
@@ -230,13 +244,21 @@ inline void os_random(void *data, std::size_t size) {
 /// standard library.
 export namespace rnd::math {
 
-/// False if the module's arithmetic is fused (e.g. Clang's -ffp-contract=fast),
-/// which breaks bit-exact results between CPUs. Worth a start-up check.
+/// False if the module's arithmetic is fused (e.g. Clang's -ffp-contract=fast)
+/// or if NaN and infinity checks are optimized away (-ffast-math,
+/// -ffinite-math-only): either breaks bit-exact results between CPUs. Worth a
+/// start-up check.
 [[nodiscard]] inline bool bit_exact() noexcept {
   volatile double input = 0x1p-30;
   const double e = input;
   const double a = 1.0 + e, b = 1.0 - e;
-  return detail::mul(a, b) - 1.0 == 0.0; // the fused result would be -2^-60
+  if (detail::mul(a, b) - 1.0 != 0.0)
+    return false; // the fused result would be -2^-60
+  volatile double nan = std::numeric_limits<double>::quiet_NaN();
+  volatile double inf = std::numeric_limits<double>::infinity();
+  const double n = nan, i = inf;
+  return n != n &&
+         !(i - i == 0.0); // NaN differs from itself; infinity is not finite
 }
 
 template <std::floating_point F> [[nodiscard]] F log(F value) noexcept {
@@ -304,8 +326,14 @@ template <std::floating_point F> [[nodiscard]] F exp(F value) noexcept {
                                 mul(t,
                                     -1.65339022054652515390e-06 +
                                         mul(t, 4.13813679705723846039e-08)))));
-    return static_cast<F>(
-        std::ldexp(1.0 - ((lo - mul(r, c) / (2.0 - c)) - hi), k));
+    const double result =
+        std::ldexp(1.0 - ((lo - mul(r, c) / (2.0 - c)) - hi), k);
+    // Converting a finite double beyond the range of F is undefined behavior.
+    if constexpr (std::numeric_limits<F>::max_exponent <
+                  std::numeric_limits<double>::max_exponent)
+      if (result > static_cast<double>(std::numeric_limits<F>::max()))
+        return std::numeric_limits<F>::infinity();
+    return static_cast<F>(result);
   }
 }
 
@@ -325,9 +353,11 @@ template <std::floating_point F> [[nodiscard]] F expm1(F x) noexcept {
   if (u == F{1})
     return x;
   const F less = u - F{1};
-  if (less == F{-1} || u > std::numeric_limits<F>::max())
+  // From u >= 2 on, u - 1 loses nothing, and less * x could overflow for finite
+  // results.
+  if (less == F{-1} || u >= F{2} || u > std::numeric_limits<F>::max())
     return less;
-  return detail::mul(less, x) / log(u);
+  return detail::mul(less, x / log(u));
 }
 
 template <std::floating_point F> [[nodiscard]] F cbrt(F x) noexcept {
@@ -531,9 +561,12 @@ template <class E> constexpr E make_engine(u64 seed_value) {
       static_cast<u64>(E::max()) <= std::numeric_limits<u32>::max();
   if constexpr (requires { typename E::result_type; }) {
     using R = typename E::result_type;
-    constexpr bool seed_gets_truncated =
-        output_is_32_bit && std::numeric_limits<R>::digits > 32;
-    if constexpr (seed_gets_truncated || !requires { E{seed_value}; })
+    // The same 32-bit seed on every platform, whatever the width of result_type
+    // (uint_fast32_t has 64 bits on Linux and 32 on Windows and macOS).
+    if constexpr (output_is_32_bit)
+      return E(
+          static_cast<R>(static_cast<u32>(seed_value ^ (seed_value >> 32))));
+    else if constexpr (!requires { E{seed_value}; })
       return E(static_cast<R>(seed_value ^ (seed_value >> 32)));
     else
       return E{seed_value};
@@ -548,29 +581,48 @@ constexpr bool is_ascii(std::string_view text) noexcept {
 }
 
 // The code points of a UTF-8 string, each as a piece of it; nullopt if it is
-// not valid UTF-8.
+// not valid UTF-8. Length of the UTF-8 character that starts at text[i], or 0
+// if it is not valid.
+constexpr std::size_t utf8_length(std::string_view text,
+                                  std::size_t i) noexcept {
+  const auto lead = static_cast<unsigned char>(text[i]);
+  const std::size_t length = lead < 0x80   ? 1
+                             : lead < 0xC2 ? 0
+                             : lead < 0xE0 ? 2
+                             : lead < 0xF0 ? 3
+                             : lead < 0xF5 ? 4
+                                           : 0;
+  if (length == 0 || length > text.size() - i)
+    return 0;
+  for (std::size_t k = 1; k < length; ++k)
+    if ((static_cast<unsigned char>(text[i + k]) & 0xC0) != 0x80)
+      return 0;
+  if (length > 2) { // overlong forms, surrogates, values above U+10FFFF
+    const auto second = static_cast<unsigned char>(text[i + 1]);
+    if ((lead == 0xE0 && second < 0xA0) || (lead == 0xED && second > 0x9F) ||
+        (lead == 0xF0 && second < 0x90) || (lead == 0xF4 && second > 0x8F))
+      return 0;
+  }
+  return length;
+}
+
+constexpr bool is_valid_utf8(std::string_view text) noexcept {
+  for (std::size_t i = 0; i < text.size();) {
+    const std::size_t length = utf8_length(text, i);
+    if (length == 0)
+      return false;
+    i += length;
+  }
+  return true;
+}
+
 constexpr std::optional<std::vector<std::string_view>>
 utf8_split(std::string_view text) {
   std::vector<std::string_view> out;
   for (std::size_t i = 0; i < text.size();) {
-    const auto lead = static_cast<unsigned char>(text[i]);
-    const std::size_t length = lead < 0x80   ? 1
-                               : lead < 0xC2 ? 0
-                               : lead < 0xE0 ? 2
-                               : lead < 0xF0 ? 3
-                               : lead < 0xF5 ? 4
-                                             : 0;
-    if (length == 0 || length > text.size() - i)
+    const std::size_t length = utf8_length(text, i);
+    if (length == 0)
       return std::nullopt;
-    for (std::size_t k = 1; k < length; ++k)
-      if ((static_cast<unsigned char>(text[i + k]) & 0xC0) != 0x80)
-        return std::nullopt;
-    if (length > 2) { // overlong forms, surrogates, values above U+10FFFF
-      const auto second = static_cast<unsigned char>(text[i + 1]);
-      if ((lead == 0xE0 && second < 0xA0) || (lead == 0xED && second > 0x9F) ||
-          (lead == 0xF0 && second < 0x90) || (lead == 0xF4 && second > 0x8F))
-        return std::nullopt;
-    }
     out.push_back(text.substr(i, length));
     i += length;
   }
@@ -578,8 +630,8 @@ utf8_split(std::string_view text) {
 }
 
 // True for valid UTF-8 with at least one character longer than a byte.
-constexpr bool is_multibyte(std::string_view text) {
-  return !is_ascii(text) && utf8_split(text).has_value();
+constexpr bool is_multibyte(std::string_view text) noexcept { // no allocation
+  return !is_ascii(text) && is_valid_utf8(text);
 }
 
 // False for NaN and infinities (std::isfinite is not constexpr everywhere yet).
@@ -591,10 +643,17 @@ template <std::floating_point F> constexpr bool is_finite(F v) noexcept {
 // systems.
 inline double log_factorial(double k) noexcept {
   if (k < 10.0) {
-    double sum = 0.0;
-    for (double i = 2.0; i <= k; i += 1.0)
-      sum += math::log(i);
-    return sum;
+    static constexpr std::array<double, 10> exact{0.,
+                                                  0.,
+                                                  0.69314718055994530942,
+                                                  1.79175946922805500081,
+                                                  3.17805383034794561965,
+                                                  4.78749174278204599425,
+                                                  6.57925121201010099506,
+                                                  8.52516136106541430017,
+                                                  10.60460290274525022842,
+                                                  12.80182748008146961121};
+    return exact[static_cast<std::size_t>(k)]; // k is a whole number >= 0
   }
   return mul(k, math::log(k)) - k +
          mul(0.5, math::log(mul(2.0 * std::numbers::pi, k))) +
@@ -701,15 +760,15 @@ inline constexpr std::array<double, 8> normal_f{
 }
 
 // Parameter checks shared by Rng and rnd::dist.
-[[nodiscard]] inline bool positive(double v) noexcept {
-  return v > 0.0 && std::isfinite(v);
+[[nodiscard]] constexpr bool positive(double v) noexcept {
+  return v > 0.0 && is_finite(v);
 }
-[[nodiscard]] inline bool valid_weight(double v) noexcept {
-  return v >= 0.0 && std::isfinite(v);
+[[nodiscard]] constexpr bool valid_weight(double v) noexcept {
+  return v >= 0.0 && is_finite(v);
 }
 // Below 1e-300 the logarithm of a gamma value is not representable.
-[[nodiscard]] inline bool valid_shape(double v) noexcept {
-  return v >= 1e-300 && std::isfinite(v);
+[[nodiscard]] constexpr bool valid_shape(double v) noexcept {
+  return v >= 1e-300 && is_finite(v);
 }
 
 } // namespace rnd::detail
@@ -763,7 +822,8 @@ enum class Error : std::uint8_t {
   case Error::invalid_alphabet:
     return "alphabet has multi-byte characters";
   }
-  std::unreachable();
+  return "unknown error"; // an Error is a byte: any value can arrive from
+                          // outside
 }
 
 /// Engines that can export and import their internal state (replays, save
@@ -856,6 +916,12 @@ public:
 
   constexpr explicit SplitMix64(std::uint64_t seed = 0) noexcept
       : state_{seed} {}
+
+  template <seed_sequence S> constexpr explicit SplitMix64(S &seq) {
+    std::array<std::uint32_t, 2> words{};
+    seq.generate(words.begin(), words.end());
+    state_ = detail::join_u32(words[0], words[1]);
+  }
 
   constexpr result_type operator()() noexcept {
     state_ += 0x9E37'79B9'7F4A'7C15ull;
@@ -1031,6 +1097,7 @@ public:
   }
 
   /// The same as `delta` calls of operator(), in O(log delta).
+  constexpr void discard(std::uint64_t delta) noexcept { advance(delta); }
   constexpr void advance(std::uint64_t delta) noexcept {
     std::uint64_t multiplier = 6364136223846793005ull, increment = inc_;
     std::uint64_t total_multiplier = 1, total_increment = 0;
@@ -1119,12 +1186,30 @@ public:
     return ChaCha8{key};
   }
 
+  // counter_ is the number of the block being read, or of the next one once all
+  // 16 words are used. It wraps at 2^64 blocks without leaving the state space.
   constexpr result_type operator()() noexcept {
     if (position_ == block_.size()) {
-      generate(counter_++);
+      generate(counter_);
       position_ = 0;
     }
-    return block_[position_++];
+    const result_type word = block_[position_++];
+    if (position_ == block_.size())
+      ++counter_;
+    return word;
+  }
+
+  /// The same as `n` calls of operator(), in O(1).
+  constexpr void discard(std::uint64_t n) noexcept {
+    const std::uint64_t used =
+        position_ == block_.size() ? 0 : position_; // words of block counter_
+    const std::uint64_t total = used + n % 16;
+    counter_ += n / 16 + total / 16;
+    position_ = static_cast<std::size_t>(total % 16);
+    if (position_ == 0)
+      position_ = 16; // whole blocks used: counter_ is the next one
+    else
+      generate(counter_);
   }
 
   [[nodiscard]] constexpr state_type get_state() const noexcept {
@@ -1140,15 +1225,11 @@ public:
   set_state(const state_type &state) noexcept {
     if (state[10] > 16)
       return std::unexpected{Error::invalid_state};
-    // A partly consumed block implies that the counter has already advanced
-    // past it.
-    if (state[10] < 16 && state[8] == 0 && state[9] == 0)
-      return std::unexpected{Error::invalid_state};
     std::copy_n(state.begin(), key_.size(), key_.begin());
     counter_ = detail::join_u32(state[9], state[8]);
     position_ = state[10];
     if (position_ < block_.size())
-      generate(counter_ - 1);
+      generate(counter_);
     return {};
   }
 
@@ -1224,6 +1305,8 @@ static_assert(serializable_engine<Pcg32>);
 class Xoshiro256x4 {
 public:
   using result_type = std::uint64_t;
+  static constexpr std::string_view name =
+      "xoshiro256x4"; ///< tag in Rng::save()
   using state_type =
       std::array<std::uint64_t, 21>; ///< {words[16], buffer[4], used}
   static constexpr result_type min() noexcept { return 0; }
@@ -1235,7 +1318,10 @@ public:
     state_type state{};
     for (std::size_t i = 0; i < 16; ++i)
       state[i] = s_[i / 4][i % 4];
-    std::ranges::copy(buffer_, state.begin() + 16);
+    // Words already handed out are dead: fill() skips the buffer, so they
+    // differ between equal generators. Only the unused part is state.
+    for (std::size_t i = used_; i < 4; ++i)
+      state[16 + i] = buffer_[i];
     state[20] = used_;
     return state;
   }
@@ -1251,8 +1337,10 @@ public:
         return std::unexpected{Error::invalid_state};
     for (std::size_t i = 0; i < 16; ++i)
       s_[i / 4][i % 4] = state[i];
-    std::ranges::copy_n(state.begin() + 16, 4, buffer_.begin());
     used_ = static_cast<std::size_t>(state[20]);
+    buffer_.fill(0);
+    for (std::size_t i = used_; i < 4; ++i)
+      buffer_[i] = state[16 + i];
     return {};
   }
 
@@ -1261,15 +1349,11 @@ public:
     return a.get_state() == b.get_state();
   }
 
-  explicit Xoshiro256x4(std::uint64_t seed = 0) noexcept {
-    Xoshiro256StarStar lane{seed};
-    for (std::size_t i = 0; i < 4; ++i) {
-      const auto words = lane.get_state();
-      for (std::size_t w = 0; w < 4; ++w)
-        s_[w][i] = words[w];
-      lane.jump();
-    }
-  }
+  explicit Xoshiro256x4(std::uint64_t seed = 0) noexcept
+      : Xoshiro256x4(Xoshiro256StarStar{seed}) {}
+
+  template <seed_sequence S>
+  explicit Xoshiro256x4(S &seq) : Xoshiro256x4(Xoshiro256StarStar{seq}) {}
 
   result_type operator()() noexcept {
     if (used_ == 4) {
@@ -1305,6 +1389,17 @@ public:
   }
 
 private:
+  // The four lanes are the base generator and its three jumps: 2^128 apart.
+  explicit Xoshiro256x4(Xoshiro256StarStar lane) noexcept {
+    for (std::size_t i = 0; i < 4; ++i) {
+      const auto words = lane.get_state();
+      for (std::size_t w = 0; w < 4; ++w)
+        s_[w][i] = words[w];
+      if (i + 1 < 4)
+        lane.jump();
+    }
+  }
+
   // Plain C++ on pairs of lanes: compilers turn it into SIMD instructions
   // (SSE2, AVX2, NEON) without intrinsics or vector extensions.
   struct Pair {
@@ -1361,7 +1456,90 @@ static_assert(serializable_engine<Xoshiro256x4>);
 /// The engine of SecureRng: every value is read from the operating system
 /// (getrandom, arc4random_buf). It keeps no key and no buffer, so there is
 /// nothing to leak, to repeat after a copy or move, or to share with a fork()ed
-/// child. Slower than the other engines: use it for secrets only.
+/// child. Slower than the other engines: use it for secrets only. Philox4x32-10
+/// (Salmon et al., "Random123"), a counter-based engine: output number n is a
+/// pure function of (seed, stream, n), so discard() and set_position() are
+/// O(1), and every (seed, stream) pair is an independent sequence of 2^64
+/// values. block() is the standard function, the same as in GPU libraries.
+class Philox4x32 {
+public:
+  using result_type = std::uint64_t;
+  static constexpr std::string_view name = "philox4x32"; ///< tag in Rng::save()
+  using state_type = std::array<std::uint64_t, 3>; ///< {key, stream, position}
+  using Words = std::array<std::uint32_t, 4>;
+  static constexpr result_type min() noexcept { return 0; }
+  static constexpr result_type max() noexcept {
+    return std::numeric_limits<result_type>::max();
+  }
+
+  constexpr explicit Philox4x32(std::uint64_t seed = 0,
+                                std::uint64_t stream = 0) noexcept
+      : key_{SplitMix64{seed}()}, stream_{stream} {}
+
+  [[nodiscard]] static constexpr Words
+  block(Words counter, std::array<std::uint32_t, 2> key) noexcept {
+    for (int round = 0; round < 10; ++round) {
+      const std::uint64_t first = std::uint64_t{0xD251'1F53u} * counter[0];
+      const std::uint64_t second = std::uint64_t{0xCD9E'8D57u} * counter[2];
+      counter = {static_cast<std::uint32_t>(second >> 32) ^ counter[1] ^ key[0],
+                 static_cast<std::uint32_t>(second),
+                 static_cast<std::uint32_t>(first >> 32) ^ counter[3] ^ key[1],
+                 static_cast<std::uint32_t>(first)};
+      key[0] += 0x9E37'79B9u;
+      key[1] += 0xBB67'AE85u;
+    }
+    return counter;
+  }
+
+  constexpr result_type operator()() noexcept {
+    const std::uint64_t index = position_++;
+    if (!cached_ || (index & 1u) == 0) {
+      const std::uint64_t n = index >> 1;
+      words_ = block({static_cast<std::uint32_t>(n),
+                      static_cast<std::uint32_t>(n >> 32),
+                      static_cast<std::uint32_t>(stream_),
+                      static_cast<std::uint32_t>(stream_ >> 32)},
+                     {static_cast<std::uint32_t>(key_),
+                      static_cast<std::uint32_t>(key_ >> 32)});
+      cached_ = true;
+    }
+    const std::size_t at = (index & 1u) != 0 ? 2 : 0;
+    return (std::uint64_t{words_[at + 1]} << 32) | words_[at];
+  }
+
+  [[nodiscard]] constexpr std::uint64_t position() const noexcept {
+    return position_;
+  }
+  constexpr void set_position(std::uint64_t position) noexcept {
+    position_ = position;
+    cached_ = false;
+  }
+  constexpr void discard(std::uint64_t n) noexcept {
+    set_position(position_ + n);
+  }
+
+  [[nodiscard]] constexpr state_type get_state() const noexcept {
+    return {key_, stream_, position_};
+  }
+  [[nodiscard]] constexpr std::expected<void, Error>
+  set_state(const state_type &state) noexcept {
+    key_ = state[0];
+    stream_ = state[1];
+    set_position(state[2]);
+    return {};
+  }
+  friend constexpr bool operator==(const Philox4x32 &a,
+                                   const Philox4x32 &b) noexcept {
+    return a.get_state() == b.get_state();
+  }
+
+private:
+  std::uint64_t key_, stream_, position_ = 0;
+  Words words_{};
+  bool cached_ = false;
+};
+static_assert(serializable_engine<Philox4x32>);
+
 class SecureEngine {
 public:
   using result_type = std::uint64_t;
@@ -1408,19 +1586,19 @@ stream_seed(std::uint64_t master, std::uint64_t index) noexcept {
 /// Non-deterministic seed: random_device + time + thread + counter.
 /// NOT for secrets: without random_device it silently falls back to guessable
 /// values.
-[[nodiscard]] inline std::uint64_t entropy_seed() {
+[[nodiscard]] inline std::uint64_t entropy_seed() noexcept {
   static std::atomic<std::uint64_t> counter{0};
   std::uint64_t mix = 0;
   try {
-    std::random_device rd;
-    mix = (static_cast<std::uint64_t>(rd()) << 32) |
-          static_cast<std::uint64_t>(rd());
+    detail::os_random(&mix, sizeof mix); // the same source as SecureEngine
   } catch (...) {
     // No entropy source: rely on the time, thread id and counter mixed in
     // below.
   }
   mix ^= static_cast<std::uint64_t>(
-      std::chrono::high_resolution_clock::now().time_since_epoch().count());
+      std::chrono::steady_clock::now().time_since_epoch().count());
+  mix ^= static_cast<std::uint64_t>(
+      std::chrono::system_clock::now().time_since_epoch().count());
   mix ^= std::hash<std::thread::id>{}(std::this_thread::get_id()) *
          0x9E37'79B9'7F4A'7C15ull;
   mix ^= counter.fetch_add(1, std::memory_order_relaxed) *
@@ -1441,7 +1619,11 @@ constexpr std::int64_t floor_int(F v) noexcept {
 
 // False for NaN and for coordinates too large for noise.
 template <std::floating_point F> constexpr bool noise_domain(F v) noexcept {
-  constexpr F limit = static_cast<F>(0x1p52);
+  // Below the precision of F (the fraction must keep some bits) and small
+  // enough that the sum of three lattice coordinates is still exact.
+  constexpr int bits = std::min({std::numeric_limits<F>::digits - 3,
+                                 std::numeric_limits<F>::max_exponent - 4, 49});
+  constexpr F limit = static_cast<F>(std::uint64_t{1} << bits);
   return v > -limit && v < limit;
 }
 
@@ -1533,8 +1715,8 @@ constexpr F perlin_cell(F fx, F fy, F fz, Corner corner) noexcept {
 export namespace rnd {
 
 /// 2D Perlin gradient noise in [-1, 1]; a pure function of (x, y, seed).
-/// It is 0 at integer points. A NaN coordinate gives NaN; |coordinate| >= 2^52
-/// gives 0.
+/// It is 0 at integer points. A NaN coordinate gives NaN; |coordinate| beyond
+/// the precision of F (2^49 for double, 2^21 for float) gives 0.
 struct PerlinNoiseFn {
   template <std::floating_point F = double>
   [[nodiscard]] constexpr F operator()(F x, F y,
@@ -1709,7 +1891,7 @@ public:
     return detail::perlin_cell(
         fx, fy, fz, [&](std::size_t i, std::size_t j, std::size_t k) {
           const std::size_t h = perm_[perm_[perm_[xi + i] + yi + j] + zi + k];
-          return detail::grad3(h % 12, fx - static_cast<F>(i),
+          return detail::grad3((h * 12) >> 8, fx - static_cast<F>(i),
                                fy - static_cast<F>(j), fz - static_cast<F>(k));
         });
   }
@@ -1730,8 +1912,13 @@ fractal_noise_3d(F x, F y, F z, Noise &&noise, std::uint64_t seed = 0,
                  unsigned octaves = 4,
                  std::type_identity_t<F> persistence = F{1} / F{2},
                  std::type_identity_t<F> lacunarity = F{2}) {
+  if (octaves > 1 &&
+      !(detail::is_finite(persistence) && detail::is_finite(lacunarity)))
+    return std::numeric_limits<F>::quiet_NaN(); // not silently one octave
   F sum = 0, amplitude = 1, norm = 0;
   for (unsigned i = 0; i < octaves; ++i) {
+    if (amplitude == F{0})
+      break; // the rest weighs nothing
     if (!detail::is_finite(norm + (amplitude < F{0} ? -amplitude : amplitude)))
       break; // overflow
     sum += detail::mul(amplitude,
@@ -1756,8 +1943,13 @@ fractal_noise_2d(F x, F y, Noise &&noise, std::uint64_t seed = 0,
                  unsigned octaves = 4,
                  std::type_identity_t<F> persistence = F{1} / F{2},
                  std::type_identity_t<F> lacunarity = F{2}) {
+  if (octaves > 1 &&
+      !(detail::is_finite(persistence) && detail::is_finite(lacunarity)))
+    return std::numeric_limits<F>::quiet_NaN(); // not silently one octave
   F sum = 0, amplitude = 1, norm = 0;
   for (unsigned i = 0; i < octaves; ++i) {
+    if (amplitude == F{0})
+      break; // the rest weighs nothing
     if (!detail::is_finite(norm + (amplitude < F{0} ? -amplitude : amplitude)))
       break; // overflow
     sum += detail::mul(amplitude,
@@ -1778,6 +1970,9 @@ template <std::floating_point F, class Noise = PerlinNoiseFn>
 [[nodiscard]] constexpr F
 warped_noise_2d(F x, F y, std::type_identity_t<F> strength = F{1},
                 std::uint64_t seed = 0, Noise &&noise = {}) {
+  if (strength == F{0})
+    return std::invoke_r<F>(noise, x, y,
+                            seed); // as documented, and 9 times cheaper
   const F dx = fractal_noise_2d(x, y, noise, stream_seed(seed, 101));
   const F dy =
       fractal_noise_2d(x + static_cast<F>(5.2L), y + static_cast<F>(1.3L),
@@ -1793,6 +1988,16 @@ fractal_noise_2d(F x, F y, std::uint64_t seed = 0, unsigned octaves = 4,
                  std::type_identity_t<F> persistence = F{1} / F{2},
                  std::type_identity_t<F> lacunarity = F{2}) {
   return fractal_noise_2d(x, y, perlin_noise_2d, seed, octaves, persistence,
+                          lacunarity);
+}
+
+/// Fractal 3D Perlin noise.
+template <std::floating_point F = double>
+[[nodiscard]] constexpr F
+fractal_noise_3d(F x, F y, F z, std::uint64_t seed = 0, unsigned octaves = 4,
+                 std::type_identity_t<F> persistence = F{1} / F{2},
+                 std::type_identity_t<F> lacunarity = F{2}) {
+  return fractal_noise_3d(x, y, z, perlin_noise_3d, seed, octaves, persistence,
                           lacunarity);
 }
 
@@ -2185,6 +2390,15 @@ public:
     return out; // an all-zero table is allowed: weights may be set later
   }
 
+  // Defined outside the class on purpose: GCC 15 otherwise leaves parts of
+  // std::vector<double> undefined in programs that import this module (link
+  // error). Out-of-line definitions make the module's object file provide them.
+  WeightedIndex(const WeightedIndex &);
+  WeightedIndex(WeightedIndex &&) noexcept;
+  WeightedIndex &operator=(const WeightedIndex &);
+  WeightedIndex &operator=(WeightedIndex &&) noexcept;
+  ~WeightedIndex();
+
   [[nodiscard]] std::size_t size() const noexcept { return size_; }
   [[nodiscard]] double total() const noexcept { return tree_[1]; }
   [[nodiscard]] double weight(std::size_t i) const noexcept {
@@ -2230,9 +2444,6 @@ public:
   }
 
 private:
-  // Keep the by-value vector: without it GCC 15 fails to emit a
-  // std::vector<double> destructor, and programs importing this module do not
-  // link.
   WeightedIndex(std::vector<double> tree, std::size_t size,
                 std::size_t leaves) noexcept
       : tree_{std::move(tree)}, size_{size}, leaves_{leaves} {}
@@ -2246,6 +2457,12 @@ private:
   std::size_t size_;
   std::size_t leaves_;
 };
+
+WeightedIndex::WeightedIndex(const WeightedIndex &) = default;
+WeightedIndex::WeightedIndex(WeightedIndex &&) noexcept = default;
+WeightedIndex &WeightedIndex::operator=(const WeightedIndex &) = default;
+WeightedIndex &WeightedIndex::operator=(WeightedIndex &&) noexcept = default;
+WeightedIndex::~WeightedIndex() = default;
 
 // --------------------------------------------------------------------- dice --
 
@@ -2862,9 +3079,13 @@ public:
   [[nodiscard]] constexpr std::uint32_t next_u32() {
     return static_cast<std::uint32_t>(next_u64() >> 32);
   }
-  constexpr void discard(std::size_t n) {
-    while (n--)
-      (void)next_u64();
+  constexpr void discard(std::uint64_t n) {
+    if constexpr (std::same_as<typename Engine::result_type, std::uint64_t> &&
+                  requires { engine_.discard(n); })
+      engine_.discard(n);
+    else
+      while (n--)
+        (void)next_u64();
   }
 
   // ---- integers ----
@@ -4541,9 +4762,18 @@ struct ThreadState {
   std::uint64_t seen_epoch = 0;
   std::size_t scopes =
       0; // live ScopedStream objects: they defer process-wide reseeds
+  bool user_seeded = false; // a seed chosen by the program survives fork()
 };
 
+// Set in the child of fork(), where only the forking thread exists.
+inline thread_local bool forked = false;
+
 inline ThreadState &thread_state() noexcept {
+#if defined(__unix__) || defined(__APPLE__)
+  static const int watching =
+      ::pthread_atfork(nullptr, nullptr, [] { forked = true; });
+  static_cast<void>(watching);
+#endif
   static thread_local ThreadState state;
   return state;
 }
@@ -4555,11 +4785,11 @@ export namespace rnd {
 // ------------------------------------------------------------ global generator
 // --
 
-/// After fork() the child repeats the parent's sequence: reseed it
-/// (rnd::seed(rnd::entropy_seed())).
-/// A thread-local generator. It is seeded from entropy on first use, unless
-/// seed_all_threads() was called. A pending process-wide seed is applied by the
-/// next call of global(), so do not keep the reference across
+/// After fork() the child gets a fresh seed, unless the program chose the seed
+/// itself (seed, seed_all_threads). Your own Rng objects are copied by fork()
+/// as they are. A thread-local generator. It is seeded from entropy on first
+/// use, unless seed_all_threads() was called. A pending process-wide seed is
+/// applied by the next call of global(), so do not keep the reference across
 /// seed_all_threads().
 [[nodiscard]] inline DefaultRng &global() noexcept {
   auto &state = detail::thread_state();
@@ -4572,6 +4802,13 @@ export namespace rnd {
     const std::scoped_lock lock{shared.mutex};
     state.seen_epoch = shared.epoch.load(std::memory_order_relaxed);
     state.rng = DefaultRng(stream_seed(shared.master, shared.next_stream++));
+    state.user_seeded = true;
+  }
+  if (detail::forked && state.scopes == 0) {
+    detail::forked =
+        false; // the child must not repeat its parent's "random" numbers
+    if (!state.user_seeded)
+      state.rng = DefaultRng(entropy_seed());
   }
   return state.rng;
 }
@@ -4589,6 +4826,7 @@ inline void seed_all_threads(std::uint64_t s) {
   // Stream 0 is claimed under the same lock that publishes the new seed.
   shared.next_stream = 1;
   state.rng = DefaultRng(stream_seed(s, 0));
+  state.user_seeded = true;
   state.seen_epoch = shared.epoch.fetch_add(1, std::memory_order_release) + 1;
 }
 
@@ -4624,7 +4862,6 @@ private:
   DefaultRng previous_;
 };
 
-/// Reseeds the generator of the CURRENT thread only.
 } // namespace rnd
 
 namespace rnd::detail {
@@ -4634,6 +4871,8 @@ namespace rnd::detail {
 inline void set_thread_rng(const DefaultRng &rng) noexcept {
   auto &state = thread_state();
   state.rng = rng;
+  state.user_seeded = true;
+  forked = false;
   if (state.scopes == 0)
     state.seen_epoch = shared_seed().epoch.load(std::memory_order_relaxed);
 }
@@ -4641,6 +4880,7 @@ inline void set_thread_rng(const DefaultRng &rng) noexcept {
 
 export namespace rnd {
 
+/// Reseeds the generator of the CURRENT thread only.
 inline void seed(std::uint64_t s) { detail::set_thread_rng(DefaultRng(s)); }
 inline void seed(std::string_view s) {
   detail::set_thread_rng(DefaultRng(seed_from(s)));
@@ -6235,6 +6475,183 @@ curl_noise_2d(F x, F y, std::uint64_t seed = 0) noexcept {
   return {static_cast<F>(dy / (2 * h)), static_cast<F>(-dx / (2 * h))};
 }
 
+// ------------------------------------------------------------- stable buckets
+// --
+
+/// Consistent hashing (Lamping & Veach, "jump hash"): the bucket of `key` among
+/// `buckets`. Adding a bucket moves only 1/n of the keys, all of them to the
+/// new one. Error::out_of_range unless 1 <= buckets < 2^31.
+[[nodiscard]] constexpr std::expected<std::uint32_t, Error>
+jump_hash(std::uint64_t key, std::uint32_t buckets) noexcept {
+  if (buckets == 0 || buckets > 0x7FFF'FFFFu)
+    return std::unexpected{Error::out_of_range};
+  std::int64_t current = -1, next = 0;
+  while (next < static_cast<std::int64_t>(buckets)) {
+    current = next;
+    key = key * 2862933555777941757ull + 1;
+    next = static_cast<std::int64_t>(
+        static_cast<double>(current + 1) *
+        (0x1p31 / static_cast<double>((key >> 33) + 1)));
+  }
+  return static_cast<std::uint32_t>(current);
+}
+
+/// A/B tests and staged rollouts: the variant of one user in one experiment,
+/// chosen by weight. The same on every server and every run; experiments are
+/// independent.
+///     auto variant = rnd::assign_bucket(user_id, "new-shop-2027",
+///     {90.0, 10.0});
+[[nodiscard]] inline std::expected<std::size_t, Error>
+assign_bucket(std::string_view user, std::string_view experiment,
+              std::span<const double> weights) {
+  Rng<SplitMix64> rng{stream_seed(seed_from(experiment), seed_from(user))};
+  return rng.weighted_index(weights);
+}
+[[nodiscard]] inline std::expected<std::size_t, Error>
+assign_bucket(std::string_view user, std::string_view experiment,
+              std::initializer_list<double> weights) {
+  return assign_bucket(
+      user, experiment,
+      std::span<const double>{weights.begin(), weights.size()});
+}
+
+// ------------------------------------------------------------------- backoff
+// --
+
+/// Retry delays: exponential backoff with full jitter, so that clients which
+/// failed together do not retry together. Delay n is uniform in [0, min(cap,
+/// base * 2^n)].
+class Backoff {
+public:
+  using Duration = std::chrono::milliseconds;
+
+  /// Error::out_of_range unless 0 < base <= cap.
+  [[nodiscard]] static std::expected<Backoff, Error> make(Duration base,
+                                                          Duration cap) {
+    if (base.count() <= 0 || cap < base)
+      return std::unexpected{Error::out_of_range};
+    return Backoff{base, cap};
+  }
+
+  template <std::uniform_random_bit_generator G>
+  [[nodiscard]] Duration next(G &g) {
+    auto limit = base_.count();
+    for (std::uint32_t i = 0; i < attempts_ && limit < cap_.count(); ++i)
+      limit = limit > cap_.count() / 2 ? cap_.count() : limit * 2;
+    if (attempts_ != std::numeric_limits<std::uint32_t>::max())
+      ++attempts_;
+    const auto drawn =
+        detail::bounded(g, static_cast<std::uint64_t>(limit) + 1);
+    return Duration{static_cast<Duration::rep>(drawn)};
+  }
+  [[nodiscard]] Duration next() { return next(global()); }
+
+  void reset() noexcept { attempts_ = 0; } ///< call after a success
+  [[nodiscard]] std::uint32_t attempts() const noexcept { return attempts_; }
+
+private:
+  Backoff(Duration base, Duration cap) noexcept : base_{base}, cap_{cap} {}
+  Duration base_, cap_;
+  std::uint32_t attempts_ = 0;
+};
+
+// --------------------------------------------------------------- mesh surface
+// --
+
+/// Uniform points on the surface of a 3D triangle mesh: spawning, scattering.
+class MeshSampler {
+public:
+  using Point = std::array<double, 3>;
+  using Triangle = std::array<std::uint32_t, 3>; ///< indices into the vertices
+  struct Hit {
+    Point position;
+    std::size_t triangle;
+  };
+
+  /// Error::out_of_range for a bad index, a non-finite vertex or zero total
+  /// area.
+  [[nodiscard]] static std::expected<MeshSampler, Error>
+  make(std::span<const Point> vertices, std::span<const Triangle> triangles) {
+    const auto fail = [] { return std::unexpected{Error::out_of_range}; };
+    std::vector<std::array<Point, 3>> corners;
+    std::vector<double> areas;
+    corners.reserve(triangles.size());
+    areas.reserve(triangles.size());
+    for (const Triangle &t : triangles) {
+      std::array<Point, 3> c{};
+      for (std::size_t i = 0; i < 3; ++i) {
+        if (t[i] >= vertices.size())
+          return fail();
+        c[i] = vertices[t[i]];
+        for (const double v : c[i])
+          if (!(v >= -1e75 && v <= 1e75))
+            return fail();
+      }
+      Point u{}, v{};
+      for (std::size_t i = 0; i < 3; ++i) {
+        u[i] = c[1][i] - c[0][i];
+        v[i] = c[2][i] - c[0][i];
+      }
+      double square = 0.0;
+      for (std::size_t i = 0; i < 3; ++i) {
+        const std::size_t j = (i + 1) % 3, k = (i + 2) % 3;
+        const double n = detail::mul(u[j], v[k]) - detail::mul(u[k], v[j]);
+        square += detail::mul(n, n);
+      }
+      corners.push_back(c);
+      areas.push_back(0.5 * std::sqrt(square));
+    }
+    auto index = WeightedIndex::make(areas);
+    if (!index || !(index->total() > 0.0))
+      return fail();
+    return MeshSampler{std::move(corners), *std::move(index)};
+  }
+
+  [[nodiscard]] double area() const noexcept { return index_.total(); }
+
+  template <std::uniform_random_bit_generator Engine>
+  [[nodiscard]] Hit operator()(Rng<Engine> &rng) const {
+    const std::size_t picked = *index_(rng); // the total is positive
+    const auto &c = corners_[picked];
+    double u = rng.template unit<double>(), v = rng.template unit<double>();
+    if (u + v > 1.0) {
+      u = 1.0 - u;
+      v = 1.0 - v;
+    }
+    Hit hit{{}, picked};
+    for (std::size_t i = 0; i < 3; ++i)
+      hit.position[i] = c[0][i] + detail::mul(u, c[1][i] - c[0][i]) +
+                        detail::mul(v, c[2][i] - c[0][i]);
+    return hit;
+  }
+
+private:
+  MeshSampler(std::vector<std::array<Point, 3>> corners, WeightedIndex index)
+      : corners_{std::move(corners)}, index_{std::move(index)} {}
+  std::vector<std::array<Point, 3>> corners_;
+  WeightedIndex index_;
+};
+
+// --------------------------------------------------------------- ridged noise
+// --
+
+/// Ridged multifractal noise in [0, 1]: mountain ridges, lightning, veins.
+template <std::floating_point F = double>
+[[nodiscard]] constexpr F ridged_noise_2d(F x, F y, std::uint64_t seed = 0,
+                                          unsigned octaves = 4) noexcept {
+  F sum = 0, amplitude = 1, norm = 0;
+  for (unsigned i = 0; i < std::clamp(octaves, 1u, 32u); ++i) {
+    const F n = perlin_noise_2d(x, y, stream_seed(seed, i));
+    const F ridge = F{1} - (n < F{0} ? -n : n);
+    sum += detail::mul(amplitude, detail::mul(ridge, ridge));
+    norm += amplitude;
+    amplitude /= F{2};
+    x = detail::mul(x, F{2});
+    y = detail::mul(y, F{2});
+  }
+  return sum / norm;
+}
+
 // ------------------------------------------------------- C++23 range adaptors
 // --
 
@@ -6299,8 +6716,8 @@ public:
     const auto j =
         position_ +
         static_cast<std::size_t>(detail::bounded(g, items_.size() - position_));
-    std::ranges::swap(items_[position_], items_[j]);
-    return items_[position_++];
+    std::swap(order_[position_], order_[j]);
+    return items_[order_[position_++]];
   }
   [[nodiscard]] T next() { return next(global()); }
 
@@ -6309,11 +6726,38 @@ public:
     return items_.size() - position_;
   }
 
+  /// For save games: restore() on a bag made from the same items continues the
+  /// deal.
+  struct State {
+    std::vector<std::size_t> order;
+    std::size_t position = 0;
+  };
+  [[nodiscard]] State state() const { return {order_, position_}; }
+
+  /// Error::invalid_state unless the order is a permutation of the items.
+  [[nodiscard]] std::expected<void, Error> restore(const State &state) {
+    const std::size_t n = items_.size();
+    if (state.order.size() != n || state.position > n)
+      return std::unexpected{Error::invalid_state};
+    std::vector<bool> seen(n);
+    for (const std::size_t i : state.order) {
+      if (i >= n || seen[i])
+        return std::unexpected{Error::invalid_state};
+      seen[i] = true;
+    }
+    order_ = state.order;
+    position_ = state.position;
+    return {};
+  }
+
 private:
-  explicit ShuffleBag(std::vector<T> items) noexcept(
-      std::is_nothrow_move_constructible_v<std::vector<T>>)
-      : items_{std::move(items)} {}
+  explicit ShuffleBag(std::vector<T> items)
+      : items_{std::move(items)}, order_(items_.size()) {
+    for (std::size_t i = 0; i < order_.size(); ++i)
+      order_[i] = i;
+  }
   std::vector<T> items_;
+  std::vector<std::size_t> order_;
   std::size_t position_ = 0;
 };
 
