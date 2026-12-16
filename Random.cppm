@@ -2404,6 +2404,11 @@ export namespace rnd {
 /// draws.
 class AliasTable {
 public:
+  [[nodiscard]] static std::expected<AliasTable, Error>
+  make(std::initializer_list<double> weights) {
+    return make(std::span{weights.begin(), weights.size()});
+  }
+
   template <std::ranges::input_range W>
     requires std::convertible_to<std::ranges::range_reference_t<W>, double>
   [[nodiscard]] static std::expected<AliasTable, Error> make(W &&weights) {
@@ -2489,6 +2494,11 @@ private:
 /// A sum tree, so repeated updates accumulate no rounding drift.
 class WeightedIndex {
 public:
+  [[nodiscard]] static std::expected<WeightedIndex, Error>
+  make(std::initializer_list<double> weights) {
+    return make(std::span{weights.begin(), weights.size()});
+  }
+
   template <std::ranges::input_range W>
     requires std::convertible_to<std::ranges::range_reference_t<W>, double>
   [[nodiscard]] static std::expected<WeightedIndex, Error> make(W &&weights) {
@@ -2524,7 +2534,9 @@ public:
   ~WeightedIndex();
 
   [[nodiscard]] std::size_t size() const noexcept { return size_; }
-  [[nodiscard]] double total() const noexcept { return tree_[1]; }
+  [[nodiscard]] double total() const noexcept {
+    return tree_.empty() ? 0.0 : tree_[1];
+  } // empty: moved from
   [[nodiscard]] double weight(std::size_t i) const noexcept {
     return i < size_ ? tree_[leaves_ + i] : 0.0;
   }
@@ -2583,9 +2595,22 @@ private:
 };
 
 WeightedIndex::WeightedIndex(const WeightedIndex &) = default;
-WeightedIndex::WeightedIndex(WeightedIndex &&) noexcept = default;
+// A moved-from index is empty (size 0, total 0), not left with a stale size.
+WeightedIndex::WeightedIndex(WeightedIndex &&other) noexcept
+    : tree_{std::move(other.tree_)}, size_{std::exchange(other.size_, 0)},
+      leaves_{std::exchange(other.leaves_, 0)} {
+  other.tree_.clear();
+}
 WeightedIndex &WeightedIndex::operator=(const WeightedIndex &) = default;
-WeightedIndex &WeightedIndex::operator=(WeightedIndex &&) noexcept = default;
+WeightedIndex &WeightedIndex::operator=(WeightedIndex &&other) noexcept {
+  if (this != &other) {
+    tree_ = std::move(other.tree_);
+    size_ = std::exchange(other.size_, 0);
+    leaves_ = std::exchange(other.leaves_, 0);
+    other.tree_.clear();
+  }
+  return *this;
+}
 WeightedIndex::~WeightedIndex() = default;
 
 // --------------------------------------------------------------------- dice --
@@ -2642,9 +2667,12 @@ public:
 
     const bool keeping = eat('k');
     if (keeping) {
-      d.highest_ = eat('h');
-      if (!d.highest_ && !eat('l'))
+      // "kh" and "kl" are single tokens: no blanks inside.
+      const char side = p < text.size() ? text[p] : '\0';
+      if (side != 'h' && side != 'H' && side != 'l' && side != 'L')
         return std::unexpected{Error::parse_error};
+      d.highest_ = side == 'h' || side == 'H';
+      ++p;
       d.keep_ = 1;
       if (digit_next()) {
         if (const auto r = read(d.keep_); !r)
@@ -2671,8 +2699,10 @@ public:
       return std::unexpected{Error::out_of_range};
     if (keeping && (d.keep_ == 0 || d.keep_ > d.count_))
       return std::unexpected{Error::out_of_range};
-    if (d.keep_ == d.count_)
-      d.keep_ = 0; // keeping every die: no sorting needed
+    if (d.keep_ == d.count_) { // keeping every die: the same as no k at all
+      d.keep_ = 0;
+      d.highest_ = true;
+    }
     return d;
   }
 
@@ -2766,6 +2796,12 @@ public:
 
   // `key` must not be 0.
   void set(u64 key, u64 value) {
+    if (!buckets_.empty()) { // overwriting never grows the table
+      if (Bucket &found = buckets_[probe(key)]; found.key == key) {
+        found.value = value;
+        return;
+      }
+    }
     reserve(size_ + 1);
     Bucket &bucket = buckets_[probe(key)];
     if (bucket.key == 0)
@@ -2879,8 +2915,26 @@ public:
   // the uniqueness of distinct_indices when the view is piped as an lvalue.
   GenerateView(const GenerateView &) = delete;
   GenerateView &operator=(const GenerateView &) = delete;
-  GenerateView(GenerateView &&) = default;
-  GenerateView &operator=(GenerateView &&) = default;
+  // A moved-from view holds no value that could be read a second time.
+  GenerateView(GenerateView &&other) noexcept(
+      std::is_nothrow_move_constructible_v<S> &&
+      std::is_nothrow_move_constructible_v<value_type>)
+      : state_{std::move(other.state_)}, current_{std::move(other.current_)},
+        fetched_{std::exchange(other.fetched_, false)} {
+    other.current_.reset();
+  }
+  GenerateView &operator=(GenerateView &&other) noexcept(
+      std::is_nothrow_move_assignable_v<S> &&
+      std::is_nothrow_move_assignable_v<value_type> &&
+      std::is_nothrow_move_constructible_v<value_type>) {
+    if (this != &other) {
+      state_ = std::move(other.state_);
+      current_ = std::move(other.current_);
+      fetched_ = std::exchange(other.fetched_, false);
+      other.current_.reset();
+    }
+    return *this;
+  }
 
   [[nodiscard]] Iterator begin() noexcept { return Iterator{this}; }
   [[nodiscard]] std::default_sentinel_t end() const noexcept { return {}; }
@@ -2948,6 +3002,23 @@ public:
   using value_type = std::uint64_t;
 
   DistinctStream() = default;
+  DistinctStream(const DistinctStream &) = default;
+  DistinctStream &operator=(const DistinctStream &) = default;
+  // A moved-from stream is finished: without its table it would repeat values.
+  DistinctStream(DistinctStream &&other) noexcept
+      : rng_{std::exchange(other.rng_, nullptr)}, last_{other.last_},
+        i_{other.i_}, done_{std::exchange(other.done_, true)},
+        displaced_{std::move(other.displaced_)} {}
+  DistinctStream &operator=(DistinctStream &&other) noexcept {
+    if (this != &other) {
+      rng_ = std::exchange(other.rng_, nullptr);
+      last_ = other.last_;
+      i_ = other.i_;
+      done_ = std::exchange(other.done_, true);
+      displaced_ = std::move(other.displaced_);
+    }
+    return *this;
+  }
   DistinctStream(G *owner, std::uint64_t bound, std::size_t reserve_hint)
       : rng_{owner}, last_{bound == 0 ? 0 : bound - 1},
         done_{owner == nullptr || bound == 0} {
@@ -2978,8 +3049,8 @@ public:
     const std::uint64_t span = last_ - i_;
     const std::uint64_t j =
         i_ + (span == std::numeric_limits<std::uint64_t>::max()
-                  ? rng_->next_u64()
-                  : rng_->below(span + 1));
+                  ? detail::draw_u64(*rng_) // any URBG, Rng included
+                  : detail::bounded(*rng_, span + 1));
     const std::uint64_t picked = displaced_.get(j);
     if (j != i_)
       displaced_.set(j, displaced_.get(i_));
