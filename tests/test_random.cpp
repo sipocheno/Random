@@ -12,6 +12,11 @@
 import std;
 import Random;
 
+#ifndef TEST_NARROW_REFERENCE // 1: check the math as on a platform without a
+                              // wider long double
+#define TEST_NARROW_REFERENCE 0
+#endif
+
 using u8 = std::uint8_t;
 using u32 = std::uint32_t;
 using u64 = std::uint64_t;
@@ -557,6 +562,13 @@ static void test_seeds() {
 }
 
 // ===================================================================== math ==
+// Where long double is no wider than double (arm64 macOS, MSVC) the libm
+// reference has its own error, so the bounds get some slack. The `math` hash
+// still pins the exact results.
+constexpr bool wide_reference =
+    std::numeric_limits<long double>::digits > 53 && !TEST_NARROW_REFERENCE;
+using Ref = std::conditional_t<wide_reference, long double, double>;
+
 static double ulps(double value, long double ref) {
   const double r = static_cast<double>(ref);
   const double step = std::nextafter(std::fabs(r), INFINITY) - std::fabs(r);
@@ -609,25 +621,25 @@ static void test_math() {
   for (int i = 0; i < 200000; ++i) {
     const double u = static_cast<double>(g() >> 11) * 0x1p-53;
     const double x = std::ldexp(1.0 + u, static_cast<int>(g() % 2000) - 1000);
-    worst_log = std::max(
-        worst_log, ulps(m::log(x), std::log(static_cast<long double>(x))));
+    worst_log =
+        std::max(worst_log, ulps(m::log(x), std::log(static_cast<Ref>(x))));
     const double e = (u - 0.5) * 1400.0;
-    worst_exp = std::max(
-        worst_exp, ulps(m::exp(e), std::exp(static_cast<long double>(e))));
+    worst_exp =
+        std::max(worst_exp, ulps(m::exp(e), std::exp(static_cast<Ref>(e))));
     const double s = (u - 0.5) * 1.9;
-    worst_l1 = std::max(
-        worst_l1, ulps(m::log1p(s), std::log1p(static_cast<long double>(s))));
-    worst_e1 = std::max(
-        worst_e1, ulps(m::expm1(s), std::expm1(static_cast<long double>(s))));
-    worst_cb = std::max(
-        worst_cb, ulps(m::cbrt(x), std::cbrt(static_cast<long double>(x))));
+    worst_l1 =
+        std::max(worst_l1, ulps(m::log1p(s), std::log1p(static_cast<Ref>(s))));
+    worst_e1 =
+        std::max(worst_e1, ulps(m::expm1(s), std::expm1(static_cast<Ref>(s))));
+    worst_cb =
+        std::max(worst_cb, ulps(m::cbrt(x), std::cbrt(static_cast<Ref>(x))));
     const double t = (u - 0.5) * 2000.0;
-    worst_trig = std::max(
-        {worst_trig, ulps(m::sin(t), std::sin(static_cast<long double>(t))),
-         ulps(m::cos(t), std::cos(static_cast<long double>(t)))});
-    worst_big = std::max(
-        {worst_big, ulps(m::sin(x), std::sin(static_cast<long double>(x))),
-         ulps(m::cos(-x), std::cos(static_cast<long double>(-x)))});
+    worst_trig =
+        std::max({worst_trig, ulps(m::sin(t), std::sin(static_cast<Ref>(t))),
+                  ulps(m::cos(t), std::cos(static_cast<Ref>(t)))});
+    worst_big =
+        std::max({worst_big, ulps(m::sin(x), std::sin(static_cast<Ref>(x))),
+                  ulps(m::cos(-x), std::cos(static_cast<Ref>(-x)))});
   }
   // Every multiple of pi/2 below 2^20, with its neighbours.
   for (int k = 1;; ++k) {
@@ -636,22 +648,24 @@ static void test_math() {
     if (!(x < 0x1p20))
       break;
     for (double v : {std::nextafter(x, 0.0), x, std::nextafter(x, inf)})
-      worst_near = std::max(
-          {worst_near, ulps(m::sin(v), std::sin(static_cast<long double>(v))),
-           ulps(m::cos(v), std::cos(static_cast<long double>(v)))});
+      worst_near =
+          std::max({worst_near, ulps(m::sin(v), std::sin(static_cast<Ref>(v))),
+                    ulps(m::cos(v), std::cos(static_cast<Ref>(v)))});
   }
   std::printf("  max ulp: log %.2f exp %.2f log1p %.2f expm1 %.2f cbrt %.2f "
               "sin/cos %.2f near k*pi/2 %.2f large %.2f\n",
               worst_log, worst_exp, worst_l1, worst_e1, worst_cb, worst_trig,
               worst_near, worst_big);
-  CHECK(worst_log <= 1.5);
-  CHECK(worst_exp <= 1.5);
-  CHECK(worst_l1 <= 4);
-  CHECK(worst_e1 <= 4);
-  CHECK(worst_cb <= 2);
-  CHECK(worst_near <= 1.5);
-  CHECK(worst_trig <= 1.6);
-  CHECK(worst_big <= 2.3);
+  const double slack =
+      wide_reference ? 0.0 : 2.5; // then libm itself is off by up to a few ulp
+  CHECK(worst_log <= 1.5 + slack);
+  CHECK(worst_exp <= 1.5 + slack);
+  CHECK(worst_l1 <= 4 + slack);
+  CHECK(worst_e1 <= 4 + slack);
+  CHECK(worst_cb <= 2 + slack);
+  CHECK(worst_near <= 1.5 + slack);
+  CHECK(worst_trig <= 1.6 + slack);
+  CHECK(worst_big <= 2.3 + slack);
 }
 
 // ====================================================================== rng ==
@@ -2845,6 +2859,192 @@ static u64 forked_value() { // next global() value as seen by a forked child
 }
 #endif
 
+template <class D, class G> constexpr bool draws = std::invocable<D &, G &>;
+#define ONLY_RNG(D)                                                            \
+  static_assert(draws<D, Rng> && draws<D, rnd::SecureRng> && !draws<D, int> && \
+                !draws<D, std::mt19937_64>)
+ONLY_RNG(rnd::dist::Uniform);
+ONLY_RNG(rnd::dist::Normal);
+ONLY_RNG(rnd::dist::Exponential);
+ONLY_RNG(rnd::dist::Poisson);
+ONLY_RNG(rnd::dist::Binomial);
+ONLY_RNG(rnd::dist::Gamma);
+ONLY_RNG(rnd::dist::LogNormal);
+ONLY_RNG(rnd::dist::Beta);
+ONLY_RNG(rnd::dist::Geometric);
+ONLY_RNG(rnd::dist::MultivariateNormal);
+#define ANY_URBG(D)                                                            \
+  static_assert(draws<D, Rng> && draws<D, std::mt19937_64> &&                  \
+                draws<D, std::mt19937> && !draws<D, int>)
+ANY_URBG(rnd::dist::Weibull);
+ANY_URBG(rnd::dist::Cauchy);
+ANY_URBG(rnd::dist::Empirical);
+template <class T>
+concept free_dirichlet = requires(T t) { rnd::dirichlet(t); };
+template <class T>
+concept free_multinomial = requires(T t) { rnd::multinomial(1u, t); };
+template <class T, class W>
+concept free_choice = requires(T t, W w) { rnd::weighted_choice(t, w); };
+template <class T, class W>
+concept free_sample = requires(T t, W w) { rnd::weighted_sample(t, w, 1u); };
+using Doubles = std::vector<double>;
+static_assert(free_dirichlet<Doubles> && free_multinomial<Doubles> &&
+              free_choice<Doubles, Doubles> && free_sample<Doubles, Doubles>);
+static_assert(!free_dirichlet<int> && !free_multinomial<int> &&
+              !free_choice<int, int> && !free_sample<int, int>);
+static_assert(!free_choice<std::list<int>, Doubles> &&
+              !free_sample<Doubles, std::vector<std::string>>);
+
+#if defined(__unix__) || defined(__APPLE__)
+static void test_review_6_fork() {
+  using std::thread;
+  thread([] { // seed() inside a scope must not mark the outer, entropy-seeded
+              // generator
+    {
+      const rnd::ScopedStream scope{1, 1};
+      rnd::seed(u64{5});
+    }
+    Rng copy = rnd::global();
+    CHECK(forked_value() != copy.next_u64());
+  })
+      .join();
+  thread([] { // fork, then seed() inside a scope: the outer generator is still
+              // reseeded
+    (void)rnd::coin();
+    int fd[2];
+    CHECK(pipe(fd) == 0);
+    Rng copy = rnd::global();
+    std::fflush(stdout);
+    const pid_t pid = fork();
+    if (pid == 0) {
+      {
+        const rnd::ScopedStream scope{1, 1};
+        rnd::seed(u64{5});
+      }
+      const u64 x = rnd::global().next_u64();
+      _exit(write(fd[1], &x, sizeof x) == static_cast<ssize_t>(sizeof x) ? 0
+                                                                         : 1);
+    }
+    close(fd[1]);
+    u64 child = 0;
+    CHECK(read(fd[0], &child, sizeof child) ==
+          static_cast<ssize_t>(sizeof child));
+    close(fd[0]);
+    waitpid(pid, nullptr, 0);
+    CHECK(child != copy.next_u64());
+  })
+      .join();
+  thread([] { // a lazy stream is reseeded after fork like global() itself
+    auto stream = rnd::integers(u64{0}, ones);
+    auto it = stream.begin();
+    (void)*it;
+    int fd[2];
+    CHECK(pipe(fd) == 0);
+    std::fflush(stdout);
+    const pid_t pid = fork();
+    if (pid == 0) {
+      ++it;
+      const u64 x = *it;
+      _exit(write(fd[1], &x, sizeof x) == static_cast<ssize_t>(sizeof x) ? 0
+                                                                         : 1);
+    }
+    close(fd[1]);
+    u64 child = 0;
+    CHECK(read(fd[0], &child, sizeof child) ==
+          static_cast<ssize_t>(sizeof child));
+    close(fd[0]);
+    waitpid(pid, nullptr, 0);
+    ++it;
+    CHECK(child != *it);
+  })
+      .join();
+  thread([] { // uuid_v7 after fork does not repeat the parent's counter, and
+              // stays monotonic
+    for (int i = 0; i < 50; ++i) {
+      const auto before = rnd::uuid_v7();
+      int fd[2];
+      CHECK(pipe(fd) == 0);
+      std::fflush(stdout);
+      const pid_t pid = fork();
+      if (pid == 0) {
+        const auto u = rnd::uuid_v7();
+        _exit(write(fd[1], u.bytes.data(), 16) == 16 ? 0 : 1);
+      }
+      close(fd[1]);
+      rnd::Uuid child;
+      CHECK(read(fd[0], child.bytes.data(), 16) == 16);
+      close(fd[0]);
+      waitpid(pid, nullptr, 0);
+      const auto parent = rnd::uuid_v7();
+      CHECK(before < child && before < parent);
+      CHECK(!std::equal(child.bytes.begin(), child.bytes.begin() + 12,
+                        parent.bytes.begin()));
+    }
+  })
+      .join();
+  { // fork while other threads hold the seed mutex: the child must not deadlock
+    std::atomic<bool> stop{false};
+    std::vector<thread> busy;
+    for (int i = 0; i < 3; ++i)
+      busy.emplace_back([&] {
+        while (!stop)
+          rnd::seed_all_threads(1);
+      });
+    int hung = 0;
+    std::fflush(stdout);
+    for (int i = 0; i < 300 && hung == 0; ++i) {
+      const pid_t pid = fork();
+      if (pid == 0) {
+        alarm(5);
+        rnd::seed_all_threads(2);
+        _exit(0);
+      }
+      int status = 0;
+      waitpid(pid, &status, 0);
+      hung += WIFSIGNALED(status);
+    }
+    stop = true;
+    for (auto &t : busy)
+      t.join();
+    CHECK(hung == 0);
+  }
+}
+#endif
+
+static void test_review_6() {
+  { // a lazy stream follows a process-wide reseed made by another thread
+    auto stream = rnd::integers(0, 1'000'000);
+    auto reals = rnd::reals(0.0, 1.0);
+    auto normals = rnd::normals(0.0, 1.0);
+    auto i = stream.begin();
+    (void)*i;
+    std::thread([] { rnd::seed_all_threads(77); }).join();
+    Rng probe =
+        rnd::global(); // applies the seed; the stream must continue from here
+    ++i;
+    CHECK(*i == probe.integer(0, 1'000'000));
+    CHECK(*reals.begin() == probe.real(0.0, 1.0) &&
+          *normals.begin() == probe.normal(0.0, 1.0));
+  }
+  { // a copied generator told about fork() moves on to the next millisecond
+    rnd::UuidV7Generator gen;
+    Rng r{u64{6}};
+    gen.after_fork(); // nothing generated yet
+    const std::chrono::sys_time<std::chrono::milliseconds> t{
+        std::chrono::milliseconds{5000}};
+    const auto a = gen(r, t);
+    gen.after_fork();
+    const auto b = gen(r, t);
+    CHECK(a < b && a.timestamp() == t &&
+          b.timestamp() == t + std::chrono::milliseconds{1});
+  }
+  { // Weibull, Cauchy and Empirical accept any generator
+    std::mt19937_64 g{1};
+    CHECK((*rnd::dist::Weibull::make(2))(g) >= 0 &&
+          std::isfinite((*rnd::dist::Cauchy::make())(g)));
+  }
+}
+
 static void test_global() {
 #if defined(__unix__) || defined(__APPLE__)
   // An entropy-seeded generator is reseeded in the child. This must precede
@@ -2853,7 +3053,9 @@ static void test_global() {
     Rng copy = rnd::global();
     CHECK(forked_value() != copy.next_u64());
   }).join();
+  test_review_6_fork();
 #endif
+  test_review_6(); // calls seed_all_threads: must come after the entropy cases
   static const std::vector<int> v{1, 2, 3, 4, 5};
   static const std::vector<double> w{1, 2, 3, 4, 5};
   SAME(rnd::integer(1, 9), m.integer(1, 9));
@@ -3232,11 +3434,19 @@ static u64 hash_dist() {
   return h.h;
 }
 
+// Inputs must not depend on the compiler fusing a * b + c into one instruction
+// (arm64 does).
+static double rounded(double a, double b) {
+  volatile double product = a * b;
+  return product;
+}
+
 static u64 hash_noise() {
   Hash h;
   const rnd::PerlinTable t{9};
   for (int i = 0; i < 3000; ++i) {
-    const double x = i * 0.0731 - 100, y = i * 0.1377 - 37, z = i * 0.0191;
+    const double x = rounded(i, 0.0731) - 100, y = rounded(i, 0.1377) - 37,
+                 z = rounded(i, 0.0191);
     const auto fx = static_cast<float>(x), fy = static_cast<float>(y),
                fz = static_cast<float>(z);
     h << rnd::perlin_noise_2d(x, y, 1) << rnd::perlin_noise_2d(fx, fy, 1)

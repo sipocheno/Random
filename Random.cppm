@@ -2230,7 +2230,6 @@ public:
             class Duration = std::chrono::system_clock::duration>
   [[nodiscard]] Uuid operator()(G &g, std::chrono::sys_time<Duration> time =
                                           std::chrono::system_clock::now()) {
-    constexpr std::uint64_t counter_limit = std::uint64_t{1} << 42;
     // The top counter bit is kept clear on re-seeding, leaving 2^41 increments
     // of headroom.
     constexpr std::uint64_t counter_seed_mask = (counter_limit >> 1) - 1;
@@ -2258,6 +2257,14 @@ public:
     return layout(ms_, counter_, tail);
   }
 
+  /// Call in the child of fork() on a copied generator: its next UUID starts a
+  /// new millisecond with a fresh counter instead of repeating the parent's
+  /// sequence.
+  void after_fork() noexcept {
+    if (started_)
+      counter_ = counter_limit - 1; // the next increment borrows a millisecond
+  }
+
   /// One UUID with no state: all 42 counter bits are random, as nothing follows
   /// it.
   template <std::uniform_random_bit_generator G, class Duration>
@@ -2269,6 +2276,7 @@ public:
   }
 
 private:
+  static constexpr std::uint64_t counter_limit = std::uint64_t{1} << 42;
   static constexpr std::uint64_t max_ms = 0xFFFF'FFFF'FFFFull; // 48 bits
 
   // Times before 1970 or past the 48 bits are clamped.
@@ -3298,7 +3306,7 @@ public:
   constexpr result_type operator()() { return next_u64(); }
 
   /// Fills a range from any distribution of this library or of <random>:
-  ///     rng.fill(v, rnd::dist::Normal{0, 1});
+  ///     rng.fill(v, rnd::dist::Normal::make(0, 1).value());
   template <std::ranges::range R, class D>
     requires std::invocable<D &, Rng &> &&
              std::ranges::output_range<R, std::invoke_result_t<D &, Rng &>>
@@ -3713,8 +3721,8 @@ public:
 
   /// An infinite lazy stream: for (int x : rng.integers(1, 6) |
   /// std::views::take(10)). The Rng must outlive the view. The view draws from
-  /// this Rng: do not hand it to another thread (rnd::integers() views hold the
-  /// creating thread's global()).
+  /// this Rng: do not hand it to another thread (rnd::integers() views use the
+  /// global() of the thread that reads them).
   template <integer_type T> [[nodiscard]] auto integers(T lo, T hi) & {
     return GenerateView<IntegerStream<Rng, T>>{
         IntegerStream<Rng, T>{this, lo, hi}};
@@ -4932,7 +4940,8 @@ public:
       return std::unexpected{Error::out_of_range};
     return Uniform{lo, hi};
   }
-  template <class R> [[nodiscard]] double operator()(R &rng) const {
+  template <std::uniform_random_bit_generator E>
+  [[nodiscard]] double operator()(Rng<E> &rng) const {
     return rng.real(lo_, hi_);
   }
 
@@ -4950,7 +4959,8 @@ public:
       return std::unexpected{Error::out_of_range};
     return Normal{mean, stddev};
   }
-  template <class R> [[nodiscard]] double operator()(R &rng) const {
+  template <std::uniform_random_bit_generator E>
+  [[nodiscard]] double operator()(Rng<E> &rng) const {
     return rng.normal(mean_, stddev_);
   }
 
@@ -4967,7 +4977,8 @@ public:
       return std::unexpected{Error::out_of_range};
     return Exponential{lambda};
   }
-  template <class R> [[nodiscard]] double operator()(R &rng) const {
+  template <std::uniform_random_bit_generator E>
+  [[nodiscard]] double operator()(Rng<E> &rng) const {
     return rng.exponential(lambda_);
   }
 
@@ -4983,7 +4994,8 @@ public:
       return std::unexpected{Error::out_of_range};
     return Poisson{mean};
   }
-  template <class R> [[nodiscard]] std::uint64_t operator()(R &rng) const {
+  template <std::uniform_random_bit_generator E>
+  [[nodiscard]] std::uint64_t operator()(Rng<E> &rng) const {
     return *rng.poisson(mean_);
   }
 
@@ -5000,7 +5012,8 @@ public:
       return std::unexpected{Error::out_of_range};
     return Binomial{trials, p};
   }
-  template <class R> [[nodiscard]] std::uint64_t operator()(R &rng) const {
+  template <std::uniform_random_bit_generator E>
+  [[nodiscard]] std::uint64_t operator()(Rng<E> &rng) const {
     return *rng.binomial(trials_, p_);
   }
 
@@ -5018,7 +5031,8 @@ public:
       return std::unexpected{Error::out_of_range};
     return Gamma{shape, scale};
   }
-  template <class R> [[nodiscard]] double operator()(R &rng) const {
+  template <std::uniform_random_bit_generator E>
+  [[nodiscard]] double operator()(Rng<E> &rng) const {
     return *rng.gamma(shape_, scale_);
   }
 
@@ -5036,8 +5050,10 @@ public:
       return std::unexpected{Error::out_of_range};
     return Weibull{shape, scale};
   }
-  template <class R> [[nodiscard]] double operator()(R &rng) const {
-    const double e = -math::log(1.0 - rng.template unit<double>());
+  template <std::uniform_random_bit_generator G>
+  [[nodiscard]] double operator()(G &rng) const {
+    const double e =
+        -math::log(1.0 - detail::to_unit<double>(detail::draw_u64(rng)));
     return e > 0.0 ? detail::mul(scale_, math::exp(math::log(e) / shape_))
                    : 0.0;
   }
@@ -5056,10 +5072,11 @@ public:
       return std::unexpected{Error::out_of_range};
     return Cauchy{location, scale};
   }
-  template <class R> [[nodiscard]] double operator()(R &rng) const {
+  template <std::uniform_random_bit_generator G>
+  [[nodiscard]] double operator()(G &rng) const {
     // tan of a uniform angle in (-pi/2, pi/2); the cell midpoint avoids the
     // poles.
-    const double u = detail::open_unit(rng.next_u64());
+    const double u = detail::open_unit(detail::draw_u64(rng));
     const double angle = detail::mul(std::numbers::pi, u - 0.5);
     return location_ + detail::mul(scale_, math::sin(angle) / math::cos(angle));
   }
@@ -5077,7 +5094,8 @@ public:
       return std::unexpected{Error::out_of_range};
     return LogNormal{mu, sigma};
   }
-  template <class R> [[nodiscard]] double operator()(R &rng) const {
+  template <std::uniform_random_bit_generator E>
+  [[nodiscard]] double operator()(Rng<E> &rng) const {
     return rng.log_normal(mu_, sigma_);
   }
 
@@ -5093,7 +5111,8 @@ public:
       return std::unexpected{Error::out_of_range};
     return Beta{a, b};
   }
-  template <class R> [[nodiscard]] double operator()(R &rng) const {
+  template <std::uniform_random_bit_generator E>
+  [[nodiscard]] double operator()(Rng<E> &rng) const {
     return *rng.beta(a_, b_);
   }
 
@@ -5109,7 +5128,8 @@ public:
       return std::unexpected{Error::out_of_range};
     return Geometric{p};
   }
-  template <class R> [[nodiscard]] std::uint64_t operator()(R &rng) const {
+  template <std::uniform_random_bit_generator E>
+  [[nodiscard]] std::uint64_t operator()(Rng<E> &rng) const {
     return *rng.geometric(p_);
   }
 
@@ -5147,11 +5167,20 @@ struct ThreadState {
 
 // Set in the child of fork(), where only the forking thread exists.
 inline thread_local bool forked = false;
+inline thread_local std::uint64_t fork_count =
+    0; // forks in this thread's ancestry
 
 inline ThreadState &thread_state() noexcept {
 #if defined(__unix__) || defined(__APPLE__)
-  static const int watching =
-      ::pthread_atfork(nullptr, nullptr, [] { forked = true; });
+  // The seed mutex is held across fork(): another thread may own it, and it
+  // would then stay locked for ever in the child.
+  static const int watching = ::pthread_atfork(
+      [] { shared_seed().mutex.lock(); }, [] { shared_seed().mutex.unlock(); },
+      [] {
+        shared_seed().mutex.unlock();
+        forked = true;
+        ++fork_count;
+      });
   static_cast<void>(watching);
 #endif
   static thread_local ThreadState state;
@@ -5225,7 +5254,8 @@ inline void seed_all_threads(std::uint64_t s) {
 class [[nodiscard]] ScopedStream {
 public:
   ScopedStream(std::uint64_t master, std::uint64_t task_id) noexcept
-      : previous_{detail::thread_state().rng} {
+      : previous_{detail::thread_state().rng},
+        previous_user_seeded_{detail::thread_state().user_seeded} {
     auto &state = detail::thread_state();
     ++state.scopes;
     state.rng = DefaultRng(stream_seed(master, task_id));
@@ -5233,6 +5263,8 @@ public:
   ~ScopedStream() {
     auto &state = detail::thread_state();
     state.rng = previous_;
+    state.user_seeded =
+        previous_user_seeded_; // a seed() inside the scope ends with it
     --state.scopes;
   }
   ScopedStream(const ScopedStream &) = delete;
@@ -5240,6 +5272,7 @@ public:
 
 private:
   DefaultRng previous_;
+  bool previous_user_seeded_;
 };
 
 } // namespace rnd
@@ -5252,9 +5285,12 @@ inline void set_thread_rng(const DefaultRng &rng) noexcept {
   auto &state = thread_state();
   state.rng = rng;
   state.user_seeded = true;
-  forked = false;
-  if (state.scopes == 0)
+  // Inside a ScopedStream the previous generator comes back, still to be
+  // reseeded.
+  if (state.scopes == 0) {
+    forked = false;
     state.seen_epoch = shared_seed().epoch.load(std::memory_order_relaxed);
+  }
 }
 } // namespace rnd::detail
 
@@ -5294,20 +5330,42 @@ template <std::floating_point F = double>
   return global().normal<F>(mean, stddev);
 }
 
-/// Infinite streams over the CURRENT thread's generator; do not pass them to
-/// other threads.
+} // namespace rnd
+
+namespace rnd::detail {
+struct GlobalSource { // stands for global() inside the lazy streams
+  template <integer_type T> T integer(T lo, T hi) const {
+    return rnd::global().integer(lo, hi);
+  }
+  template <std::floating_point F> F real(F lo, F hi) const {
+    return rnd::global().real(lo, hi);
+  }
+  template <std::floating_point F> F normal(F mean, F stddev) const {
+    return rnd::global().normal<F>(mean, stddev);
+  }
+};
+inline GlobalSource global_source; // no state
+} // namespace rnd::detail
+
+export namespace rnd {
+
+/// Infinite streams over global(), looked up for every value, so that
+/// seed_all_threads() and the reseed after fork() reach them.
 template <integer_type T> [[nodiscard]] auto integers(T lo, T hi) {
-  return global().integers(lo, hi);
+  using Stream = IntegerStream<detail::GlobalSource, T>;
+  return GenerateView<Stream>{Stream{&detail::global_source, lo, hi}};
 }
 
 template <std::floating_point F> [[nodiscard]] auto reals(F lo, F hi) {
-  return global().reals(lo, hi);
+  using Stream = RealStream<detail::GlobalSource, F>;
+  return GenerateView<Stream>{Stream{&detail::global_source, lo, hi}};
 }
 
 /// for (double x : rnd::normals(0.0, 1.0) | std::views::take(10))
 template <std::floating_point F = double>
 [[nodiscard]] auto normals(F mean = 0, F stddev = 1) {
-  return global().normals<F>(mean, stddev);
+  using Stream = NormalStream<detail::GlobalSource, F>;
+  return GenerateView<Stream>{Stream{&detail::global_source, mean, stddev}};
 }
 
 template <std::floating_point F = double>
@@ -5354,7 +5412,9 @@ template <integer_type T>
   return global().permutation(n);
 }
 
-template <class I, class W>
+template <std::ranges::random_access_range I, std::ranges::input_range W>
+  requires std::ranges::sized_range<I> &&
+           std::convertible_to<std::ranges::range_reference_t<W>, double>
 [[nodiscard]] auto weighted_choice(I &&items, W &&weights) {
   return global().weighted_choice(std::forward<I>(items),
                                   std::forward<W>(weights));
@@ -5395,7 +5455,13 @@ inline void hex_into(std::span<char> out) { global().hex_into(out); }
 /// Current time, strictly increasing within the calling thread.
 [[nodiscard]] inline Uuid uuid_v7() {
   static thread_local UuidV7Generator generator;
-  return generator(global());
+  static thread_local std::uint64_t seen_fork = detail::fork_count;
+  auto &rng = global(); // registers the fork handler
+  if (seen_fork != detail::fork_count) {
+    seen_fork = detail::fork_count;
+    generator.after_fork();
+  }
+  return generator(rng);
 }
 
 [[nodiscard]] inline std::int64_t dice(std::uint32_t count,
@@ -5432,7 +5498,9 @@ triangular(double lo, double mode, double hi) {
   return global().beta(a, b);
 }
 
-template <class I, class W>
+template <std::ranges::random_access_range I, std::ranges::input_range W>
+  requires std::ranges::sized_range<I> &&
+           std::convertible_to<std::ranges::range_reference_t<W>, double>
 [[nodiscard]] auto weighted_sample(I &&items, W &&weights, std::size_t k) {
   return global().weighted_sample(std::forward<I>(items),
                                   std::forward<W>(weights), k);
@@ -5462,7 +5530,8 @@ negative_binomial(double r, double p) {
 [[nodiscard]] inline std::expected<double, Error> student_t(double nu) {
   return global().student_t(nu);
 }
-template <class W>
+template <std::ranges::input_range W>
+  requires std::convertible_to<std::ranges::range_reference_t<W>, double>
 [[nodiscard]] auto multinomial(std::uint64_t trials, W &&weights) {
   return global().multinomial(trials, std::forward<W>(weights));
 }
@@ -5492,7 +5561,9 @@ binomial(std::uint64_t trials, double p) {
 zipf(std::uint64_t n, double exponent = 1.0) {
   return global().zipf(n, exponent);
 }
-template <class W> [[nodiscard]] auto dirichlet(W &&alphas) {
+template <std::ranges::input_range W>
+  requires std::convertible_to<std::ranges::range_reference_t<W>, double>
+[[nodiscard]] auto dirichlet(W &&alphas) {
   return global().dirichlet(std::forward<W>(alphas));
 }
 
@@ -6577,9 +6648,9 @@ public:
   [[nodiscard]] std::size_t size() const noexcept { return mean_.size(); }
 
   /// Writes one sample without allocating. out.size() must equal size().
-  template <class R>
+  template <std::uniform_random_bit_generator E>
   [[nodiscard]] std::expected<void, Error>
-  sample_into(R &rng, std::span<double> out) const {
+  sample_into(Rng<E> &rng, std::span<double> out) const {
     const std::size_t n = size();
     if (out.size() != n)
       return std::unexpected{Error::size_mismatch};
@@ -6594,8 +6665,8 @@ public:
     return {};
   }
 
-  template <class R>
-  [[nodiscard]] std::vector<double> operator()(R &rng) const {
+  template <std::uniform_random_bit_generator E>
+  [[nodiscard]] std::vector<double> operator()(Rng<E> &rng) const {
     std::vector<double> out(size());
     static_cast<void>(sample_into(rng, out)); // the size matches
     return out;
@@ -6690,8 +6761,9 @@ public:
     return std::min(it->hi, it->lo + detail::mul(t, it->hi - it->lo));
   }
 
-  template <class R> [[nodiscard]] double operator()(R &rng) const {
-    return quantile(rng.template unit<double>());
+  template <std::uniform_random_bit_generator G>
+  [[nodiscard]] double operator()(G &rng) const {
+    return quantile(detail::to_unit<double>(detail::draw_u64(rng)));
   }
 
 private:
