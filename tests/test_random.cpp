@@ -1,239 +1,3476 @@
-// Reproducibility test: build with your compiler (e.g. MSVC) and compare the
-// output. Expected:
-//   math       78ad9c6fdd687593
-//   basic      a0845f5bdb05daf1
-//   fill       465395efe713a088
-//   geometry   740f4360645c9a72
-//   dist       ef5695ecaa01ed86
-//   dist2      4673aeef36b0d6d2
-//   noise      a2e4dfbf8a20f648
-//   weighted   c8b41566b886caf3
-//   disk       1bf8a93f792e473c
-//   misc       bece2205ba4480ad
-//   engines    92f78accb5045650
+// test.cpp - reference behaviour of the module `Random`.
+//   ./app            all sections
+//   ./app math ...   only the named sections
+//   ./app --hashes   print the current reproducibility hashes
+#include <cfenv>
+#include <cmath>
 #include <cstdio>
-#include <string.h>
+#if defined(__unix__) || defined(__APPLE__)
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 import std;
 import Random;
+
+using u8 = std::uint8_t;
+using u32 = std::uint32_t;
 using u64 = std::uint64_t;
-struct H {
-  u64 h = 1469598103934665603ull;
-  void w(u64 x) {
-    h = (h ^ x) * 1099511628211ull;
-    h ^= h >> 29;
+using i64 = std::int64_t;
+using rnd::Error;
+using Rng = rnd::Rng<>;
+
+static std::atomic<int> g_fails{0};
+static std::atomic<long> g_checks{0};
+
+static void check(bool ok, int line, const char *text) {
+  ++g_checks;
+  if (!ok && ++g_fails <= 100)
+    std::printf("  FAIL line %d: %s\n", line, text);
+}
+#define CHECK(...) check(static_cast<bool>(__VA_ARGS__), __LINE__, #__VA_ARGS__)
+
+template <class T> static bool fails_with(const T &result, Error e) {
+  return !result && result.error() == e;
+}
+
+template <class E, class F> static bool throws(F f) {
+  try {
+    f();
+  } catch (const E &) {
+    return true;
+  } catch (...) {
+    return false;
   }
-  void d(double x) {
-    u64 b;
-    ::memcpy(&b, &x, 8);
-    w(b);
-  }
-  void f(float x) {
-    std::uint32_t b;
-    ::memcpy(&b, &x, 4);
-    w(b);
-  }
-  void s(std::string_view v) {
-    for (char c : v)
-      w(static_cast<unsigned char>(c));
-  }
-  template <class A> void a(const A &v) {
-    for (auto x : v)
-      d(x);
-  }
-  template <class A> void af(const A &v) {
-    for (auto x : v)
-      f(x);
-  }
-  void out(const char *n) {
-    std::printf("%-10s %016llx\n", n, (unsigned long long)h);
-    h = 1469598103934665603ull;
+  return false;
+}
+
+template <class A> static bool all_nan(const A &a) {
+  return std::ranges::all_of(a, [](auto v) { return v != v; });
+}
+
+// ------------------------------------------------------------- scripted URBGs
+// --
+constexpr u64 ones = ~u64{0};
+
+template <u64 V> struct Const {
+  using result_type = u64;
+  static constexpr u64 min() { return 0; }
+  static constexpr u64 max() { return ones; }
+  constexpr u64 operator()() { return V; }
+};
+
+// `left` copies of `first`, then SplitMix64: extreme words without endless
+// rejection loops.
+struct FirstThen {
+  using result_type = u64;
+  u64 first = 0;
+  int left = 1;
+  u64 calls = 0;
+  rnd::SplitMix64 rest{123};
+  static constexpr u64 min() { return 0; }
+  static constexpr u64 max() { return ones; }
+  u64 operator()() {
+    ++calls;
+    if (left > 0) {
+      --left;
+      return first;
+    }
+    return rest();
   }
 };
-int main() {
-  H h;
-  rnd::Rng<> r{12345};
+
+// Counts outputs; throws once `budget` is used up.
+struct Counting {
+  using result_type = u64;
+  u64 calls = 0;
+  u64 budget = ones;
+  rnd::SplitMix64 rest{99};
+  static constexpr u64 min() { return 0; }
+  static constexpr u64 max() { return ones; }
+  u64 operator()() {
+    if (calls >= budget)
+      throw std::runtime_error{"budget"};
+    ++calls;
+    return rest();
+  }
+};
+
+// ----------------------------------------------------------------- statistics
+// --
+struct Moments {
+  double n = 0, mean = 0, m2 = 0;
+  void add(double x) {
+    ++n;
+    const double d = x - mean;
+    mean += d / n;
+    m2 += d * (x - mean);
+  }
+  double variance() const { return m2 / (n - 1); }
+};
+
+// Mean within 5 sigma of the exact one, variance within `tol` (relative).
+template <class F>
+static void moments(int line, F draw, double mean, double var, int n = 100000,
+                    double tol = 0.08) {
+  Moments m;
+  for (int i = 0; i < n; ++i)
+    m.add(static_cast<double>(draw()));
+  const bool ok = std::fabs(m.mean - mean) <= 5 * std::sqrt(var / n) + 1e-12 &&
+                  std::fabs(m.variance() - var) <= tol * var + 1e-12;
+  if (!ok)
+    std::printf("  moments: mean %g (%g), var %g (%g)\n", m.mean, mean,
+                m.variance(), var);
+  check(ok, line, "moments");
+}
+#define MOMENTS(...) moments(__LINE__, __VA_ARGS__)
+
+// Pearson chi-square against exact probabilities; limit = df + 5 * sqrt(2 df)
+// + 5.
+static void chi(int line, const std::vector<u64> &counts,
+                const std::vector<double> &p) {
+  double n = 0;
+  for (u64 c : counts)
+    n += static_cast<double>(c);
+  double x2 = 0, df = -1;
+  bool ok = counts.size() == p.size();
+  for (std::size_t i = 0; ok && i < p.size(); ++i) {
+    if (p[i] <= 0) {
+      ok = counts[i] == 0;
+      continue;
+    }
+    const double e = n * p[i];
+    x2 += (static_cast<double>(counts[i]) - e) *
+          (static_cast<double>(counts[i]) - e) / e;
+    ++df;
+  }
+  ok = ok && x2 <= df + 5 * std::sqrt(2 * df) + 5;
+  if (!ok)
+    std::printf("  chi2 %g, df %g\n", x2, df);
+  check(ok, line, "chi-square");
+}
+#define CHI(...) chi(__LINE__, __VA_ARGS__)
+
+static std::vector<double> flat(std::size_t n) {
+  return std::vector<double>(n, 1.0 / static_cast<double>(n));
+}
+
+// ============================================================= meta, errors ==
+static_assert(rnd::integer_type<int> && rnd::integer_type<char> &&
+              rnd::integer_type<u64>);
+static_assert(!rnd::integer_type<bool> && !rnd::integer_type<const bool> &&
+              !rnd::integer_type<double>);
+static_assert(rnd::seed_sequence<std::seed_seq> && !rnd::seed_sequence<int>);
+static_assert(rnd::serializable_engine<rnd::SplitMix64> &&
+              rnd::serializable_engine<rnd::Xoshiro256StarStar>);
+static_assert(rnd::serializable_engine<rnd::Pcg32> &&
+              rnd::serializable_engine<rnd::ChaCha8>);
+static_assert(rnd::serializable_engine<rnd::Xoshiro256x4> &&
+              rnd::serializable_engine<rnd::Philox4x32>);
+static_assert(!rnd::serializable_engine<rnd::SecureEngine> &&
+              !rnd::serializable_engine<std::mt19937>);
+static_assert(std::uniform_random_bit_generator<Rng> &&
+              std::uniform_random_bit_generator<rnd::SecureRng>);
+static_assert(std::same_as<rnd::DefaultEngine, rnd::Xoshiro256StarStar>);
+static_assert(std::same_as<rnd::DefaultRng, Rng> &&
+              std::same_as<Rng::engine_type, rnd::DefaultEngine>);
+static_assert(!Rng::is_secure && rnd::SecureRng::is_secure);
+static_assert(rnd::message(Error::empty_range) == "empty range");
+
+static void test_meta() {
+  const std::pair<Error, std::string_view> all[] = {
+      {Error::empty_range, "empty range"},
+      {Error::invalid_weight, "invalid weight"},
+      {Error::zero_total_weight, "total weight is zero"},
+      {Error::size_mismatch, "size mismatch"},
+      {Error::parse_error, "parse error"},
+      {Error::out_of_range, "value out of range"},
+      {Error::invalid_state, "invalid engine state"},
+      {Error::invalid_alphabet, "alphabet has multi-byte characters"}};
+  for (auto [e, text] : all) {
+    CHECK(rnd::message(e) == text);
+    CHECK(std::format("{}", e) == text);
+  }
+  CHECK(rnd::message(static_cast<Error>(200)) == "unknown error");
+  CHECK(std::format("[{:>13}]", Error::parse_error) == "[  parse error]");
+
+  namespace cs = rnd::charset;
+  CHECK(cs::digits.size() == 10 && cs::lower.size() == 26 &&
+        cs::upper.size() == 26);
+  CHECK(cs::alpha.size() == 52 && cs::alnum.size() == 62 &&
+        cs::symbols.size() == 28);
+  CHECK(cs::hex_lower == "0123456789abcdef" &&
+        cs::hex_upper == "0123456789ABCDEF");
+  CHECK(cs::base64url.size() == 64);
+  for (std::string_view s : {cs::digits, cs::lower, cs::upper, cs::alpha,
+                             cs::alnum, cs::symbols, cs::base64url})
+    CHECK(std::set<char>(s.begin(), s.end()).size() == s.size());
+}
+
+// ================================================================== engines ==
+constexpr u64 splitmix_first() {
+  rnd::SplitMix64 e{1477776061723855037ull};
+  return e();
+}
+static_assert(splitmix_first() == 1985237415132408290ull);
+static_assert(rnd::Philox4x32::block({0, 0, 0, 0}, {0, 0}) ==
+              rnd::Philox4x32::Words{0x6627e8d5, 0xe169c58d, 0xbc57ac4c,
+                                     0x9b00dbd8});
+static_assert(rnd::Pcg32{42, 54}.get_state()[1] == 109);
+
+template <class E, std::size_t N>
+static bool produces(E e,
+                     const std::array<typename E::result_type, N> &expected) {
+  for (auto v : expected)
+    if (e() != v)
+      return false;
+  return true;
+}
+
+// get_state / set_state / ==, and the continuation from a restored state.
+template <class E> static void state_round_trip(E e) {
+  for (int skip : {0, 1, 2, 3, 4, 5, 15, 16, 17, 33}) {
+    E a = e;
+    for (int i = 0; i < skip; ++i)
+      (void)a();
+    E b{};
+    CHECK(b.set_state(a.get_state()).has_value());
+    CHECK(a == b);
+    for (int i = 0; i < 40; ++i)
+      CHECK(a() == b());
+  }
+}
+
+struct FixedSeq { // hands out 1, 2, 3, ...
+  using result_type = u32;
+  template <class It> void generate(It a, It b) {
+    for (u32 v = 1; a != b; ++a, ++v)
+      *a = v;
+  }
+};
+
+static void test_engines() {
+  // Published vectors: splitmix64.c, xoshiro256starstar.c, pcg_basic.c,
+  // Random123.
+  CHECK(produces(
+      rnd::SplitMix64{1477776061723855037ull},
+      std::array<u64, 10>{1985237415132408290ull, 2979275885539914483ull,
+                          13511426838097143398ull, 8488337342461049707ull,
+                          15141737807933549159ull, 17093170987380407015ull,
+                          16389528042912955399ull, 13177319091862933652ull,
+                          10841969400225389492ull, 17094824097954834098ull}));
+  {
+    rnd::Xoshiro256StarStar x;
+    CHECK(x.set_state({1, 2, 3, 4}).has_value());
+    CHECK(produces(x, std::array<u64, 10>{
+                          11520ull, 0ull, 1509978240ull, 1215971899390074240ull,
+                          1216172134540287360ull, 607988272756665600ull,
+                          16172922978634559625ull, 8476171486693032832ull,
+                          10595114339597558777ull, 2904607092377533576ull}));
+  }
+  CHECK(produces(rnd::Pcg32{42, 54},
+                 std::array<u32, 6>{0xa15c02b7, 0x7b47f409, 0xba1d3330,
+                                    0x83d2f293, 0xbfa4784b, 0xcbed606e}));
+  CHECK(produces(rnd::Pcg32{},
+                 std::array<u32, 6>{0x1bbeb4f2, 0xe82e89e9, 0x681cfdeb,
+                                    0xe00fa2ec, 0xb1e1a434, 0xbe56068d}));
+  CHECK(produces(rnd::Pcg32{0xfedcba9876543210ull, ones},
+                 std::array<u32, 6>{0x5b3f35cf, 0xddbdc5e5, 0x6d8b32dd,
+                                    0x64b2e64a, 0x4965b0d7, 0x88c47265}));
+  CHECK(rnd::Philox4x32::block(
+            {ones & 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff},
+            {0xffffffff, 0xffffffff}) ==
+        rnd::Philox4x32::Words{0x408f276d, 0x41c83b0e, 0xa20bc7c6, 0x6d5451fd});
+  CHECK(rnd::Philox4x32::block({0x243f6a88, 0x85a308d3, 0x13198a2e, 0x03707344},
+                               {0xa4093822, 0x299f31d0}) ==
+        rnd::Philox4x32::Words{0xd16cfe09, 0x94fdcceb, 0x5001e420, 0x24126ea1});
+
+  // ChaCha8 against an independent Python implementation (itself checked with
+  // `cryptography`).
+  const rnd::ChaCha8::key_type key{0x03020100, 0x07060504, 0x0b0a0908,
+                                   0x0f0e0d0c, 0x13121110, 0x17161514,
+                                   0x1b1a1918, 0x1f1e1d1c};
+  CHECK(produces(rnd::ChaCha8{key},
+                 std::array<u32, 32>{
+                     0x8fb21540, 0x6aab126e, 0x7b66e8d9, 0x3312c531, 0x27178ff7,
+                     0x4fd9b290, 0xd72e6b32, 0xcbbebcff, 0x36ad9eff, 0x3bce895f,
+                     0xbc55406f, 0xfd909d75, 0x271d838f, 0x93dfb0c7, 0x82edb9b3,
+                     0xd656a238, 0x0f6e1a76, 0x59b8b2c8, 0xaef3a9f5, 0x99750a17,
+                     0xce23b0b0, 0x9b65d779, 0x3779ee32, 0x8972723e, 0x89f22f71,
+                     0x1f640ff3, 0xf82f82cd, 0xd8ff56e6, 0xf8915672, 0x33b4a739,
+                     0x5310b6a5, 0xe0ae9bd9}));
+  {
+    rnd::ChaCha8 c{key};
+    rnd::ChaCha8::state_type s{};
+    std::ranges::copy(key, s.begin());
+    s[8] = 5;
+    s[9] = 1;
+    s[10] = 16; // 16: next comes block counter (1 << 32) + 5
+    CHECK(c.set_state(s).has_value());
+    CHECK(produces(c, std::array<u32, 16>{
+                          0x7fcf9538, 0xb6106cd8, 0xa168d8a9, 0x480f328d,
+                          0xdc58eaa1, 0x5d28a5c4, 0x1ed26b50, 0x03d83a02,
+                          0x6d737318, 0x77eaa316, 0xb439e064, 0x913b3bfc,
+                          0xc029f4c0, 0xeb5eeb50, 0xaa779dd8, 0x64e9f4bd}));
+  }
+  CHECK(produces(
+      rnd::ChaCha8{u64{42}},
+      std::array<u32, 4>{0xa7318cd1, 0x58735298, 0x33161f62, 0x766ebb8a}));
+
+  // Jumps against the transition matrix raised to 2^128 and 2^192.
+  {
+    rnd::Xoshiro256StarStar a, b;
+    CHECK(a.set_state({1, 2, 3, 4}).has_value() &&
+          b.set_state({1, 2, 3, 4}).has_value());
+    a.jump();
+    b.long_jump();
+    CHECK(a.get_state() ==
+          std::array<u64, 4>{0x8c7a153956b5f3d1ull, 0x701f1a713401d85eull,
+                             0x6527f66a65469085ull, 0x8386b786c4408050ull});
+    CHECK(b.get_state() ==
+          std::array<u64, 4>{0x096a8eb71295a400ull, 0xdbf84991e50f4516ull,
+                             0x534ee745810d2a0eull, 0x31655ca1a2215bf1ull});
+  }
+
+  state_round_trip(rnd::SplitMix64{5});
+  state_round_trip(rnd::Xoshiro256StarStar{5});
+  state_round_trip(rnd::Pcg32{5});
+  state_round_trip(rnd::Xoshiro256x4{5});
+  state_round_trip(rnd::Philox4x32{5, 6});
+  {
+    rnd::ChaCha8 base{u64{5}};
+    for (int skip : {0, 1, 15, 16, 17, 33}) {
+      rnd::ChaCha8 a = base, b{u64{0}};
+      for (int i = 0; i < skip; ++i)
+        (void)a();
+      CHECK(b.set_state(a.get_state()).has_value() && a == b);
+      for (int i = 0; i < 40; ++i)
+        CHECK(a() == b());
+    }
+    for (u32 bad : {0u, 17u, 0xffffffffu}) {
+      auto s = base.get_state();
+      s[10] = bad;
+      rnd::ChaCha8 c = base;
+      CHECK(fails_with(c.set_state(s), Error::invalid_state) && c == base);
+    }
+    for (u64 at = 0; at <= 33; ++at)
+      for (u64 n = 0; n <= 50; ++n) {
+        rnd::ChaCha8 a = base;
+        for (u64 i = 0; i < at; ++i)
+          (void)a();
+        rnd::ChaCha8 b = a;
+        a.discard(n);
+        for (u64 i = 0; i < n; ++i)
+          (void)b();
+        CHECK(a == b && a() == b());
+      }
+    rnd::ChaCha8 far{u64{5}};
+    far.discard(ones);
+    far.discard(1);
+    CHECK(far.get_state()[10] >= 1 && far.get_state()[10] <= 16);
+    auto a = rnd::ChaCha8::from_entropy(), b = rnd::ChaCha8::from_entropy();
+    CHECK(!(a == b));
+  }
+  {
+    rnd::Xoshiro256StarStar x{7};
+    const auto before = x;
+    CHECK(fails_with(x.set_state({0, 0, 0, 0}), Error::invalid_state) &&
+          x == before);
+    rnd::Pcg32 p{7};
+    const auto pb = p;
+    CHECK(fails_with(p.set_state({1, 2}), Error::invalid_state) && p == pb);
+    CHECK(p.set_state({0, 1}).has_value());
+    rnd::SplitMix64 s{7};
+    CHECK(s.set_state(0).has_value() && s == rnd::SplitMix64{});
+    CHECK(!(rnd::Xoshiro256StarStar{1} == rnd::Xoshiro256StarStar{2}));
+    CHECK(rnd::Xoshiro256StarStar{} ==
+          rnd::Xoshiro256StarStar{0x2545F4914F6CDD1Dull});
+
+    rnd::Pcg32 q{7}, r{7};
+    q.advance(1000);
+    for (int i = 0; i < 1000; ++i)
+      (void)r();
+    CHECK(q == r);
+    q.advance(ones); // one step back
+    q();
+    CHECK(q == r);
+  }
+  { // Xoshiro256x4: lanes, fill and the states it accepts
+    rnd::Xoshiro256StarStar base{17};
+    rnd::Xoshiro256x4 x{17};
+    std::array<rnd::Xoshiro256StarStar, 4> lanes{base, base, base, base};
+    for (std::size_t i = 0; i < 4; ++i)
+      for (std::size_t j = 0; j < i; ++j)
+        lanes[i].jump();
+    for (int round = 0; round < 8; ++round)
+      for (auto &lane : lanes)
+        CHECK(x() == lane());
+
+    for (std::size_t lead = 0; lead < 5; ++lead)
+      for (std::size_t n : {0u, 1u, 2u, 3u, 4u, 5u, 7u, 8u, 9u, 1000u}) {
+        rnd::Xoshiro256x4 a{3}, b{3};
+        for (std::size_t i = 0; i < lead; ++i) {
+          (void)a();
+          (void)b();
+        }
+        std::vector<u64> out(n);
+        a.fill(out);
+        for (u64 v : out)
+          CHECK(v == b());
+        CHECK(a == b && a() == b());
+      }
+    rnd::Xoshiro256x4 a{4}, b{4};
+    std::vector<double> d(1001);
+    a.fill_unit(d);
+    for (double v : d)
+      CHECK(v == static_cast<double>(b() >> 11) * 0x1p-53);
+    CHECK(a == b);
+
+    rnd::Xoshiro256x4 y{5};
+    (void)y();
+    const auto good = y.get_state();
+    const auto rejects = [&](auto edit) {
+      auto s = good;
+      edit(s);
+      rnd::Xoshiro256x4 z = y;
+      return fails_with(z.set_state(s), Error::invalid_state) && z == y;
+    };
+    CHECK(rejects([](auto &s) { s[20] = 0; }));
+    CHECK(rejects([](auto &s) { s[20] = 5; }));
+    CHECK(rejects([](auto &s) { s[16] = 1; })); // a used slot must be zero
+    CHECK(rejects([](auto &s) { s[2] = s[6] = s[10] = s[14] = 0; }));
+  }
+  { // Philox4x32: counter based
+    rnd::Philox4x32 a{11, 3}, b{11, 3}, c{11, 4};
+    std::vector<u64> seq(20);
+    for (auto &v : seq)
+      v = a();
+    CHECK(a.position() == 20);
+    for (std::size_t at : {19u, 0u, 7u, 8u, 1u}) {
+      b.set_position(at);
+      CHECK(b() == seq[at]);
+    }
+    CHECK(c() != seq[0]);
+    rnd::Philox4x32 d{11, 3};
+    d.discard(13);
+    CHECK(d() == seq[13]);
+    const auto words = rnd::Philox4x32::block(
+        {0, 0, 3, 0}, {static_cast<u32>(rnd::SplitMix64{11}()),
+                       static_cast<u32>(rnd::SplitMix64{11}() >> 32)});
+    CHECK(seq[0] == ((u64{words[1]} << 32) | words[0]) &&
+          seq[1] == ((u64{words[3]} << 32) | words[2]));
+    FixedSeq fixed;
+    CHECK(rnd::Philox4x32{fixed}.get_state() ==
+          std::array<u64, 3>{0x100000002ull, 0x300000004ull, 0});
+  }
+  { // seed sequences fill the documented words
+    FixedSeq f;
+    CHECK(rnd::SplitMix64{f}.get_state() == 0x100000002ull);
+    CHECK(rnd::Xoshiro256StarStar{f}.get_state() ==
+          std::array<u64, 4>{0x100000002ull, 0x300000004ull, 0x500000006ull,
+                             0x700000008ull});
+    CHECK(rnd::Pcg32{f} == rnd::Pcg32{0x100000002ull, 0x300000004ull});
+    CHECK(rnd::ChaCha8{f} ==
+          rnd::ChaCha8{rnd::ChaCha8::key_type{1, 2, 3, 4, 5, 6, 7, 8}});
+    std::seed_seq s1{1, 2, 3}, s2{1, 2, 3};
+    CHECK(rnd::Xoshiro256x4{s1} == rnd::Xoshiro256x4{s1});
+    CHECK(Rng{s1} == Rng{s2});
+  }
+  { // SplitMix64::discard is O(1)
+    rnd::SplitMix64 a{1}, b{1};
+    a.discard(1000);
+    for (int i = 0; i < 1000; ++i)
+      (void)b();
+    CHECK(a == b);
+    a.discard(ones);
+    a.discard(1);
+    CHECK(a == b);
+  }
+  {
+    rnd::SecureEngine e = rnd::SecureEngine::from_entropy();
+    CHECK(e() != e());
+  }
+}
+
+// ==================================================================== seeds ==
+static_assert(rnd::seed_from("") != rnd::seed_from("a"));
+static_assert(rnd::stream_seed(1, 2) != rnd::stream_seed(2, 1));
+
+template <class E> static void folded_seed() {
+  for (u64 s : {u64{0}, u64{5}, u64{0x123456789abcdef0ull}, ones}) {
+    const auto f = static_cast<u32>(s ^ (s >> 32));
+    CHECK(rnd::Rng<E>{s}.engine() ==
+          E(static_cast<typename E::result_type>(f)));
+    rnd::Rng<E> r{u64{1}};
+    r.seed(s);
+    CHECK(r == rnd::Rng<E>{s});
+  }
+}
+
+static void test_seeds() {
+  u64 h = 0xcbf29ce484222325ull; // FNV-1a, written out independently
+  for (char c : std::string_view{"level-1"})
+    h = (h ^ static_cast<u8>(c)) * 0x100000001b3ull;
+  CHECK(rnd::seed_from("level-1") == rnd::SplitMix64{h}());
+  rnd::SplitMix64 m{42};
+  CHECK(rnd::stream_seed(42, 7) == rnd::SplitMix64{m() ^ 7}());
+
+  for (u64 s : {u64{5}, u64{5} | (u64{1} << 40), ones}) {
+    CHECK(rnd::Rng<rnd::Pcg32>{s} == rnd::Rng<rnd::Pcg32>{rnd::Pcg32{s}});
+    CHECK(rnd::Rng<rnd::ChaCha8>{s}.engine() == rnd::ChaCha8{s});
+    CHECK(Rng{s}.engine() == rnd::Xoshiro256StarStar{s});
+  }
+  CHECK(!(rnd::Rng<rnd::Pcg32>{u64{5}} ==
+          rnd::Rng<rnd::Pcg32>{u64{5} | (u64{1} << 40)}));
+  CHECK(!(rnd::Rng<rnd::ChaCha8>{u64{5}} ==
+          rnd::Rng<rnd::ChaCha8>{u64{5} | (u64{1} << 40)}));
+
+  folded_seed<std::mt19937>();
+  folded_seed<std::minstd_rand>();
+  folded_seed<std::minstd_rand0>();
+  folded_seed<std::ranlux24_base>();
+  folded_seed<std::ranlux24>();
+  folded_seed<std::knuth_b>();
+  // 64-bit and 48-bit engines take the whole seed.
+  for (u64 x : {u64{5}, ones - 3}) {
+    CHECK(rnd::Rng<std::mt19937_64>{x}.engine() == std::mt19937_64{x});
+    CHECK(rnd::Rng<std::ranlux48>{x}.engine() == std::ranlux48{x});
+  }
+  CHECK(!(rnd::Rng<std::ranlux48>{u64{5}} ==
+          rnd::Rng<std::ranlux48>{u64{5} | (u64{1} << 40)}));
+
+  std::set<u64> seen;
+  for (int i = 0; i < 1000; ++i)
+    seen.insert(rnd::entropy_seed());
+  CHECK(seen.size() == 1000);
+  CHECK(!(Rng{} == Rng{}));
+  CHECK(!(rnd::Rng<std::mt19937>{}.next_u64() ==
+          rnd::Rng<std::mt19937>{}.next_u64()));
+  CHECK(!(rnd::Rng<rnd::ChaCha8>{} == rnd::Rng<rnd::ChaCha8>{}));
+
+  Rng a{u64{1}}, b{u64{1}};
+  a.seed("abc");
+  b.seed(rnd::seed_from("abc"));
+  CHECK(a == b);
+  std::seed_seq q{4, 5};
+  a.seed(q);
+  CHECK(a == Rng{q});
+}
+
+// ===================================================================== math ==
+static double ulps(double value, long double ref) {
+  const double r = static_cast<double>(ref);
+  const double step = std::nextafter(std::fabs(r), INFINITY) - std::fabs(r);
+  return static_cast<double>(std::fabs(static_cast<long double>(value) - ref)) /
+         step;
+}
+
+static void test_math() {
+  namespace m = rnd::math;
+  const double inf = std::numeric_limits<double>::infinity(),
+               nan = std::numeric_limits<double>::quiet_NaN();
+  CHECK(m::bit_exact());
+  for (int mode : {FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO}) {
+    std::fesetround(mode);
+    const bool exact = m::bit_exact();
+    std::fesetround(FE_TONEAREST);
+    CHECK(!exact);
+  }
+
+  CHECK(m::log(1.0) == 0.0 && m::log(0.0) == -inf && m::log(-0.0) == -inf &&
+        std::isnan(m::log(-1.0)));
+  CHECK(m::log(inf) == inf && std::isnan(m::log(nan)) &&
+        std::isnan(m::log(-inf)));
+  CHECK(m::exp(0.0) == 1.0 && m::exp(710.0) == inf && m::exp(-746.0) == 0.0 &&
+        m::exp(-inf) == 0.0);
+  CHECK(m::exp(inf) == inf && std::isnan(m::exp(nan)));
+  CHECK(m::exp(100.0f) == std::numeric_limits<float>::infinity() &&
+        m::exp(0.0f) == 1.0f);
+  CHECK(m::log1p(0.0) == 0.0 && std::signbit(m::log1p(-0.0)) &&
+        m::log1p(-1.0) == -inf);
+  CHECK(std::isnan(m::log1p(-2.0)) && m::log1p(inf) == inf &&
+        m::log1p(1e-300) == 1e-300);
+  CHECK(m::expm1(0.0) == 0.0 && std::signbit(m::expm1(-0.0)) &&
+        m::expm1(-inf) == -1.0 && m::expm1(inf) == inf);
+  CHECK(std::isfinite(m::expm1(709.0)) && m::expm1(1e-300) == 1e-300);
+  CHECK(m::cbrt(0.0) == 0.0 && std::signbit(m::cbrt(-0.0)) &&
+        m::cbrt(inf) == inf && m::cbrt(-inf) == -inf);
+  CHECK(std::isnan(m::cbrt(nan)));
+  CHECK(std::fabs(m::cbrt(27.0) - 3.0) < 1e-14 &&
+        std::fabs(m::cbrt(-8.0) + 2.0) < 1e-14);
+  CHECK(m::sin(0.0) == 0.0 && std::signbit(m::sin(-0.0)) &&
+        std::signbit(m::sin(-0.0f)) && m::cos(0.0) == 1.0);
+  CHECK(std::isnan(m::sin(inf)) && std::isnan(m::cos(-inf)) &&
+        std::isnan(m::sin(nan)) && std::isnan(m::cos(nan)));
+  CHECK(m::sin(1.0L) == std::sin(1.0L) && m::log(2.0L) == std::log(2.0L));
+
+  rnd::SplitMix64 g{1};
+  double worst_log = 0, worst_exp = 0, worst_l1 = 0, worst_e1 = 0, worst_cb = 0,
+         worst_trig = 0, worst_big = 0, worst_near = 0;
   for (int i = 0; i < 200000; ++i) {
-    double x = r.real(-700.0, 700.0), p = r.real(1e-9, 50.0);
-    h.d(rnd::math::exp(x));
-    h.d(rnd::math::log(p));
-    h.d(rnd::math::sin(x));
-    h.d(rnd::math::cos(x));
-    h.d(rnd::math::log1p(p / 100));
-    h.d(rnd::math::expm1(p / 100));
-    h.d(rnd::math::cbrt(x));
-    h.f(rnd::math::log(float(p)));
-    h.f(rnd::math::expm1(float(p / 99)));
-    h.f(rnd::math::cbrt(float(x)));
-    h.f(rnd::math::log1p(float(p / 99)));
+    const double u = static_cast<double>(g() >> 11) * 0x1p-53;
+    const double x = std::ldexp(1.0 + u, static_cast<int>(g() % 2000) - 1000);
+    worst_log = std::max(
+        worst_log, ulps(m::log(x), std::log(static_cast<long double>(x))));
+    const double e = (u - 0.5) * 1400.0;
+    worst_exp = std::max(
+        worst_exp, ulps(m::exp(e), std::exp(static_cast<long double>(e))));
+    const double s = (u - 0.5) * 1.9;
+    worst_l1 = std::max(
+        worst_l1, ulps(m::log1p(s), std::log1p(static_cast<long double>(s))));
+    worst_e1 = std::max(
+        worst_e1, ulps(m::expm1(s), std::expm1(static_cast<long double>(s))));
+    worst_cb = std::max(
+        worst_cb, ulps(m::cbrt(x), std::cbrt(static_cast<long double>(x))));
+    const double t = (u - 0.5) * 2000.0;
+    worst_trig = std::max(
+        {worst_trig, ulps(m::sin(t), std::sin(static_cast<long double>(t))),
+         ulps(m::cos(t), std::cos(static_cast<long double>(t)))});
+    worst_big = std::max(
+        {worst_big, ulps(m::sin(x), std::sin(static_cast<long double>(x))),
+         ulps(m::cos(-x), std::cos(static_cast<long double>(-x)))});
   }
-  h.out("math");
-  for (int i = 0; i < 100000; ++i) {
-    h.d(r.real(-3.0, 7.0));
-    h.f(r.real(-3.0f, 7.0f));
-    h.d(r.real(-1.7e308, 1.7e308));
-    h.d(r.normal(1.5, 2.5));
-    h.f(r.normal(1.5f, 2.5f));
-    h.d(r.exponential(1.7));
-    h.f(r.exponential(1.7f));
-    h.d(r.log_normal(0.1, 0.7));
-    h.f(r.log_normal(0.1f, 0.7f));
-    h.w(r.chance(0.3));
-    h.w(static_cast<u64>(r.integer(-9, 99)));
+  // Every multiple of pi/2 below 2^20, with its neighbours.
+  for (int k = 1;; ++k) {
+    const double x =
+        static_cast<double>(k * 1.57079632679489661923132169163975144L);
+    if (!(x < 0x1p20))
+      break;
+    for (double v : {std::nextafter(x, 0.0), x, std::nextafter(x, inf)})
+      worst_near = std::max(
+          {worst_near, ulps(m::sin(v), std::sin(static_cast<long double>(v))),
+           ulps(m::cos(v), std::cos(static_cast<long double>(v)))});
   }
-  h.out("basic");
+  std::printf("  max ulp: log %.2f exp %.2f log1p %.2f expm1 %.2f cbrt %.2f "
+              "sin/cos %.2f near k*pi/2 %.2f large %.2f\n",
+              worst_log, worst_exp, worst_l1, worst_e1, worst_cb, worst_trig,
+              worst_near, worst_big);
+  CHECK(worst_log <= 1.5);
+  CHECK(worst_exp <= 1.5);
+  CHECK(worst_l1 <= 4);
+  CHECK(worst_e1 <= 4);
+  CHECK(worst_cb <= 2);
+  CHECK(worst_near <= 1.5);
+  CHECK(worst_trig <= 1.6);
+  CHECK(worst_big <= 2.3);
+}
+
+// ====================================================================== rng ==
+// Engine keyed only by 32-bit words (no 64-bit seed).
+struct KeyEngine {
+  using result_type = u32;
+  using key_type = std::array<u32, 4>;
+  key_type key{};
+  u32 n = 0;
+  explicit KeyEngine(const key_type &k) : key{k} {}
+  static constexpr u32 min() { return 0; }
+  static constexpr u32 max() { return 0xffffffffu; }
+  u32 operator()() {
+    const u32 v = key[n % 4] + n;
+    ++n;
+    return v;
+  }
+};
+template <class S>
+struct StateEngine { // serializable, with an arbitrary state type
+  using result_type = u64;
+  using state_type = S;
+  S state{};
+  static constexpr u64 min() { return 0; }
+  static constexpr u64 max() { return ones; }
+  u64 operator()() { return 0; }
+  S get_state() const { return state; }
+  std::expected<void, Error> set_state(const S &s) {
+    state = s;
+    return {};
+  }
+};
+template <class R>
+concept has_save = requires(const R &r) { r.save(); };
+template <class R>
+concept has_load = requires(R &r) { r.load(""); };
+static_assert(has_save<Rng> && has_load<Rng> &&
+              has_save<rnd::Rng<StateEngine<u32>>>);
+static_assert(!has_save<rnd::Rng<StateEngine<bool>>> &&
+              !has_load<rnd::Rng<StateEngine<bool>>>);
+static_assert(!has_save<rnd::Rng<StateEngine<std::array<char32_t, 2>>>>);
+static_assert(!has_save<rnd::Rng<StateEngine<int>>> &&
+              !has_save<rnd::Rng<StateEngine<std::array<i64, 2>>>>);
+static_assert(!has_save<rnd::SecureRng> && !has_save<rnd::Rng<std::mt19937>>);
+template <class R>
+concept has_stream = requires(const R &r) { r.stream("x"); };
+template <class R>
+concept has_jumped = requires(const R &r) {
+  r.jumped();
+  r.long_jumped();
+};
+static_assert(has_stream<Rng> && !has_stream<rnd::SecureRng> &&
+              !has_stream<rnd::Rng<std::mt19937>>);
+static_assert(has_jumped<Rng> && !has_jumped<rnd::Rng<rnd::Pcg32>>);
+
+// constexpr
+using Max = rnd::Rng<Const<ones>>;
+using Zero = rnd::Rng<Const<0>>;
+static_assert([] {
+  Max r{Const<ones>{}};
+  return r.real(1.0, 2.0);
+}() == 0x1.fffffffffffffp0);
+static_assert([] {
+  Max r{Const<ones>{}};
+  return r.real(-1.0f, 0.0f);
+}() < 0.0f);
+static_assert([] {
+  Max r{Const<ones>{}};
+  return r.unit();
+}() == 0x1.fffffffffffffp-1);
+static_assert([] {
+  Max r{Const<ones>{}};
+  return r.integer(-5, 5);
+}() == 5);
+static_assert([] {
+  Zero r{Const<0>{}};
+  return r.integer(-8, 7);
+}() == -8);
+static_assert([] {
+  Rng r{u64{3}};
+  return r.integer(1, 6);
+}() >= 1);
+static_assert([] {
+  Rng r{u64{3}};
+  std::array<int, 5> a{1, 2, 3, 4, 5};
+  r.shuffle(a);
+  std::array<char, 9> s{};
+  std::array<std::byte, 9> b{};
+  r.hex_into(s);
+  r.fill_bytes(b);
+  r.discard(5);
+  return a[0] + a[1] + a[2] + a[3] + a[4] == 15 && r.string_into(s).has_value();
+}());
+
+template <class E> static void discard_equals_calls(E engine) {
+  for (u64 lead : {0u, 1u, 3u})
+    for (u64 n : {0u, 1u, 2u, 3u, 4u, 5u, 7u, 16u, 17u, 100u, 1001u}) {
+      rnd::Rng<E> a{engine}, b{engine};
+      for (u64 i = 0; i < lead; ++i) {
+        (void)a.next_u64();
+        (void)b.next_u64();
+      }
+      a.discard(n);
+      for (u64 i = 0; i < n; ++i)
+        (void)b.next_u64();
+      CHECK(a.next_u64() == b.next_u64() && a.next_u64() == b.next_u64());
+    }
+}
+
+static void test_rng() {
+  discard_equals_calls(rnd::SplitMix64{1});
+  discard_equals_calls(rnd::Xoshiro256StarStar{1});
+  discard_equals_calls(rnd::Pcg32{1});
+  discard_equals_calls(rnd::ChaCha8{u64{1}});
+  discard_equals_calls(rnd::Xoshiro256x4{1});
+  discard_equals_calls(rnd::Philox4x32{1});
+  discard_equals_calls(std::mt19937{1});
+  discard_equals_calls(std::mt19937_64{1});
+  discard_equals_calls(std::minstd_rand{1});
+  discard_equals_calls(std::minstd_rand0{1});
+  discard_equals_calls(std::ranlux24_base{1});
+  discard_equals_calls(std::ranlux48_base{1});
+  discard_equals_calls(std::ranlux24{1});
+  discard_equals_calls(std::ranlux48{1});
+  discard_equals_calls(std::knuth_b{1});
+
+  // ---- words from engines of different widths
   {
-    std::vector<double> v(10007);
-    r.fill_normals(v, 0.3, 1.9);
-    h.a(v);
-    std::vector<float> g(1001);
-    r.fill_normals(g, 0.3f, 1.9f);
-    h.af(g);
-    h.w(r.next_u64());
-    h.out("fill");
+    rnd::Pcg32 e{5};
+    const u64 hi = e(), lo = e();
+    rnd::Rng<rnd::Pcg32> r{rnd::Pcg32{5}};
+    CHECK(r.next_u64() == ((hi << 32) | lo));
+    Rng a{u64{9}}, b = a;
+    CHECK(a.next_u32() == static_cast<u32>(b.next_u64() >> 32));
+    CHECK(a() == b.next_u64());
+    CHECK(std::move(a).engine() == b.engine() &&
+          std::as_const(b).engine() == b.engine());
+    CHECK(Rng::min() == 0 && Rng::max() == ones);
   }
-  for (int i = 0; i < 20000; ++i) {
-    h.a(r.on_circle());
-    h.a(r.in_disk(3.0));
-    h.a(r.on_sphere());
-    h.a(r.in_ball(2.0));
-    h.a(r.rotation());
-    h.af(r.on_circle<float>());
-    h.af(r.in_disk(3.f));
-    h.af(r.on_sphere<float>());
-    h.af(r.in_ball(2.f));
-    h.af(r.rotation<float>());
+  Rng r{u64{2024}};
+  // ---- integers
+  for (int i = 0; i < 2000; ++i) {
+    const int v = r.integer(5, -5), w = r.below(7);
+    CHECK(v >= -5 && v <= 5 && w >= 0 && w < 7);
   }
-  h.out("geometry");
-  for (int i = 0; i < 20000; ++i) {
-    h.d(*r.triangular(-1, 0.3, 5));
-    h.w(*r.geometric(0.01));
-    h.d(*r.gamma(0.3, 2));
-    h.d(*r.gamma(7.5, 2));
-    h.d(*r.beta(2, 3));
-    h.w(*r.poisson(3.5));
-    h.w(*r.poisson(250.0));
-    h.w(*r.binomial(20, 0.4));
-    h.w(*r.binomial(100000, 0.37));
-    h.w(*r.zipf(1000, 1.3));
-    h.w(*r.zipf(1u << 30, 1.0));
-    h.a(*r.dirichlet(std::array{0.5, 1.0, 3.0}));
-    h.w(static_cast<u64>(r.dice_approx(1000, 6)));
-    h.w(static_cast<u64>(*r.roll("4d6kh3+2")));
-    h.w(static_cast<u64>(*r.roll("5d6!")));
-  }
-  h.out("dist");
+  CHECK(r.integer(3, 3) == 3 && r.below(0) == 0 && r.below(-4) == 0 &&
+        r.below(1u) == 0u);
   {
-    auto u = rnd::dist::Weibull::make(1.5, 2).value();
-    auto c = rnd::dist::Cauchy::make(1, 2).value();
+    using L = std::numeric_limits<i64>;
+    Rng a{u64{1}}, b = a;
+    CHECK(a.integer(L::min(), L::max()) ==
+          static_cast<i64>(b.next_u64() + static_cast<u64>(L::min())));
+    CHECK(a.integer(u64{0}, ones) == b.next_u64());
+    CHECK(a.any<u8>() == static_cast<u8>(b.next_u64()));
+    CHECK(a.any<i64>() == static_cast<i64>(b.next_u64()));
+    const auto c = a.integer(char{0}, char{9});
+    CHECK(c >= 0 && c <= 9);
+  }
+  {
+    std::vector<u64> c(6), d(1000);
+    for (int i = 0; i < 60000; ++i)
+      ++c[static_cast<std::size_t>(r.integer(0, 5))];
+    CHI(c, flat(6));
+    for (int i = 0; i < 100000; ++i)
+      ++d[static_cast<std::size_t>(r.below(1000))];
+    CHI(d, flat(1000));
+  }
+  // ---- reals
+  CHECK(r.real(2.0, 2.0) == 2.0);
+  for (int i = 0; i < 1000; ++i) {
+    const double v = r.real(3.0, -1.0), u = r.unit();
+    const float f = r.unit<float>(), h = r.real(-3e38f, 3e38f);
+    CHECK(v >= -1 && v < 3 && u >= 0 && u < 1 && f >= 0 && f < 1 &&
+          std::isfinite(h));
+    const double wide = r.real(-1.7e308, 1.7e308);
+    CHECK(std::isfinite(wide));
+  }
+  {
+    const double inf = INFINITY, nan = NAN;
+    Rng a{u64{4}};
+    const auto before = a;
+    CHECK(std::isnan(a.real(nan, 1.0)) && std::isnan(a.real(0.0, inf)) &&
+          std::isnan(a.real(-inf, 0.0)));
+    CHECK(std::isnan(a.normal(nan)) && std::isnan(a.normal(0.0, -1.0)) &&
+          std::isnan(a.normal(0.0, inf)));
+    CHECK(std::isnan(a.exponential(0.0)) && std::isnan(a.exponential(-1.0)) &&
+          std::isnan(a.exponential(inf)));
+    CHECK(std::isnan(a.log_normal(nan)));
+    CHECK(!a.chance(0) && !a.chance(-1) && !a.chance(nan) && a.chance(1) &&
+          a.chance(2) && !a.one_in(0) && a.one_in(1));
+    CHECK(a == before);
+    Max top{Const<ones>{}};
+    Zero bottom{Const<0>{}};
+    CHECK(top.unit() < 1 && bottom.unit() == 0 && top.coin() && !bottom.coin());
+    CHECK(top.real(0.0, 1e-320) < 1e-320 && top.real(-1.0, 0.0) < 0);
+    CHECK(std::isfinite(top.normal()) && std::isfinite(bottom.normal()) &&
+          top.normal() > 8 && bottom.normal() < -8);
+    CHECK(std::isfinite(top.exponential()) && bottom.exponential() == 0 &&
+          !std::signbit(bottom.exponential()));
+  }
+  // ---- logic
+  {
+    std::vector<u64> c(2), p(2), o(2);
+    for (int i = 0; i < 100000; ++i) {
+      ++c[r.coin()];
+      ++p[r.chance(0.2)];
+      ++o[r.one_in(5)];
+    }
+    CHI(c, flat(2));
+    CHI(p, {0.8, 0.2});
+    CHI(o, {0.8, 0.2});
+  }
+  // ---- continuous distributions
+  MOMENTS([&] { return r.unit(); }, 0.5, 1.0 / 12);
+  MOMENTS([&] { return r.real(2.0, 8.0); }, 5, 3);
+  MOMENTS([&] { return r.normal(3.0, 2.0); }, 3, 4);
+  MOMENTS([&] { return r.normal<float>(); }, 0, 1);
+  MOMENTS([&] { return r.exponential(2.0); }, 0.5, 0.25);
+  MOMENTS([&] { return r.log_normal(0.0, 0.5); }, std::exp(0.125),
+          (std::exp(0.25) - 1) * std::exp(0.25), 100000, 0.15);
+  MOMENTS([&] { return *r.triangular(0, 1, 4); }, 5.0 / 3,
+          (0 + 16 + 1 - 0 - 0 - 4) / 18.0);
+  MOMENTS([&] { return *r.gamma(3, 2); }, 6, 12);
+  MOMENTS([&] { return *r.gamma(0.5, 1); }, 0.5, 0.5, 100000, 0.15);
+  MOMENTS([&] { return *r.gamma(1e12, 1); }, 1e12, 1e12);
+  MOMENTS([&] { return *r.beta(2, 3); }, 0.4, 0.04);
+  MOMENTS([&] { return *r.beta(1e11, 1e11); }, 0.5, 0.25 / (2e11 + 1));
+  MOMENTS([&] { return *r.chi_squared(4); }, 4, 8);
+  MOMENTS([&] { return *r.student_t(10); }, 0, 1.25, 100000, 0.15);
+  CHECK(*r.triangular(2, 2, 2) == 2);
+  {
+    Rng a{u64{4}};
+    const double inf = INFINITY, nan = NAN;
+    CHECK(fails_with(a.triangular(1, 0, 2), Error::out_of_range) &&
+          fails_with(a.triangular(0, 3, 2), Error::out_of_range));
+    CHECK(fails_with(a.triangular(-1.7e308, 0, 1.7e308), Error::out_of_range));
+    for (double bad : {0.0, -1.0, inf, nan}) {
+      CHECK(fails_with(a.gamma(bad), Error::out_of_range) &&
+            fails_with(a.gamma(1, bad), Error::out_of_range));
+      CHECK(fails_with(a.beta(bad, 1), Error::out_of_range) &&
+            fails_with(a.beta(1, bad), Error::out_of_range));
+      CHECK(fails_with(a.chi_squared(bad), Error::out_of_range) &&
+            fails_with(a.student_t(bad), Error::out_of_range));
+      CHECK(fails_with(a.negative_binomial(bad, 0.5), Error::out_of_range));
+    }
+    CHECK(fails_with(a.geometric(0), Error::out_of_range) &&
+          fails_with(a.geometric(1.5), Error::out_of_range));
+    CHECK(fails_with(a.poisson(-1), Error::out_of_range) &&
+          fails_with(a.poisson(2e9), Error::out_of_range) &&
+          fails_with(a.poisson(nan), Error::out_of_range));
+    CHECK(fails_with(a.binomial(1'000'000'001, 0.5), Error::out_of_range) &&
+          fails_with(a.binomial(1, 1.1), Error::out_of_range) &&
+          fails_with(a.binomial(1, nan), Error::out_of_range));
+    CHECK(fails_with(a.zipf(0), Error::out_of_range) &&
+          fails_with(a.zipf((u64{1} << 52) + 1), Error::out_of_range) &&
+          fails_with(a.zipf(5, 0), Error::out_of_range) &&
+          fails_with(a.zipf(5, 101), Error::out_of_range));
+    CHECK(*a.geometric(1) == 0 && *a.poisson(0) <= 0 &&
+          *a.binomial(0, 0.5) == 0 && *a.binomial(7, 0) == 0 &&
+          *a.binomial(7, 1) == 7 && *a.negative_binomial(3, 1) == 0);
+  }
+  { // tiny shapes and tiny nu
+    for (int i = 0; i < 3000; ++i) {
+      const double g = *r.gamma(1e-300), b = *r.beta(1e-300, 1e-300),
+                   t = *r.student_t(0.001);
+      CHECK(g >= 0 && std::isfinite(g) && b >= 0 && b <= 1 && !std::isnan(t));
+    }
+  }
+  // ---- counts
+  for (double mean : {0.5, 4.0, 29.9, 30.0, 1000.0, 1e9})
+    MOMENTS([&] { return *r.poisson(mean); }, mean, mean, 50000);
+  for (auto [n, p] : {std::pair<u64, double>{10, 0.3},
+                      {100, 0.9},
+                      {1000, 0.5},
+                      {1'000'000'000, 0.25},
+                      {50, 0.001}})
+    MOMENTS([&] { return *r.binomial(n, p); }, static_cast<double>(n) * p,
+            static_cast<double>(n) * p * (1 - p), 50000,
+            p == 0.001 ? 0.15 : 0.08);
+  MOMENTS([&] { return *r.geometric(0.25); }, 3, 12, 100000, 0.15);
+  MOMENTS([&] { return *r.negative_binomial(2.5, 0.4); }, 3.75, 9.375, 100000,
+          0.15);
+  for (int n : {10, 200}) { // exact binomial pmf in both algorithms
+    const double p = 0.3;
+    std::vector<double> pmf(static_cast<std::size_t>(n) + 1);
+    for (int k = 0; k <= n; ++k)
+      pmf[static_cast<std::size_t>(k)] =
+          std::exp(std::lgamma(n + 1.0) - std::lgamma(k + 1.0) -
+                   std::lgamma(n - k + 1.0) + k * std::log(p) +
+                   (n - k) * std::log1p(-p));
+    std::vector<u64> c(pmf.size());
+    for (int i = 0; i < 100000; ++i)
+      ++c[*r.binomial(static_cast<u64>(n), p)];
+    std::vector<u64> cc(1);
+    std::vector<double> pp(1);
+    for (std::size_t k = 0; k < pmf.size(); ++k) { // pool the thin tails
+      cc.back() += c[k];
+      pp.back() += pmf[k];
+      if (pp.back() > 1e-3) {
+        cc.push_back(0);
+        pp.push_back(0);
+      }
+    }
+    cc[cc.size() - 2] += cc.back();
+    pp[pp.size() - 2] += pp.back();
+    cc.pop_back();
+    pp.pop_back();
+    CHI(cc, pp);
+  }
+  for (double mean :
+       {0.0, 5.0, 100.0, 1e9}) { // u = v = 0 must not give absurd tails
+    rnd::Rng<FirstThen> a{FirstThen{0, 2}};
+    CHECK(static_cast<double>(*a.poisson(mean)) <=
+          mean + 20 * std::sqrt(mean) + 1);
+  }
+  for (u64 n : {10u, 1000u, 1'000'000'000u}) {
+    rnd::Rng<FirstThen> a{FirstThen{0, 2}};
+    const auto k = static_cast<double>(*a.binomial(n, 0.5));
+    CHECK(std::fabs(k - static_cast<double>(n) / 2) <=
+          20 * std::sqrt(static_cast<double>(n) / 4) + 1);
+  }
+  // ---- Zipf
+  for (double s : {0.5, 1.0, 2.5}) {
+    std::vector<double> p(20);
+    for (std::size_t k = 0; k < p.size(); ++k)
+      p[k] = std::pow(static_cast<double>(k + 1), -s);
+    const double total = std::reduce(p.begin(), p.end());
+    for (double &v : p)
+      v /= total;
+    std::vector<u64> c(20);
+    for (int i = 0; i < 100000; ++i) {
+      const u64 k = *r.zipf(20, s);
+      CHECK(k >= 1 && k <= 20);
+      ++c[std::min<u64>(k - 1, 19)];
+    }
+    CHI(c, p);
+  }
+  CHECK(*r.zipf(1) == 1);
+  for (double s : {10.0, 100.0})
+    for (u64 n : {u64{5}, u64{1} << 52}) {
+      rnd::Rng<FirstThen> a{FirstThen{0, 1}};
+      const u64 k = *a.zipf(n, s);
+      CHECK(k >= 1 && k <= n && a.engine().calls < 100);
+    }
+  // ---- shares
+  {
+    const std::array alphas{1.0, 2.0, 3.0};
+    std::array<Moments, 3> mm;
+    for (int i = 0; i < 30000; ++i) {
+      const auto v = *r.dirichlet(alphas);
+      CHECK(std::fabs(v[0] + v[1] + v[2] - 1) < 1e-12);
+      for (std::size_t k = 0; k < 3; ++k)
+        mm[k].add(v[k]);
+    }
+    for (std::size_t k = 0; k < 3; ++k)
+      CHECK(std::fabs(mm[k].mean - alphas[k] / 6) < 0.01);
+    const auto tiny = *r.dirichlet(std::array{1e-300, 1e-300});
+    CHECK(std::fabs(tiny[0] + tiny[1] - 1) < 1e-12);
+    CHECK(fails_with(r.dirichlet(std::vector<double>{}), Error::empty_range));
+    CHECK(fails_with(r.dirichlet(std::array{1.0, 0.0}), Error::out_of_range));
+
+    const auto counts = *r.multinomial(100000, std::array{1.0, 0.0, 3.0, 0.0});
+    CHECK(counts.size() == 4 && counts[1] == 0 && counts[3] == 0 &&
+          counts[0] + counts[2] == 100000);
+    CHECK(std::fabs(static_cast<double>(counts[0]) - 25000) < 700);
+    CHECK(fails_with(r.multinomial(1'000'000'001, std::array{1.0}),
+                     Error::out_of_range));
+    CHECK(fails_with(r.multinomial(5, std::vector<double>{}),
+                     Error::empty_range));
+    CHECK(fails_with(r.multinomial(5, std::array{0.0}),
+                     Error::zero_total_weight));
+    CHECK(
+        fails_with(r.multinomial(5, std::array{-1.0}), Error::invalid_weight));
+    CHECK(*r.multinomial(0, std::array{1.0, 1.0}) == std::vector<u64>{0, 0});
+  }
+  { // composition: all C(5, 2) = 10 splits of 3 into 3 parts are equally likely
+    std::map<std::vector<u64>, u64> seen;
+    for (int i = 0; i < 50000; ++i)
+      ++seen[*r.composition(3, 3)];
+    CHECK(seen.size() == 10);
+    std::vector<u64> c;
+    for (const auto &[key, n] : seen) {
+      CHECK(key[0] + key[1] + key[2] == 3);
+      c.push_back(n);
+    }
+    CHI(c, flat(10));
+    CHECK(*r.composition(7, 1) == std::vector<u64>{7} &&
+          *r.composition(0, 3) == std::vector<u64>{0, 0, 0});
+    const auto big = *r.composition(u64{1} << 62, 4);
+    CHECK(big.size() == 4 && big[0] + big[1] + big[2] + big[3] == u64{1} << 62);
+    CHECK(
+        fails_with(r.composition(1, 0), Error::out_of_range) &&
+        fails_with(r.composition(1, (1u << 20) + 1), Error::out_of_range) &&
+        fails_with(r.composition((u64{1} << 62) + 1, 2), Error::out_of_range));
+  }
+  { // derangement: the 9 derangements of 4
+    std::map<std::vector<std::size_t>, u64> seen;
+    for (int i = 0; i < 45000; ++i)
+      ++seen[*r.derangement(4)];
+    CHECK(seen.size() == 9);
+    std::vector<u64> c;
+    for (const auto &[p, n] : seen) {
+      for (std::size_t i = 0; i < 4; ++i)
+        CHECK(p[i] != i);
+      c.push_back(n);
+    }
+    CHI(c, flat(9));
+    CHECK(r.derangement(0)->empty() &&
+          fails_with(r.derangement(1), Error::out_of_range));
+  }
+  { // hypergeometric against the exact law, in every branch of its symmetries
+    const auto choose = [](u64 n, u64 k) {
+      double v = 1;
+      for (u64 i = 1; i <= k; ++i)
+        v = v * static_cast<double>(n - k + i) / static_cast<double>(i);
+      return v;
+    };
+    for (u64 s : {0u, 2u, 3u, 5u, 7u, 10u, 11u})
+      for (u64 d : {0u, 2u, 4u, 5u, 8u, 9u, 11u}) {
+        const u64 N = 11;
+        std::vector<double> p(d + 1, 0.0);
+        for (u64 k = 0; k <= d; ++k)
+          if (k <= s && d - k <= N - s)
+            p[k] = choose(s, k) * choose(N - s, d - k) / choose(N, d);
+        std::vector<u64> c(d + 1);
+        for (int i = 0; i < 20000; ++i) {
+          const u64 k = *r.hypergeometric(N, s, d);
+          CHECK(k <= d);
+          ++c[std::min(k, d)];
+        }
+        if (std::ranges::count_if(p, [](double v) { return v > 0; }) > 1)
+          CHI(c, p);
+        else
+          CHECK(c[static_cast<std::size_t>(std::ranges::max_element(p) -
+                                           p.begin())] == 20000);
+      }
+    CHECK(fails_with(r.hypergeometric(10'000'001, 1, 1), Error::out_of_range) &&
+          fails_with(r.hypergeometric(5, 6, 1), Error::out_of_range) &&
+          fails_with(r.hypergeometric(5, 1, 6), Error::out_of_range));
+    CHECK(*r.hypergeometric(0, 0, 0) == 0);
+  }
+}
+
+// =================================================================== ranges ==
+template <class G>
+concept takes_temporary = requires(G &g) { g.choice_ref(std::vector<int>{1}); };
+
+struct SeqOnly { // constructible from a seed sequence only
+  using result_type = u32;
+  u32 s = 1;
+  SeqOnly() = default;
+  template <class Q>
+    requires requires(Q &q, u32 *p) { q.generate(p, p); }
+  explicit SeqOnly(Q &q) {
+    q.generate(&s, &s + 1);
+  }
+  static constexpr u32 min() { return 0; }
+  static constexpr u32 max() { return ~0u; }
+  u32 operator()() { return s++; }
+};
+template <class G>
+concept splittable = requires(G &g) { g.split(); };
+template <class G>
+concept sets_foreign_state =
+    requires(G &g) { g.template set_state<rnd::SplitMix64>(0); };
+static_assert(splittable<rnd::Rng<SeqOnly>>);
+static_assert(!sets_foreign_state<rnd::Rng<std::mt19937>> &&
+              !sets_foreign_state<Rng>);
+
+enum class Flag : bool { off, on };
+template <class D>
+concept has_duration = requires(Rng &g, D d) { g.duration(d, d); };
+template <class D>
+concept has_free_duration = requires(D d) { rnd::duration(d, d); };
+static_assert(has_duration<std::chrono::seconds> &&
+              has_free_duration<std::chrono::seconds>);
+static_assert(!has_duration<std::chrono::duration<bool>> &&
+              !has_free_duration<std::chrono::duration<bool>>);
+static_assert([] {
+  Rng r{u64{3}};
+  return r.duration(std::chrono::seconds{4}, std::chrono::seconds{4});
+}() == std::chrono::seconds{4});
+#ifdef __cpp_lib_mdspan
+template <class M>
+concept fillable = requires(Rng &g, M m) { g.fill(m); };
+using Extents2 = std::dextents<std::size_t, 2>;
+static_assert(fillable<std::mdspan<double, Extents2>>);
+static_assert(!fillable<std::mdspan<const double, Extents2>> &&
+              !fillable<std::mdspan<volatile double, Extents2>>);
+#endif
+
+static void test_review_5a() {
+  Rng r{u64{51}};
+  { // bool-backed enum
+    std::set<Flag> seen;
+    for (int i = 0; i < 100; ++i)
+      seen.insert(r.contiguous_enumerator(Flag::off, Flag::on));
+    CHECK(seen.size() == 2 &&
+          r.contiguous_enumerator(Flag::on, Flag::on) == Flag::on);
+    CHECK(rnd::contiguous_enumerator(Flag::off, Flag::off) == Flag::off);
+  }
+  { // stateless uuid_v7: every one of the 74 random bits takes both values
+    std::array<u8, 16> ones_seen{}, zeros_seen{};
+    for (int i = 0; i < 2000; ++i) {
+      const auto u =
+          r.uuid_v7(std::chrono::sys_time<std::chrono::milliseconds>{});
+      for (std::size_t k = 0; k < 16; ++k) {
+        ones_seen[k] |= u.bytes[k];
+        zeros_seen[k] |= static_cast<u8>(~u.bytes[k]);
+      }
+    }
+    CHECK(ones_seen[6] == 0x7F && zeros_seen[6] == 0x8F &&
+          ones_seen[8] == 0xBF && zeros_seen[8] == 0x7F);
+    for (std::size_t k : {7u, 9u, 10u, 11u, 12u, 13u, 14u, 15u})
+      CHECK(ones_seen[k] == 0xFF && zeros_seen[k] == 0xFF);
+    rnd::Rng<Counting> g{Counting{}};
+    (void)g.uuid_v7(std::chrono::sys_time<std::chrono::seconds>{});
+    CHECK(g.engine().calls == 2);
+  }
+  { // weighted_choice: the same error for single-pass and multi-pass weights
+    const std::array items{1, 2};
+    for (std::string text : {"", "0 0", "0 0 0", "1", "1 1 1", "1 -1 1",
+                             "1e308 1e308", "1e308 1e308 1"}) {
+      std::istringstream a{text}, b{text};
+      std::vector<double> w;
+      for (double x; a >> x;)
+        w.push_back(x);
+      const auto multi = r.weighted_choice(items, w);
+      const auto single =
+          r.weighted_choice(items, std::views::istream<double>(b));
+      CHECK(multi.has_value() == single.has_value() &&
+            (multi || multi.error() == single.error()));
+    }
+    CHECK(fails_with(r.weighted_choice(items, std::array{0.0, 0.0, 0.0}),
+                     Error::size_mismatch));
+  }
+#ifdef __cpp_lib_ranges_cartesian_product
+  { // ranges longer than 2^64: rejected, not truncated (274177 * 67280421310721
+    // = 2^64 + 1)
+    const auto wide = std::views::cartesian_product(
+        std::views::iota(u64{0}, u64{274177}),
+        std::views::iota(u64{0}, u64{67280421310721}));
+    const std::array one{1.0};
+    CHECK(fails_with(r.choice(wide), Error::out_of_range) &&
+          fails_with(r.choices(wide, 1), Error::out_of_range));
+    CHECK(fails_with(r.weighted_choice(wide, one), Error::out_of_range));
+    CHECK(fails_with(r.weighted_sample(wide, one, 1), Error::out_of_range));
+  }
+#endif
+#ifdef __cpp_lib_mdspan
+  for (int left = 0; left < 2;
+       ++left) { // same memory contents for both layouts
+    std::array<double, 6> x{};
+    Rng a{u64{9}}, b = a;
+    if (left)
+      a.fill(std::mdspan<double, Extents2, std::layout_left>{x.data(), 2, 3});
+    else
+      a.fill(std::mdspan<double, Extents2>{x.data(), 2, 3});
+    for (double v : x)
+      CHECK(v == b.real(0.0, 1.0));
+  }
+#endif
+}
+
+static void test_review_5b() {
+  Rng r{u64{52}};
+  { // password: non-ASCII bytes that join into UTF-8 are still separate symbols
+    std::map<char, u64> seen;
+    for (int i = 0; i < 3000; ++i) {
+      const auto p = *r.password(4, {"\xC3", "\xA9", "a"});
+      CHECK(p.size() == 4 && p.contains('\xC3') && p.contains('\xA9') &&
+            p.contains('a'));
+      for (char c : p)
+        ++seen[c];
+    }
+    CHECK(seen.size() == 3);
+    std::vector<u64> c;
+    for (auto [key, n] : seen)
+      c.push_back(n);
+    CHI(c, flat(c.size()));
+  }
+  { // multinomial: weights whose backward sum overflows
+    const double top = std::numeric_limits<double>::max();
+    const std::vector<double> w{top, 0x1p969, 0x1p969, 0x1p969};
+    CHECK(*r.multinomial(1000, w) == std::vector<u64>{1000, 0, 0, 0});
+    const auto even = *r.multinomial(100000, std::array{0x1p1022, 0x1p1022});
+    CHECK(even[0] + even[1] == 100000 &&
+          std::fabs(static_cast<double>(even[0]) - 50000) < 800);
+  }
+  { // in_cone keeps its shape at small angles
+    const auto narrow = [&](auto angle) {
+      using F = decltype(angle);
+      Moments m;
+      for (int i = 0; i < 20000; ++i) {
+        const auto d = r.in_cone<F>(angle);
+        const double t =
+            std::hypot(static_cast<double>(d[0]), static_cast<double>(d[1])) /
+            static_cast<double>(angle);
+        CHECK(t <= 1.001);
+        m.add(t *
+              t); // uniform on a small cap: (theta / half_angle)^2 is uniform
+      }
+      CHECK(std::fabs(m.mean - 0.5) < 0.02 &&
+            std::fabs(m.variance() - 1.0 / 12) < 0.005);
+    };
+    narrow(1e-4f);
+    narrow(1e-9);
+  }
+  { // in_triangle: finite vertices whose edges overflow
+    const double big = 1e308;
+    Moments x, y;
+    for (int i = 0; i < 20000; ++i) {
+      const auto p = r.in_triangle<double>({-big, 0}, {big, 0}, {0, big});
+      CHECK(std::isfinite(p[0]) && p[1] >= 0 &&
+            std::fabs(p[0]) / big + p[1] / big <= 1 + 1e-12);
+      x.add(p[0] / big);
+      y.add(p[1] / big);
+      const auto f = r.in_triangle<float>({-3e38f, -3e38f}, {3e38f, -3e38f},
+                                          {-3e38f, 3e38f});
+      CHECK(std::isfinite(f[0]) && std::isfinite(f[1]));
+    }
+    CHECK(std::fabs(x.mean) < 0.02 && std::fabs(y.mean - 1.0 / 3) < 0.01);
+  }
+  { // negative_binomial cannot fail once the arguments are accepted
+    MOMENTS([&] { return *r.negative_binomial(1e9, 0.5); }, 1e9, 2e9, 20000);
+    MOMENTS(
+        [&] {
+          return static_cast<double>(*r.negative_binomial(1e12, 0.5)) - 1e12;
+        },
+        0, 2e12, 20000);
+    CHECK(*r.negative_binomial(1e300, 0.5) == ones);
+    const auto before = r;
+    CHECK(fails_with(r.negative_binomial(1, 1e-320), Error::out_of_range) &&
+          r == before);
+  }
+}
+
+static void test_ranges() {
+  test_review_5a();
+  test_review_5b();
+  Rng r{u64{7}};
+  const std::vector<int> v{10, 20, 30, 40, 50};
+  std::vector<int> w = v;
+  const std::list<int> l(v.begin(), v.end());
+  const std::vector<int> none;
+  {
+    std::vector<u64> a(5), b(5), c(5);
     for (int i = 0; i < 50000; ++i) {
-      h.d(u(r));
-      h.d(c(r));
+      ++a[static_cast<std::size_t>(*r.choice(v) / 10 - 1)];
+      ++b[static_cast<std::size_t>(*r.choice(l) / 10 - 1)];
+      ++c[static_cast<std::size_t>(r.choice_ref(w)->get() / 10 - 1)];
     }
-    h.out("dist2");
+    CHI(a, flat(5));
+    CHI(b, flat(5));
+    CHI(c, flat(5));
+    CHECK(fails_with(r.choice(none), Error::empty_range) &&
+          fails_with(r.choice(std::list<int>{}), Error::empty_range));
+    CHECK(fails_with(r.choice_ref(none), Error::empty_range));
+    r.choice_ref(w)->get() = 99;
+    CHECK(std::ranges::count(w, 99) == 1);
+    static_assert(!takes_temporary<Rng>);
+    CHECK(*r.choice(std::vector<bool>{true}) == true);
+    std::istringstream in{"5 5 5"};
+    CHECK(*r.choice(std::views::istream<int>(in)) == 5);
+    const auto many = *r.choices(v, 100);
+    CHECK(many.size() == 100 && std::ranges::all_of(many, [&](int x) {
+            return std::ranges::contains(v, x);
+          }));
+    CHECK(r.choices(v, 0)->empty() &&
+          fails_with(r.choices(none, 3), Error::empty_range));
   }
-  for (int i = 0; i < 30000; ++i) {
-    double x = r.real(-99.0, 99.0), y = r.real(-99.0, 99.0),
-           z = r.real(-99.0, 99.0);
-    float X = float(x), Y = float(y), Z = float(z);
-    h.d(rnd::perlin_noise_2d(x, y, 7));
-    h.d(rnd::perlin_noise_3d(x, y, z, 7));
-    h.d(rnd::simplex_noise_2d(x, y, 7));
-    h.d(rnd::simplex_noise_3d(x, y, z, 7));
-    h.d(rnd::worley_noise_2d(x, y, 7));
-    h.f(rnd::perlin_noise_2d(X, Y, 7));
-    h.f(rnd::perlin_noise_3d(X, Y, Z, 7));
-    h.f(rnd::simplex_noise_2d(X, Y, 7));
-    h.f(rnd::simplex_noise_3d(X, Y, Z, 7));
-    h.f(rnd::worley_noise_2d(X, Y, 7));
-    static const rnd::PerlinTable t{5};
-    h.d(t.noise_2d(x, y));
-    h.d(t.noise_3d(x, y, z));
-    h.f(t.noise_2d(X, Y));
-    h.f(t.noise_3d(X, Y, Z));
-    h.d(rnd::fractal_noise_2d(x, y, 9));
-    h.f(rnd::fractal_noise_2d(X, Y, 9));
-    h.d(rnd::fractal_noise_3d(x, y, z, rnd::simplex_noise_3d, 3));
-    h.d(rnd::warped_noise_2d(x, y, 1.3, 4));
-    h.f(rnd::warped_noise_2d(X, Y, 1.3f, 4));
+  { // shuffle and permutation: all 24 orders
+    std::map<std::array<int, 4>, u64> a, b;
+    std::map<std::vector<std::size_t>, u64> c;
+    for (int i = 0; i < 48000; ++i) {
+      std::array x{0, 1, 2, 3}, y{0, 1, 2, 3};
+      CHECK(r.shuffle(x) == x.end());
+      CHECK(r.partial_shuffle(y, 9) == y.end());
+      ++a[x];
+      ++b[y];
+      ++c[r.permutation(4)];
+    }
+    for (const auto *m : {&a, &b}) {
+      std::vector<u64> n;
+      for (const auto &[k, q] : *m)
+        n.push_back(q);
+      CHECK(n.size() == 24);
+      CHI(n, flat(n.size()));
+    }
+    CHECK(c.size() == 24);
+    CHECK(r.permutation(0).empty());
+    std::vector<int> e;
+    r.shuffle(e);
+    CHECK(r.partial_shuffle(e, 3) == e.end());
   }
-  h.out("noise");
-  {
-    std::vector<double> w{0.1, 0, 3.3, 0.7, 1e-3, 9};
-    auto a = rnd::AliasTable::make(w).value();
-    auto b = rnd::WeightedIndex::make(w).value();
-    auto d = rnd::DynamicWeightedIndex::make(w).value();
-    constexpr auto s = rnd::StaticAliasTable<3>::make({70, 25, 5}).value();
+  { // partial_shuffle draws one number per step, none for the last element
+    for (std::size_t k : {0u, 1u, 3u, 4u, 5u, 100u}) {
+      rnd::Rng<Counting> g{Counting{}};
+      std::array x{1, 2, 3, 4, 5};
+      CHECK(g.partial_shuffle(x, k) ==
+            x.begin() +
+                static_cast<std::ptrdiff_t>(std::min<std::size_t>(k, 5)));
+      CHECK(g.engine().calls == std::min<std::size_t>(k, 4));
+    }
+    std::vector<u64> c(5);
     for (int i = 0; i < 50000; ++i) {
-      h.w(a(r));
-      h.w(b(r));
-      h.w(*d(r));
-      h.w(s(r));
-      h.w(*r.weighted_index(w));
+      std::array x{0, 1, 2, 3, 4};
+      r.partial_shuffle(x, 2);
+      CHECK(x[0] != x[1]);
+      ++c[static_cast<std::size_t>(x[0])];
     }
-    {
-      for (auto x : *r.weighted_sample(std::array{1, 2, 3, 4, 5, 6}, w, 4))
-        h.w(static_cast<u64>(x));
+    CHI(c, flat(5));
+  }
+  { // sample / sample_into
+    std::vector<u64> a(5), b(5);
+    for (int i = 0; i < 30000; ++i) {
+      const auto s = r.sample(v, 2);
+      CHECK(s.size() == 2 && s[0] != s[1]);
+      for (int x : s)
+        ++a[static_cast<std::size_t>(x / 10 - 1)];
+      std::array<int, 2> out{};
+      CHECK(r.sample_into(l, out) == 2 && out[0] != out[1]);
+      for (int x : out)
+        ++b[static_cast<std::size_t>(x / 10 - 1)];
     }
-    h.out("weighted");
+    CHI(a, flat(5));
+    CHI(b, flat(5));
+    auto all = r.sample(v, 100);
+    std::ranges::sort(all);
+    CHECK(all == v && r.sample(v, 0).empty() && r.sample(none, 3).empty());
+    std::array<int, 8> big{};
+    CHECK(r.sample_into(v, big) == 5);
+    std::ranges::sort(big);
+    CHECK(big == std::array<int, 8>{0, 0, 0, 10, 20, 30, 40, 50});
+    std::array<int, 0> zero{};
+    CHECK(r.sample_into(v, zero) == 0);
   }
-  {
-    auto p = r.poisson_disk(100, 70, 1.3).value();
-    for (auto &q : p)
-      h.a(q);
-    h.out("disk");
+  { // distinct, distinct_indices, DistinctStream
+    for (int i = 0; i < 300; ++i) {
+      auto d = r.distinct(9, -9, 10);
+      std::ranges::sort(d);
+      CHECK(d.size() == 10 && std::ranges::adjacent_find(d) == d.end() &&
+            d.front() >= -9 && d.back() <= 9);
+    }
+    auto all = r.distinct(u8{0}, u8{255}, 1000);
+    std::ranges::sort(all);
+    CHECK(all.size() == 256 && std::ranges::adjacent_find(all) == all.end());
+    const auto full = r.distinct(u64{0}, ones, 100);
+    CHECK(std::set<u64>(full.begin(), full.end()).size() == 100);
+    CHECK(r.distinct(3, 3, 5) == std::vector<int>{3} &&
+          r.distinct(1, 5, 0).empty());
+    std::vector<u64> first(7);
+    for (int i = 0; i < 35000; ++i)
+      ++first[static_cast<std::size_t>(r.distinct(0, 6, 3)[1])];
+    CHI(first, flat(7));
+
+    for (std::size_t hint : {0u, 1u, 1000u, 100000u}) {
+      std::vector<u64> got;
+      for (u64 x : r.distinct_indices(1000, hint))
+        got.push_back(x);
+      std::ranges::sort(got);
+      CHECK(got.size() == 1000 && got.back() == 999 &&
+            std::ranges::adjacent_find(got) == got.end());
+    }
+    CHECK(std::ranges::distance(r.distinct_indices(0)) == 0);
+    std::set<u64> huge;
+    for (u64 x : r.distinct_indices(ones) | std::views::take(1000))
+      huge.insert(x);
+    CHECK(huge.size() == 1000);
+
+    auto view = r.distinct_indices(10);
+    using View = decltype(view);
+    static_assert(!std::is_copy_constructible_v<View> &&
+                  !std::is_copy_assignable_v<View>);
+    static_assert(std::ranges::input_range<View> && std::ranges::view<View>);
+    std::set<u64> got{*view.begin()};
+    auto it = view.begin();
+    ++it;
+    got.insert(*it);
+    ++it;
+    View moved = std::move(view);
+    CHECK(std::ranges::distance(view) == 0);
+    for (u64 x : moved)
+      got.insert(x);
+    CHECK(got.size() == 10);
+    View other = r.distinct_indices(5);
+    other = r.distinct_indices(3);
+    CHECK(std::ranges::distance(other) == 3);
+
+    std::mt19937_64 m64{1};
+    std::mt19937 m32{1};
+    const auto drain = [](auto engine) {
+      rnd::DistinctStream<decltype(engine)> stream{&engine, 5, 5};
+      std::set<u64> q;
+      while (auto x = stream.next())
+        q.insert(*x);
+      return q;
+    };
+    const std::set<u64> five{0, 1, 2, 3, 4};
+    CHECK(drain(m64) == five && drain(std::minstd_rand{1}) == five &&
+          drain(std::ranlux48{1}) == five);
+    auto wide = rnd::DistinctStream<std::mt19937>::inclusive(&m32, ones, 4);
+    auto x0 = wide.next(), x1 = wide.next();
+    CHECK(x0 && x1 && *x0 != *x1);
+    auto taken = std::move(wide);
+    CHECK(!wide.next() && taken.next());
+    wide = std::move(taken);
+    CHECK(!taken.next() && wide.next());
+    CHECK(!rnd::DistinctStream<std::mt19937>{}.next());
+    CHECK(!(rnd::DistinctStream<std::mt19937>{nullptr, 5, 0}.next()));
+    CHECK(
+        !(rnd::DistinctStream<std::mt19937>::inclusive(nullptr, 5, 0).next()));
   }
+  { // value streams
+    Rng a{u64{8}}, b = a;
+    int n = 0;
+    for (int x : a.integers(1, 6) | std::views::take(10)) {
+      CHECK(x == b.integer(1, 6));
+      ++n;
+    }
+    for (double x : a.reals(0.0, 2.0) | std::views::take(10)) {
+      CHECK(x == b.real(0.0, 2.0));
+      ++n;
+    }
+    for (double x : a.normals() | std::views::take(10)) {
+      CHECK(x == b.normal());
+      ++n;
+    }
+    for (float x : a.normals(1.0f, 2.0f) | std::views::take(10)) {
+      CHECK(x == b.normal(1.0f, 2.0f));
+      ++n;
+    }
+    CHECK(n == 40 && a == b); // take(n) draws exactly n
+    CHECK(a.integers(1, 6, 20) ==
+          std::vector<int>(std::from_range,
+                           b.integers(1, 6) | std::views::take(20)));
+    CHECK(a.reals(0.0, 1.0, 20) ==
+          std::vector<double>(std::from_range,
+                              b.reals(0.0, 1.0) | std::views::take(20)));
+    auto s = a.integers(1, 6);
+    auto i = s.begin();
+    const int first = *i;
+    CHECK(*i == first); // reading twice does not draw twice
+    auto moved = std::move(s);
+    CHECK(*moved.begin() >= 1);
+    CHECK(!(rnd::IntegerStream<Rng, int>{}.next()) &&
+          !(rnd::RealStream<Rng, double>{}.next()) &&
+          !(rnd::NormalStream<Rng, double>{}.next()));
+    rnd::GenerateView<rnd::IntegerStream<Rng, int>> empty;
+    CHECK(empty.begin() == empty.end());
+    CHECK(decltype(empty)::Iterator{} == std::default_sentinel);
+  }
+  { // weighted
+    const std::array weights{1.0, 0.0, 3.0, 6.0};
+    const std::vector<char> items{'a', 'b', 'c', 'd'};
+    const std::list<double> fw(weights.begin(), weights.end());
+    std::vector<u64> a(4), b(4), c(4), d(4);
+    for (int i = 0; i < 40000; ++i) {
+      ++a[*r.weighted_index(weights)];
+      std::istringstream in{"1 0 3 6"}, in2{"1 0 3 6"};
+      ++b[*r.weighted_index(std::views::istream<double>(in))];
+      ++c[static_cast<std::size_t>(*r.weighted_choice(items, fw) - 'a')];
+      ++d[static_cast<std::size_t>(
+          *r.weighted_choice(items, std::views::istream<double>(in2)) - 'a')];
+    }
+    const std::vector<double> p{0.1, 0, 0.3, 0.6};
+    CHI(a, p);
+    CHI(b, p);
+    CHI(c, p);
+    CHI(d, p);
+    Max top{Const<ones>{}};
+    Zero bottom{Const<0>{}};
+    CHECK(*top.weighted_index(std::array{1.0, 1.0, 0.0}) == 1 &&
+          *bottom.weighted_index(std::array{0.0, 1.0}) == 1);
+    const double tiny = 5e-324;
+    CHECK(*top.weighted_index(std::array{tiny, tiny, 0.0}) == 1 &&
+          *bottom.weighted_index(std::array{0.0, tiny}) == 1);
+    Rng g{u64{1}};
+    const auto before = g;
+    CHECK(fails_with(g.weighted_index(std::vector<double>{}),
+                     Error::empty_range));
+    CHECK(fails_with(g.weighted_index(std::array{0.0, 0.0}),
+                     Error::zero_total_weight));
+    CHECK(fails_with(g.weighted_index(std::array{1.0, -1.0}),
+                     Error::invalid_weight));
+    CHECK(fails_with(g.weighted_index(std::array{1.0, NAN * 1.0}),
+                     Error::invalid_weight));
+    CHECK(fails_with(g.weighted_index(std::array{1e308, 1e308}),
+                     Error::invalid_weight));
+    CHECK(fails_with(g.weighted_choice(items, std::array{1.0}),
+                     Error::size_mismatch));
+    CHECK(fails_with(g.weighted_sample(items, std::array{1.0}, 1),
+                     Error::size_mismatch));
+    CHECK(
+        fails_with(g.weighted_sample(items, std::array{1.0, 1.0, -1.0, 1.0}, 1),
+                   Error::invalid_weight));
+    CHECK(g.weighted_sample(items, weights, 0)->empty() && g == before);
+    std::vector<u64> first(4);
+    for (int i = 0; i < 40000; ++i) {
+      const auto s = *r.weighted_sample(items, weights, 2);
+      CHECK(s.size() == 2 && s[0] != s[1] && s[0] != 'b' && s[1] != 'b');
+      ++first[static_cast<std::size_t>(s[0] - 'a')];
+    }
+    CHI(first, p);
+    CHECK(r.weighted_sample(items, weights, 9)->size() == 3);
+  }
+  { // fill, many, operator()(distribution)
+    const auto die = [](Rng &g) { return g.integer(1, 6); };
+    Rng a{u64{3}}, b = a;
+    std::array<int, 16> x{};
+    a.fill(x, die);
+    const auto y = b.many(die, 16);
+    CHECK(std::ranges::equal(x, y) && a == b && a(die) == die(b));
+    CHECK(a.many(die, 0).empty());
+  }
+  { // enum, duration, bits, rng conveniences
+    enum class C : u8 { a = 2, b, c, d };
+    enum class S { x = -5, y = 100 };
+    std::set<C> seen;
+    for (int i = 0; i < 200; ++i)
+      seen.insert(r.contiguous_enumerator(C::b, C::d));
+    CHECK(seen == std::set<C>{C::b, C::c, C::d});
+    std::set<S> sparse;
+    for (int i = 0; i < 100; ++i)
+      sparse.insert(*r.enumerator({S::x, S::y}));
+    CHECK(sparse.size() == 2 &&
+          fails_with(r.enumerator(std::initializer_list<S>{}),
+                     Error::empty_range));
+    using namespace std::chrono_literals;
+    for (int i = 0; i < 100; ++i) {
+      const auto d = r.duration(1s, 500ms);
+      static_assert(std::same_as<decltype(d), const std::chrono::milliseconds>);
+      CHECK(d >= 500ms && d <= 1s);
+      const auto f = r.duration(std::chrono::duration<double>{1}, 2s);
+      CHECK(f.count() >= 1 && f.count() < 2);
+    }
+    Rng a{u64{3}}, b = a;
+    const auto s = a.bits<70>();
+    const u64 w0 = b.next_u64(), w1 = b.next_u64();
+    for (std::size_t i = 0; i < 64; ++i)
+      CHECK(s[i] == ((w0 >> i) & 1));
+    for (std::size_t i = 0; i < 6; ++i)
+      CHECK(s[64 + i] == ((w1 >> i) & 1));
+    CHECK(a == b && a.bits<0>().size() == 0 && a == b);
+    const auto big = a.bits<5000>();
+    const u64 f0 = b.next_u64();
+    for (std::size_t i = 0; i < 64; ++i)
+      CHECK(big[i] == ((f0 >> i) & 1));
+    CHECK(std::abs(static_cast<int>(big.count()) - 2500) < 180);
+  }
+  { // split, stream, jumped
+    Rng a{u64{10}}, b = a;
+    Rng c = a.split(), d = b.split();
+    CHECK(c == d && a == b && !(c == a));
+    auto words = b;
+    // 256-bit engines take all their words from the parent
+    const Rng child = a.split();
+    std::array<u64, 4> expect{};
+    for (auto &e : expect) {
+      const u64 hi = words.next_u32();
+      e = (hi << 32) | words.next_u32();
+    }
+    words = b;
+    Rng again = b.split();
+    CHECK(child == again);
+    CHECK(again.engine().get_state() == expect);
+
+    rnd::Rng<rnd::SplitMix64> s{u64{1}};
+    rnd::Rng<rnd::ChaCha8> ch{u64{1}};
+    rnd::Rng<std::mt19937> mt{u64{1}};
+    rnd::Rng<rnd::Pcg32> pc{u64{1}};
+    CHECK(!(s.split() == s) && !(ch.split() == ch) && !(mt.split() == mt) &&
+          !(pc.split() == pc));
+    rnd::Rng<rnd::Philox4x32> ph{u64{1}}, ph2 = ph;
+    const auto kid = ph.split();
+    const u64 k0 = ph2.next_u32(), k1 = ph2.next_u32(), k2 = ph2.next_u32(),
+              k3 = ph2.next_u32();
+    CHECK(kid.engine().get_state() ==
+          std::array<u64, 3>{(k0 << 32) | k1, (k2 << 32) | k3, 0});
+    rnd::Rng<KeyEngine> k{KeyEngine{{1, 2, 3, 4}}}, k_copy = k;
+    const auto kk = k.split();
+    for (u32 word : kk.engine().key)
+      CHECK(word == k_copy.next_u32());
+    Rng sm{rnd::Xoshiro256StarStar{0}};
+    const auto before = sm;
+    CHECK(sm.stream("loot") == sm.stream("loot") &&
+          !(sm.stream("loot") == sm.stream("ai")) && sm == before);
+    Rng j = sm, lj = sm;
+    j.engine().jump();
+    j.engine().jump();
+    lj.engine().long_jump();
+    CHECK(sm.jumped(2) == j && sm.jumped(0) == sm && sm.long_jumped() == lj &&
+          !(sm.jumped() == sm));
+  }
+  { // state, save, load
+    const auto trip = [](auto g, std::string_view tag) {
+      (void)g.next_u64();
+      const std::string text = g.save();
+      CHECK(text.starts_with(tag));
+      auto h = g;
+      for (int i = 0; i < 9; ++i)
+        (void)h.next_u64();
+      const auto moved = h;
+      const auto refuses = [&](std::string bad) {
+        const auto res = h.load(bad);
+        return !res && h == moved;
+      };
+      CHECK(refuses("") && refuses(text.substr(0, text.size() - 1)) &&
+            refuses(text + "0"));
+      std::string broken = text;
+      broken.back() = 'g';
+      CHECK(refuses(broken));
+      broken = text;
+      broken[0] = 'x';
+      CHECK(refuses(broken));
+      CHECK(h.load(text).has_value() && h == g);
+      CHECK(g.next_u64() == h.next_u64());
+      const auto state = g.get_state();
+      const u64 next = g.next_u64();
+      CHECK(g.set_state(state).has_value() && g.next_u64() == next);
+    };
+    trip(rnd::Rng<rnd::SplitMix64>{u64{1}}, "rnd1:splitmix64:");
+    trip(Rng{u64{1}}, "rnd1:xoshiro256ss:");
+    trip(rnd::Rng<rnd::Pcg32>{u64{1}}, "rnd1:pcg32:");
+    trip(rnd::Rng<rnd::ChaCha8>{u64{1}}, "rnd1:chacha8:");
+    trip(rnd::Rng<rnd::Xoshiro256x4>{u64{1}}, "rnd1:xoshiro256x4:");
+    trip(rnd::Rng<rnd::Philox4x32>{u64{1}}, "rnd1:philox4x32:");
+    CHECK(!Rng{u64{1}}.load(rnd::Rng<rnd::SplitMix64>{u64{1}}.save()));
+    CHECK(rnd::Rng<rnd::SplitMix64>{u64{255}}.save() ==
+          "rnd1:splitmix64:00000000000000ff");
+    Rng a{u64{1}};
+    const auto before = a;
+    CHECK(fails_with(a.load("rnd1:xoshiro256ss:" + std::string(64, '0')),
+                     Error::invalid_state) &&
+          a == before);
+    CHECK(a.set_state({1, 2, 3, 4}).has_value());
+    CHECK(fails_with(a.set_state({0, 0, 0, 0}), Error::invalid_state));
+    CHECK(a.get_state() == std::array<u64, 4>{1, 2, 3, 4});
+    rnd::Rng<StateEngine<u32>> c{StateEngine<u32>{0xabc}};
+    CHECK(c.save() == "rnd1:custom:00000abc" &&
+          c.load("rnd1:custom:000000FF") && c.get_state() == 255u);
+  }
+  { // secure
+    auto &s = rnd::secure();
+    CHECK(&s == &rnd::secure() && s.bytes(0).empty());
+    const auto a = s.bytes(65536);
+    std::vector<u64> c(256);
+    for (std::byte x : a)
+      ++c[static_cast<u8>(x)];
+    CHI(c, flat(256));
+    s.fill_bytes({});
+    CHECK(s.next_u64() != s.next_u64() && s.password(20)->size() == 20 &&
+          s.string(10).size() == 10);
+    rnd::SecureRng t = s.split();
+    CHECK(t.next_u64() != s.next_u64() && s.uuid_v4().version() == 4);
+  }
+}
+
+// ============================================================ strings, ids ==
+using namespace rnd::literals;
+constexpr auto kId = "123e4567-e89b-12d3-a456-426614174000"_uuid;
+static_assert(kId.version() == 1 && !kId.is_nil() &&
+              rnd::Uuid::nil().is_nil() && !kId.timestamp());
+static_assert(rnd::Uuid::parse("x").error() == Error::parse_error);
+static_assert("017f22e2-79b0-7cc3-98c4-dc0c0c07398f"_uuid.timestamp()
+                  ->time_since_epoch()
+                  .count() == 1645557742000);
+
+static void test_ids() {
+  Rng r{u64{5}};
+  for (std::size_t len : {0u, 1u, 10u, 11u, 1000u}) {
+    const auto s = r.string(len, "abc");
+    CHECK(s.size() == len && s.find_first_not_of("abc") == std::string::npos);
+    CHECK(r.string(len).size() == len && r.nanoid(len).size() == len &&
+          r.hex(len).size() == 2 * len);
+  }
+  CHECK(r.string(5, "").empty() && r.string(4, "z") == "zzzz" &&
+        r.nanoid().size() == 21);
   {
+    std::vector<u64> c(7);
+    for (char ch : r.string(70000, "abcdefg"))
+      ++c[static_cast<std::size_t>(ch - 'a')];
+    CHI(c, flat(7));
+    const std::string u = r.string(100, "аб€");
+    CHECK(u.size() >= 200 && u.size() <= 300);
+    const std::string raw = r.string(50, "\xff\xfe"); // not UTF-8: bytes
+    CHECK(raw.size() == 50 &&
+          raw.find_first_not_of("\xff\xfe") == std::string::npos);
+    CHECK(throws<std::length_error>([&] { (void)r.hex(ones); }));
+    const auto before = r;
+    std::array<char, 8> buf{};
+    CHECK(fails_with(r.string_into(buf, ""), Error::empty_range));
+    CHECK(fails_with(r.string_into(buf, "аб"), Error::invalid_alphabet));
+    CHECK(r.string_into(buf, "q").has_value() &&
+          std::string_view(buf.data(), 8) == "qqqqqqqq" && r == before);
+    r.hex_into(buf);
+    CHECK(
+        std::string_view(buf.data(), 8).find_first_not_of("0123456789abcdef") ==
+        std::string_view::npos);
+  }
+  { // bytes are the little-endian bytes of next_u64
+    Rng a{u64{6}}, b = a;
+    const auto x = a.bytes(20);
+    for (std::size_t i = 0, k = 0; k < 3; ++k) {
+      const u64 w = b.next_u64();
+      for (int j = 0; j < 8 && i < 20; ++j, ++i)
+        CHECK(x[i] == static_cast<std::byte>(w >> (8 * j)));
+    }
+    CHECK(a == b);
+  }
+  { // passwords
+    const auto before = r;
+    CHECK(fails_with(r.password(4, {}), Error::empty_range) &&
+          fails_with(r.password(3), Error::out_of_range));
+    CHECK(
+        fails_with(r.password(9, {"a", "b", "c", "d", "e", "f", "g", "h", "i"}),
+                   Error::out_of_range));
+    CHECK(fails_with(r.password(2, {"a", ""}), Error::empty_range));
+    CHECK(fails_with(r.password(2, {"a", "аб"}), Error::invalid_alphabet));
+    CHECK(fails_with(r.password(8, {std::string_view{rnd::charset::alnum}, "~",
+                                    "!", "@", "#", "$", "%", "^"}),
+                     Error::out_of_range));
+    CHECK(r == before);
     for (int i = 0; i < 200; ++i) {
-      h.s(r.string(37));
-      h.s(r.string(9, "абв"));
-      h.s(*r.password(12));
-      h.s(r.nanoid());
-      h.s(r.hex(11));
-      h.s(r.uuid_v4().to_string());
-      h.s(r.ulid(std::chrono::sys_time<std::chrono::milliseconds>{
-          std::chrono::milliseconds{123456}}));
-      for (auto b : r.bytes(13))
-        h.w((unsigned)b);
-      std::vector<int> v{1, 2, 3, 4, 5, 6, 7};
-      r.shuffle(v);
-      for (int x : v)
-        h.w(static_cast<u64>(x));
-      for (auto x : r.sample(v, 3))
-        h.w(static_cast<u64>(x));
-      for (auto x : r.distinct(-50, 50, 9))
-        h.w(static_cast<u64>(x));
-      h.w(r.bits<100>().count());
+      const auto p = *r.password(4);
+      CHECK(p.size() == 4);
+      for (auto cls : {rnd::charset::lower, rnd::charset::upper,
+                       rnd::charset::digits, rnd::charset::symbols})
+        CHECK(p.find_first_of(cls) != std::string::npos);
     }
-    h.s(r.save());
-    h.out("misc");
+    std::map<std::string, u64>
+        seen; // overlapping classes: 7 strings, equally likely
+    for (int i = 0; i < 35000; ++i)
+      ++seen[*r.password(2, {"ab", "bc"})];
+    std::vector<u64> c;
+    for (auto &[k, n] : seen)
+      c.push_back(n);
+    CHECK(seen.size() == 7 && !seen.contains("aa") && !seen.contains("cc"));
+    CHI(c, flat(c.size()));
+  }
+  { // UUID text
+    CHECK(kId.to_string() == "123e4567-e89b-12d3-a456-426614174000");
+    std::array<char, 36> out{};
+    kId.write(out, true);
+    CHECK(std::string_view(out.data(), 36) ==
+          "123E4567-E89B-12D3-A456-426614174000");
+    CHECK(rnd::Uuid::parse("123E4567-E89B-12D3-A456-426614174000") == kId);
+    for (std::string_view bad : {"", "123e4567-e89b-12d3-a456-42661417400",
+                                 "123e4567-e89b-12d3-a456-4266141740000",
+                                 "123e4567+e89b-12d3-a456-426614174000",
+                                 "g23e4567-e89b-12d3-a456-426614174000"})
+      CHECK(fails_with(rnd::Uuid::parse(bad), Error::parse_error));
+    const auto u = "abcdefab-cdef-abcd-efab-cdefabcdefab"_uuid;
+    const std::string low = u.to_string();
+    std::string up = low;
+    for (char &c : up)
+      c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    CHECK(std::format("{}", u) == low);
+    CHECK(std::format("{:X}", u) == up);
+    CHECK(std::format("{:B}", u) == "{" + low + "}");
+    CHECK(std::format("{:XB}", u) == "{" + up + "}");
+    CHECK(std::format("{:BX}", u) == "{" + up + "}");
+    CHECK(std::format("{:>40X}", u) == "    " + up);
+    CHECK(std::format("{:>40B}", u) == "  {" + low + "}");
+    CHECK(std::format("{:*^42B}", u) == "**{" + low + "}**");
+    CHECK(std::format("{:X>40}", u) == "XXXX" + low);
+    CHECK(std::format("{0:X} {0}", u) == up + " " + low); // flags are reset
+    for (std::string_view bad :
+         {"{:XX}", "{:BB}", "{:XBX}", "{:q}", "{:>{}}"}) {
+      int width = 40;
+      CHECK(throws<std::format_error>(
+          [&] { (void)std::vformat(bad, std::make_format_args(u, width)); }));
+    }
+    CHECK(rnd::Uuid::nil() < u && u != kId &&
+          std::hash<rnd::Uuid>{}(u) != std::hash<rnd::Uuid>{}(kId));
+    std::unordered_set<rnd::Uuid> set{u, kId, u};
+    CHECK(set.size() == 2);
+  }
+  { // v4, v7, ULID
+    for (int i = 0; i < 100; ++i) {
+      const auto u = r.uuid_v4();
+      CHECK(u.version() == 4 && (u.bytes[8] & 0xC0) == 0x80 && !u.timestamp());
+    }
+    using namespace std::chrono;
+    const sys_days d2500{year{2500} / 1 / 1};
+    const i64 ms2500 =
+        duration_cast<milliseconds>(d2500.time_since_epoch()).count();
+    const auto stamp = [&](auto time) {
+      return r.uuid_v7(time).timestamp()->time_since_epoch().count();
+    };
+    CHECK(stamp(d2500) == ms2500);
+    CHECK(stamp(sys_time<seconds>{d2500}) == ms2500);
+    CHECK(stamp(sys_time<microseconds>{d2500}) == ms2500);
+    CHECK(stamp(sys_time<nanoseconds>{nanoseconds{1'234'567'891}}) == 1234);
+    constexpr i64 top = 0xFFFF'FFFF'FFFF;
+    CHECK(stamp(sys_time<seconds>{seconds{i64{1} << 40}}) == top);
+    CHECK(stamp(sys_time<seconds>{seconds{-5}}) == 0);
+    CHECK(r.ulid(sys_time<milliseconds>{}).starts_with("0000000000"));
+    CHECK(r.ulid(sys_time<seconds>{seconds{-5}}).starts_with("0000000000"));
+    CHECK(r.ulid(sys_time<seconds>{seconds{i64{1} << 40}})
+              .starts_with("7ZZZZZZZZZ"));
+    CHECK(r.ulid(sys_time<milliseconds>{milliseconds{32}})
+              .starts_with("0000000010"));
+    const auto a = r.ulid(d2500), b = r.ulid(d2500 + days{1}), now = r.ulid();
+    CHECK(a.size() == 26 && a < b && now < a);
+    CHECK(a.find_first_not_of("0123456789ABCDEFGHJKMNPQRSTVWXYZ") ==
+          std::string::npos);
+
+    rnd::UuidV7Generator gen;
+    const sys_time<milliseconds> t{milliseconds{1'000'000}};
+    rnd::Uuid prev = gen(r, t);
+    for (int i = 0; i < 1000; ++i) {
+      const auto next =
+          gen(r, t - milliseconds{i % 3}); // the clock may step back
+      CHECK(prev < next && next.version() == 7 && next.timestamp() == t);
+      prev = next;
+    }
+    const auto later = gen(r, t + milliseconds{5});
+    CHECK(prev < later && later.timestamp() == t + milliseconds{5});
+    // a throwing generator leaves the state unchanged
+    for (u64 budget : {0u, 1u}) {
+      rnd::UuidV7Generator g1;
+      Counting ok{};
+      const auto first = g1(ok, t);
+      auto g2 = g1;
+      Counting bad{};
+      bad.budget = budget;
+      CHECK(throws<std::runtime_error>(
+          [&] { (void)g1(bad, t + milliseconds{9}); }));
+      Counting x{}, y{};
+      const auto n1 = g1(x, t), n2 = g2(y, t);
+      CHECK(n1 == n2 && first < n1 && n1.timestamp() == t);
+    }
+    Const<ones> full;
+    rnd::UuidV7Generator edge;
+    CHECK(edge(full, sys_time<milliseconds>{milliseconds{top}})
+              .timestamp()
+              ->time_since_epoch()
+              .count() == top);
+  }
+}
+
+// =================================================================== tables ==
+constexpr auto kLoot = rnd::StaticAliasTable<3>::make({70, 25, 5}).value();
+static_assert(kLoot.size() == 3);
+static_assert([] {
+  Const<0> g;
+  return rnd::StaticAliasTable<2>::make({0, 1}).value()(g);
+}() == 1);
+static_assert(rnd::StaticAliasTable<2>::make({0, 0}).error() ==
+              Error::zero_total_weight);
+static_assert(rnd::StaticAliasTable<2>::make({-1, 2}).error() ==
+              Error::invalid_weight);
+static_assert(rnd::StaticAliasTable<2>::make({1.7e308, 1.7e308}).error() ==
+              Error::invalid_weight);
+
+static void test_tables() {
+  Rng r{u64{12}};
+  const std::vector<double> w{5, 0, 1, 4, 0, 10, 2};
+  std::vector<double> p = w;
+  for (double &x : p)
+    x /= 22;
+  {
+    const auto alias = rnd::AliasTable::make(w).value();
+    const auto index = rnd::WeightedIndex::make(w).value();
+    const auto fixed =
+        rnd::StaticAliasTable<7>::make({5, 0, 1, 4, 0, 10, 2}).value();
+    std::vector<u64> a(7), b(7), c(7);
+    for (int i = 0; i < 100000; ++i) {
+      ++a[alias(r)];
+      ++b[*index(r)];
+      ++c[fixed(r)];
+    }
+    CHI(a, p);
+    CHI(b, p);
+    CHI(c, p);
+    Rng x{u64{2}}, y = x;
+    for (int i = 0; i < 100; ++i)
+      CHECK(alias(x) == fixed(y));
+    CHECK(alias.size() == 7 && index.size() == 7 && index.total() == 22 &&
+          index.weight(5) == 10 && index.weight(7) == 0);
+    CHECK(rnd::AliasTable::make({1.0, 2.0})->size() == 2 &&
+          rnd::WeightedIndex::make({1.0, 2.0})->size() == 2);
+    std::list<int> ints{1, 2};
+    CHECK(rnd::AliasTable::make(ints) && rnd::WeightedIndex::make(ints));
+  }
+  CHECK(fails_with(rnd::AliasTable::make(std::vector<double>{}),
+                   Error::empty_range));
+  CHECK(
+      fails_with(rnd::AliasTable::make({0.0, 0.0}), Error::zero_total_weight));
+  CHECK(fails_with(rnd::AliasTable::make({1.0, -1.0}), Error::invalid_weight));
+  CHECK(fails_with(rnd::AliasTable::make({1.0, INFINITY * 1.0}),
+                   Error::invalid_weight));
+  CHECK(
+      fails_with(rnd::AliasTable::make({1e308, 1e308}), Error::invalid_weight));
+  CHECK(fails_with(rnd::WeightedIndex::make(std::vector<double>{}),
+                   Error::empty_range));
+  CHECK(
+      fails_with(rnd::WeightedIndex::make({1.0, -1.0}), Error::invalid_weight));
+  CHECK(
+      fails_with(rnd::WeightedIndex::make({NAN * 1.0}), Error::invalid_weight));
+  CHECK(fails_with(rnd::WeightedIndex::make({1e308, 1e308}),
+                   Error::invalid_weight));
+  {
+    auto idx = rnd::WeightedIndex::make({0.0, 0.0, 0.0}).value();
+    CHECK(fails_with(idx(r), Error::zero_total_weight));
+    CHECK(idx.set(2, 3).has_value() && *idx(r) == 2 && idx.total() == 3);
+    CHECK(fails_with(idx.set(3, 1), Error::out_of_range) &&
+          fails_with(idx.set(0, -1), Error::invalid_weight));
+    CHECK(idx.set(0, 1e308).has_value());
+    CHECK(fails_with(idx.set(1, 1e308), Error::invalid_weight) &&
+          idx.weight(1) == 0 && idx.weight(0) == 1e308);
+    CHECK(idx.set(0, 0).has_value() && idx.set(2, 0).has_value() &&
+          idx.total() == 0);
+    CHECK(idx.set(0, 5e-324).has_value() && idx.set(1, 5e-324).has_value());
+    Max top{Const<ones>{}};
+    CHECK(*idx(top) == 1);
+
+    auto full = rnd::WeightedIndex::make({1.0, 2.0}).value();
+    auto copy = full;
+    auto moved = std::move(full);
+    CHECK(full.size() == 0 && full.total() == 0 && full.weight(0) == 0);
+    CHECK(fails_with(full(r), Error::zero_total_weight) &&
+          fails_with(full.set(0, 1), Error::out_of_range));
+    CHECK(moved.size() == 2 && copy.total() == 3);
+    full = std::move(moved);
+    CHECK(moved.size() == 0 && moved.total() == 0 && full.total() == 3);
+    moved = copy;
+    CHECK(moved.total() == 3);
   }
   {
-    rnd::Rng<rnd::Pcg32> p{1};
-    rnd::Rng<rnd::ChaCha8> c{2};
-    rnd::Rng<rnd::Xoshiro256x4> q{3};
-    rnd::Rng<rnd::SplitMix64> m{4};
-    rnd::Rng<std::mt19937> t{5};
-    for (int i = 0; i < 10000; ++i) {
-      h.w(p.next_u64());
-      h.w(c.next_u64());
-      h.w(q.next_u64());
-      h.w(m.next_u64());
-      h.w(t.next_u64());
-    }
-    auto cs = c.split();
-    h.w(cs());
-    auto st = r.stream("loot");
-    h.w(st());
-    h.w(r.jumped()());
-    h.w(r.split()());
-    rnd::Xoshiro256x4 x{9};
-    std::vector<u64> v(1003);
-    x.fill(v);
-    for (auto e : v)
-      h.w(e);
-    std::vector<double> d(777);
-    x.fill_unit(d);
-    h.a(d);
-    h.out("engines");
+    auto t = rnd::WeightedTable<std::string>::make(
+                 {{"sword", 1}, {"gold", 9}, {"none", 0}})
+                 .value();
+    CHECK(t.size() == 3 && t.total() == 10 && t.item(1) == "gold" &&
+          t.weight(1) == 9);
+    CHECK(throws<std::out_of_range>([&] { (void)t.item(3); }));
+    std::vector<u64> c(3);
+    for (int i = 0; i < 30000; ++i)
+      ++c[static_cast<std::size_t>(*t.pick(r) - &t.item(0))];
+    CHI(c, {0.1, 0.9, 0.0});
+    CHECK(t.pick().has_value());
+    const auto *a = *t.take(r);
+    const auto *b = *t.take(r);
+    CHECK(a != b && *a != "none" && *b != "none");
+    CHECK(fails_with(t.take(r), Error::zero_total_weight) &&
+          fails_with(t.pick(r), Error::zero_total_weight));
+    CHECK(t.set_weight(2, 1).has_value() && **t.pick(r) == "none");
+    CHECK(fails_with(t.set_weight(3, 1), Error::out_of_range));
+    CHECK(fails_with(rnd::WeightedTable<int>::make({}), Error::empty_range));
   }
+}
+
+// ===================================================================== dice ==
+static_assert("4d6kh3+2"_dice.count() == 4 && "4d6kh3+2"_dice.keep() == 3 &&
+              "4d6kh3+2"_dice.modifier() == 2);
+static_assert("4d6kl4"_dice.keep() == 0 && "4d6kl4"_dice.keep_highest());
+static_assert("d20"_dice.count() == 1 && "d20"_dice.sides() == 20 &&
+              "3d6!-1"_dice.exploding() && "3d6!-1"_dice.modifier() == -1);
+static_assert(rnd::DiceSpec::parse("4d6 k h 3").error() == Error::parse_error);
+static_assert(rnd::DiceSpec::parse("2d20k\tl1").error() == Error::parse_error);
+
+static void test_dice() {
+  for (auto ok :
+       {"2 d 6", " 2d6 + 3 ", "D6", "2D20KH1", "2d20kl", "\t4d6!kh3-2"})
+    CHECK(rnd::DiceSpec::parse(ok).has_value());
+  for (auto bad : {"", "d", "2d", "6", "2d6+", "2d6x", "2d6*2", "4d6 k h 3",
+                   "2d20k\tl1", "2d6k3", "-1d6", "2d6+3 4"})
+    CHECK(fails_with(rnd::DiceSpec::parse(bad), Error::parse_error));
+  for (auto bad : {"0d6", "2d0", "1000001d6", "2d1!", "2d6kh0", "2d6kh3",
+                   "99999999999d6", "d6+99999999999"})
+    CHECK(fails_with(rnd::DiceSpec::parse(bad), Error::out_of_range));
+  CHECK(rnd::DiceSpec::parse("2d20kl")->keep() == 1 &&
+        !rnd::DiceSpec::parse("2d20kl")->keep_highest());
+
+  Rng r{u64{13}};
+  {
+    rnd::Rng<Counting> g{Counting{}};
+    CHECK(g.dice(7, 1) == 7 && g.dice(7, 0) == 0 && g.dice(0, 6) == 0 &&
+          g.dice_approx(100, 1) == 100);
+    CHECK(g.engine().calls == 0);
+    Max top{Const<ones>{}};
+    CHECK(top.dice(3, 0xffffffffu) == 3 * i64{0xffffffff});
+  }
+  MOMENTS([&] { return r.dice(3, 6); }, 10.5, 3 * 35.0 / 12);
+  MOMENTS([&] { return r.dice_approx(100, 6); }, 350, 100 * 35.0 / 12);
+  CHECK(r.dice_approx(1'000'000, 6) > 3'400'000);
+  for (int i = 0; i < 2000; ++i) {
+    const i64 a = r.dice_approx(21, 2), b = *r.roll("4d6!"),
+              c = r.roll("2d6+3"_dice);
+    CHECK(a >= 21 && a <= 42 && b >= 4 && b <= 4 * 6 * 101 && c >= 5 &&
+          c <= 15);
+  }
+  {
+    Rng a{u64{1}}, b = a, c = a;
+    CHECK(*a.roll("5d6") == b.dice(5, 6) && a == b);
+    CHECK(*a.roll("100d6+1", 10) == b.dice_approx(100, 6) + 1 && a == b);
+    CHECK(fails_with(c.roll("junk"), Error::parse_error) && c == Rng{u64{1}});
+    Max top{Const<ones>{}};
+    CHECK(*top.roll("2d6!") == 2 * 101 * 6);
+  }
+  // exact odds against brute force
+  for (auto [text, n, keep, high, sides, mod] :
+       {std::tuple{"3d6", 3, 3, true, 6, 0},
+        {"4d6kh3+2", 4, 3, true, 6, 2},
+        {"4d6kl1-1", 4, 1, false, 6, -1},
+        {"5d4kl3", 5, 3, false, 4, 0},
+        {"2d20kh1", 2, 1, true, 20, 0}}) {
+    std::map<i64, double> exact;
+    const int total = static_cast<int>(std::pow(sides, n));
+    for (int code = 0; code < total; ++code) {
+      std::vector<int> d;
+      for (int i = 0, c = code; i < n; ++i, c /= sides)
+        d.push_back(c % sides + 1);
+      std::ranges::sort(d);
+      if (high)
+        std::ranges::reverse(d);
+      exact[std::accumulate(d.begin(), d.begin() + keep, i64{mod})] +=
+          1.0 / total;
+    }
+    const auto e = rnd::DiceExpression::parse(text).value();
+    const auto odds = e.odds().value();
+    CHECK(odds.lowest == exact.begin()->first &&
+          odds.highest() == exact.rbegin()->first);
+    double mean = 0, tail = 0;
+    for (auto it = exact.rbegin(); it != exact.rend(); ++it) {
+      tail += it->second;
+      mean += static_cast<double>(it->first) * it->second;
+      CHECK(std::fabs(odds.exactly(it->first) - it->second) < 1e-12);
+      CHECK(std::fabs(odds.at_least(it->first) - tail) < 1e-12);
+    }
+    CHECK(std::fabs(odds.mean() - mean) < 1e-9);
+    CHECK(odds.exactly(odds.lowest - 1) == 0 &&
+          odds.exactly(odds.highest() + 1) == 0);
+    CHECK(odds.at_least(odds.lowest - 100) > 1 - 1e-12 &&
+          odds.at_least(odds.highest() + 1) == 0);
+    std::vector<u64> c(odds.probability.size());
+    for (int i = 0; i < 50000; ++i)
+      ++c[static_cast<std::size_t>(e.roll(r) - odds.lowest)];
+    CHI(c, odds.probability);
+  }
+  {
+    const auto e =
+        rnd::DiceExpression::parse("2d6 + 1d8 - 1d4 + 3 - 1").value();
+    const auto o = e.odds().value();
+    CHECK(o.lowest == 1 && o.highest() == 21 &&
+          std::fabs(o.mean() - (7 + 4.5 - 2.5 + 2)) < 1e-9);
+    rnd::DiceOdds a = o, b = std::move(a), c;
+    c = b;
+    CHECK(c.lowest == 1 && c.probability == o.probability);
+    rnd::seed(u64{1});
+    const i64 v = e.roll();
+    CHECK(v >= 1 && v <= 21);
+    CHECK(rnd::DiceExpression::parse("5")->odds()->exactly(5) == 1);
+    for (auto bad : {"", "+", "2d6+", "-1", "2x", "1d6++1"})
+      CHECK(!rnd::DiceExpression::parse(bad));
+    CHECK(fails_with(rnd::DiceExpression::parse("1000000001"),
+                     Error::out_of_range));
+    std::string long_text = "1";
+    for (int i = 0; i < 31; ++i)
+      long_text += "+1";
+    CHECK(rnd::DiceExpression::parse(long_text).has_value());
+    CHECK(fails_with(rnd::DiceExpression::parse(long_text + "+1"),
+                     Error::out_of_range));
+    for (auto big : {"2d6!", "1d100001", "1000000d6", "1001d6kh2"})
+      CHECK(fails_with(rnd::DiceExpression::parse(big)->odds(),
+                       Error::out_of_range));
+  }
+}
+
+// ==================================================================== noise ==
+static_assert(rnd::perlin_noise_2d(3.0, -4.0, 9) == 0.0);
+static_assert(rnd::perlin_noise_2d(0.3, 0.7, 9) != 0.0);
+static_assert(rnd::PerlinTable{1}.noise_2d(2.0, 5.0) == 0.0);
+static_assert(rnd::tileable_noise_2d(0.25, 0.5, 4, 4) ==
+              rnd::tileable_noise_2d(4.25, -3.5, 4, 4));
+static_assert(rnd::fractal_noise_2d(0.3, 0.4, u64{1}, 0u) == 0.0);
+
+// value, invalid input, range, purity and continuity of one 3D noise function
+template <class F, class Fn>
+static void noise_contract(int line, Fn f, F lo = -1) {
+  const F nan = std::numeric_limits<F>::quiet_NaN(),
+          inf = std::numeric_limits<F>::infinity();
+  const F huge = std::numeric_limits<F>::max();
+  bool ok = std::isnan(f(nan, F{0}, F{0})) && std::isnan(f(F{0}, nan, F{0}));
+  for (F big : {inf, -inf, huge, -huge})
+    ok = ok && f(big, F{0}, F{0}) == 0 && f(F{0}, big, F{0}) == 0;
+  rnd::SplitMix64 g{7};
+  F seen_lo = 1, seen_hi = -1;
+  for (int i = 0; i < 4000; ++i) {
+    const F x = static_cast<F>(static_cast<double>(g() % 100000) / 997.0 - 50);
+    const F y = static_cast<F>(static_cast<double>(g() % 100000) / 991.0 - 50);
+    const F z = static_cast<F>(static_cast<double>(g() % 100000) / 983.0 - 50);
+    const F v = f(x, y, z);
+    ok = ok && v >= lo && v <= 1 && v == f(x, y, z) &&
+         std::fabs(f(x + F(0.001), y, z) - v) < F(0.05);
+    seen_lo = std::min(seen_lo, v);
+    seen_hi = std::max(seen_hi, v);
+  }
+  check(ok && seen_hi - seen_lo > F(0.5), line, "noise contract");
+}
+#define NOISE(F, ...)                                                          \
+  noise_contract<F>(__LINE__, [](F x, F y, F z) {                              \
+    (void)z;                                                                   \
+    return static_cast<F>(__VA_ARGS__);                                        \
+  })
+
+static void test_noise() {
+  NOISE(double, rnd::perlin_noise_2d(x, y, 1));
+  NOISE(float, rnd::perlin_noise_2d(x, y, 1));
+  NOISE(double, rnd::simplex_noise_2d(x, y, 1));
+  NOISE(float, rnd::simplex_noise_2d(x, y, 1));
+  NOISE(double, rnd::perlin_noise_3d(x, y, z, 1));
+  NOISE(float, rnd::perlin_noise_3d(x, y, z, 1));
+  NOISE(double, rnd::simplex_noise_3d(x, y, z, 1));
+  NOISE(double, rnd::value_noise_2d(x, y, 1));
+  NOISE(double, rnd::value_noise_3d(x, y, z, 1));
+  NOISE(double, rnd::tileable_noise_2d(x, y, 7, 9, 1));
+  NOISE(double, rnd::tileable_noise_3d(x, y, z, 7, 9, 11, 1));
+  NOISE(double, rnd::PerlinTable{1}.noise_2d(x, y));
+  NOISE(double, rnd::PerlinTable{1}.noise_3d(x, y, z));
+  NOISE(double, rnd::fractal_noise_2d(x, y, u64{1}, 2u));
+  NOISE(double, rnd::fractal_noise_3d(x, y, z, u64{1}, 2u));
+  NOISE(double, rnd::warped_noise_2d(x, y, 0.3, 1));
+  const double inf = INFINITY, nan = NAN;
+  CHECK(std::isnan(rnd::perlin_noise_3d(0.0, 0.0, nan)) &&
+        rnd::perlin_noise_3d(0.0, 0.0, inf) == 0);
+  CHECK(std::isnan(rnd::simplex_noise_3d(0.0, 0.0, nan)) &&
+        rnd::simplex_noise_3d(0.0, 0.0, inf) == 0);
+  CHECK(rnd::perlin_noise_2d(0x1p49, 0.5) == 0 &&
+        rnd::perlin_noise_2d(0x1p21f, 0.5f) == 0);
+  CHECK(rnd::perlin_noise_2d(0.3, 0.7, 1) != rnd::perlin_noise_2d(0.3, 0.7, 2));
+  for (int i = -20; i <= 20; ++i) {
+    CHECK(rnd::perlin_noise_3d(i * 1.0, i * 2.0, i * 3.0, 4) == 0);
+    const double x = i * 0.37, y = i * 0.73, z = i * 0.19;
+    CHECK(std::fabs(rnd::tileable_noise_2d(x, y, 5, 3, 2) -
+                    rnd::tileable_noise_2d(x + 5, y - 6, 5, 3, 2)) < 1e-9);
+    CHECK(std::fabs(rnd::tileable_noise_3d(x, y, z, 5, 3, 2, 2) -
+                    rnd::tileable_noise_3d(x - 5, y + 3, z + 4, 5, 3, 2, 2)) <
+          1e-9);
+    const rnd::PerlinTable t{3};
+    CHECK(std::fabs(t.noise_2d(x, y) - t.noise_2d(x + 256, y - 512)) < 1e-9);
+    CHECK(std::fabs(t.noise_3d(x, y, z) -
+                    t.noise_3d(x - 256, y + 256, z + 256)) < 1e-9);
+  }
+  CHECK(std::isnan(rnd::tileable_noise_2d(0.0, 0.0, 0, 1)) &&
+        std::isnan(rnd::tileable_noise_2d(0.0, 0.0, 1, -1)));
+  CHECK(std::isnan(rnd::tileable_noise_3d(0.0, 0.0, 0.0, 1, 1, 0)));
+  { // the 3D table gradients average to zero over a whole period
+    const rnd::PerlinTable t{5};
+    double sum = 0;
+    for (int i = 0; i < 256; ++i)
+      for (int j = 0; j < 256; ++j)
+        for (int k = 0; k < 256; ++k)
+          sum += t.noise_3d(i + 0.3, j + 0.6, k + 0.8);
+    CHECK(std::fabs(sum / 0x1p24) < 1e-9);
+  }
+  { // fractal: non-finite parameters, stateful functors, overflow
+    for (double bad : {inf, -inf, nan})
+      for (unsigned oct : {1u, 4u}) {
+        CHECK(std::isnan(rnd::fractal_noise_2d(0.3, 0.4, u64{1}, oct, bad)));
+        CHECK(
+            std::isnan(rnd::fractal_noise_2d(0.3, 0.4, u64{1}, oct, 0.5, bad)));
+        CHECK(
+            std::isnan(rnd::fractal_noise_3d(0.3, 0.4, 0.5, u64{1}, oct, bad)));
+        CHECK(std::isnan(
+            rnd::fractal_noise_3d(0.3, 0.4, 0.5, u64{1}, oct, 0.5, bad)));
+        CHECK(std::isnan(rnd::fractal_noise_2d(0.3, 0.4, rnd::simplex_noise_2d,
+                                               1, oct, bad)));
+      }
+    CHECK(std::isnan(rnd::warped_noise_2d(0.3, 0.4, nan)) &&
+          std::isnan(rnd::warped_noise_2d(0.3, 0.4, inf)));
+    struct Count {
+      int calls = 0;
+      double operator()(double, double, u64) {
+        ++calls;
+        return 0.5;
+      }
+      double operator()(double, double, double, u64) {
+        ++calls;
+        return 0.25;
+      }
+    } c;
+    CHECK(rnd::warped_noise_2d(0.3, 0.4, 0.0, 1, c) == 0.5 && c.calls == 1);
+    CHECK(rnd::warped_noise_2d(0.3, 0.4, 1.0, 1, c) == 0.5 && c.calls == 10);
+    CHECK(rnd::fractal_noise_2d(0.3, 0.4, c, 1, 3) == 0.5 && c.calls == 13);
+    CHECK(rnd::fractal_noise_3d(0.3, 0.4, 0.5, c, 1, 3) == 0.25 &&
+          c.calls == 16);
+    CHECK(rnd::fractal_noise_2d(0.3, 0.4, c, 1, 5, 0.0) == 0.5 &&
+          c.calls == 17);
+    CHECK(rnd::fractal_noise_2d(0.3, 0.4, c, 1, 0) == 0 && c.calls == 17);
+    CHECK(std::isfinite(rnd::fractal_noise_2d(0.3, 0.4, u64{1}, 100u, 1e300)));
+    CHECK(rnd::fractal_noise_2d(0.3, 0.4, u64{1}, 1u) ==
+          rnd::perlin_noise_2d(0.3, 0.4, rnd::stream_seed(1, 0)));
+    CHECK(rnd::warped_noise_2d(0.3, 0.4, 0.0, 5) ==
+          rnd::perlin_noise_2d(0.3, 0.4, 5));
+  }
+  { // cellular, curl, ridged
+    for (int i = 0; i < 2000; ++i) {
+      const double x = i * 0.137 - 100, y = i * 0.291 - 200, z = i * 0.053;
+      const auto a = rnd::cellular_noise_2d(x, y, 1);
+      const auto b = rnd::cellular_noise_3d(x, y, z, 1);
+      CHECK(a.f1 >= 0 && a.f1 <= a.f2 && a.f1 <= std::sqrt(2.0) && b.f1 >= 0 &&
+            b.f1 <= b.f2 && b.f1 <= std::sqrt(3.0));
+      CHECK(a.id == rnd::cellular_noise_2d(x, y, 1).id);
+      const double n = rnd::ridged_noise_2d(x, y, 1);
+      CHECK(n >= 0 && n <= 1);
+    }
+    for (double bad : {nan, inf}) {
+      const rnd::Cellular<double> a = rnd::cellular_noise_2d(bad, 0.0);
+      CHECK(std::isnan(a.f1) && std::isnan(a.f2) && a.id == 0 &&
+            std::isnan(rnd::cellular_noise_3d(0.0, 0.0, bad).f1));
+    }
+    for (int i = 0; i < 500; ++i) { // divergence free
+      const double x = i * 0.137 + 0.05, y = i * 0.291 + 0.05, h = 1e-3;
+      const double div = (rnd::curl_noise_2d(x + h, y, 1)[0] -
+                          rnd::curl_noise_2d(x - h, y, 1)[0] +
+                          rnd::curl_noise_2d(x, y + h, 1)[1] -
+                          rnd::curl_noise_2d(x, y - h, 1)[1]) /
+                         (2 * h);
+      CHECK(std::fabs(div) < 0.05);
+    }
+    CHECK(std::isnan(rnd::curl_noise_2d(nan, 0.0)[0]) &&
+          rnd::curl_noise_2d(inf, 0.0)[0] == 0);
+    CHECK(rnd::ridged_noise_2d(0.3, 0.4, 1, 0) ==
+          rnd::ridged_noise_2d(0.3, 0.4, 1, 1));
+    CHECK(rnd::ridged_noise_2d(0.3, 0.4, 1, 1000) ==
+          rnd::ridged_noise_2d(0.3, 0.4, 1, 32));
+  }
+  { // grids
+    const auto f = [](double x, double y) { return x * 1000 + y; };
+    std::vector<double> a(12000), b(12000);
+    CHECK(rnd::fill_noise_2d(a, 100, 1.0, 2.0, 0.5, f, 1).has_value());
+    CHECK(rnd::fill_noise_2d(b, 100, 1.0, 2.0, 0.5, f, 8).has_value() &&
+          a == b);
+    CHECK(a[0] == 1002 && a[1] == 1502 && a[100] == 1002.5 &&
+          a[11999] == f(1 + 99 * 0.5, 2 + 119 * 0.5));
+    CHECK(fails_with(rnd::fill_noise_2d(a, 0, 0.0, 0.0, 1.0, f),
+                     Error::size_mismatch));
+    CHECK(fails_with(rnd::fill_noise_2d(a, 7, 0.0, 0.0, 1.0, f),
+                     Error::size_mismatch));
+    std::vector<float> e;
+    CHECK(rnd::fill_noise_2d(e, 0, 0.f, 0.f, 1.f, [](float x, float) {
+            return x;
+          }).has_value());
+  }
+}
+
+// ================================================================= geometry ==
+template <std::size_t N> static double norm(const std::array<double, N> &a) {
+  double s = 0;
+  for (double v : a)
+    s += v * v;
+  return std::sqrt(s);
+}
+
+static void test_geometry() {
+  Rng r{u64{14}};
+  const double pi = std::numbers::pi;
+  Moments cx, disk, ball, sz, ann, cone, cosz;
+  std::array<Moments, 4> quat;
+  for (int i = 0; i < 100000; ++i) {
+    const auto c = r.on_circle();
+    CHECK(std::fabs(norm(c) - 1) < 1e-12);
+    cx.add(c[0]);
+    const auto d = r.in_disk(2.0);
+    CHECK(norm(d) <= 2 + 1e-12);
+    disk.add(norm(d) * norm(d));
+    const auto s = r.on_sphere();
+    CHECK(std::fabs(norm(s) - 1) < 1e-12);
+    sz.add(s[2]);
+    const auto b = r.in_ball(2.0);
+    CHECK(norm(b) <= 2 + 1e-12);
+    ball.add(norm(b) * norm(b) * norm(b));
+    const auto q = r.rotation();
+    CHECK(std::fabs(norm(q) - 1) < 1e-12);
+    for (std::size_t k = 0; k < 4; ++k)
+      quat[k].add(q[k] * q[k]);
+    const auto a = r.in_annulus(1.0, 2.0);
+    CHECK(norm(a) >= 1 - 1e-12 && norm(a) <= 2 + 1e-12);
+    ann.add(norm(a) * norm(a));
+    const auto k = r.in_cone(pi / 3);
+    CHECK(std::fabs(norm(k) - 1) < 1e-9 && k[2] >= 0.5 - 1e-12);
+    cone.add(k[2]);
+    const auto h = r.cosine_hemisphere();
+    CHECK(std::fabs(norm(h) - 1) < 1e-12 && h[2] >= 0);
+    cosz.add(h[2]);
+  }
+  const auto near = [](const Moments &m, double mean) {
+    return std::fabs(m.mean - mean) <= 5 * std::sqrt(m.variance() / m.n);
+  };
+  CHECK(near(cx, 0) && near(disk, 2) && near(sz, 0) && near(ball, 4) &&
+        near(ann, 2.5) && near(cone, 0.75) && near(cosz, 2.0 / 3));
+  for (const auto &m : quat)
+    CHECK(near(m, 0.25));
+  CHECK(std::fabs(norm(r.in_cone(0.0)) - 1) < 1e-12 && r.in_cone(0.0)[2] == 1);
+  CHECK(norm(r.in_disk(0.0)) == 0 && norm(r.in_ball(0.0)) == 0 &&
+        norm(r.in_annulus(0.0, 0.0)) == 0);
+  for (double big : {1e200, 1e-200}) {
+    const auto a = r.in_annulus(big / 2, big);
+    const double len = std::hypot(a[0], a[1]);
+    CHECK(len >= big * 0.4999999 && len <= big * 1.0000001);
+  }
+  {
+    Rng a{u64{1}};
+    const auto before = a;
+    for (double bad :
+         {-1.0, static_cast<double>(NAN), static_cast<double>(INFINITY)}) {
+      CHECK(all_nan(a.in_disk(bad)) && all_nan(a.in_ball(bad)) &&
+            all_nan(a.in_annulus(0.0, bad)));
+      CHECK(all_nan(a.in_cone(bad == -1.0 ? -0.1 : bad)));
+    }
+    CHECK(all_nan(a.in_annulus(2.0, 1.0)) && all_nan(a.in_annulus(-1.0, 1.0)) &&
+          all_nan(a.in_cone(3.2)));
+    CHECK(a == before);
+    const auto f = a.on_circle<float>();
+    CHECK(std::fabs(f[0] * f[0] + f[1] * f[1] - 1) < 1e-5f);
+  }
+  { // triangle
+    Moments x, y;
+    for (int i = 0; i < 50000; ++i) {
+      const auto t = r.in_triangle<double>({0, 0}, {3, 0}, {0, 3});
+      CHECK(t[0] >= 0 && t[1] >= 0 && t[0] + t[1] <= 3 + 1e-12);
+      x.add(t[0]);
+      y.add(t[1]);
+    }
+    CHECK(near(x, 1) && near(y, 1));
+  }
+  { // Poisson disk
+    const auto pts = r.poisson_disk(20, 10, 1).value();
+    CHECK(pts.size() > 100 && pts.size() < 260);
+    double closest = 1e9;
+    for (std::size_t i = 0; i < pts.size(); ++i) {
+      CHECK(pts[i][0] >= 0 && pts[i][0] < 20 && pts[i][1] >= 0 &&
+            pts[i][1] < 10);
+      for (std::size_t j = 0; j < i; ++j)
+        closest = std::min(
+            closest, std::hypot(pts[i][0] - pts[j][0], pts[i][1] - pts[j][1]));
+    }
+    CHECK(closest >= 1 - 1e-12);
+    CHECK(r.poisson_disk(1, 1, 100)->size() == 1);
+    const auto before = r;
+    for (double bad :
+         {0.0, -1.0, static_cast<double>(NAN), static_cast<double>(INFINITY)})
+      CHECK(!r.poisson_disk(bad, 1, 1) && !r.poisson_disk(1, bad, 1) &&
+            !r.poisson_disk(1, 1, bad));
+    CHECK(fails_with(r.poisson_disk(1e6, 1e6, 1), Error::out_of_range) &&
+          r == before);
+  }
+  { // Polygon: an L shape, both orientations
+    using P = rnd::Polygon::Point;
+    std::vector<P> l{{0, 0}, {2, 0}, {2, 1}, {1, 1}, {1, 2}, {0, 2}};
+    for (int turn = 0; turn < 2; ++turn) {
+      const auto poly = rnd::Polygon::make(l).value();
+      CHECK(std::fabs(poly.area() - 3) < 1e-12);
+      std::vector<u64> c(3);
+      for (int i = 0; i < 30000; ++i) {
+        const P p = poly(r);
+        CHECK(p[0] >= 0 && p[1] >= 0 && p[0] <= 2 && p[1] <= 2 &&
+              !(p[0] > 1 && p[1] > 1));
+        ++c[p[0] > 1 ? 0u : (p[1] > 1 ? 1u : 2u)];
+      }
+      CHI(c, flat(3));
+      std::ranges::reverse(l);
+    }
+    const auto bad = [](std::vector<P> v) {
+      return fails_with(rnd::Polygon::make(v), Error::out_of_range);
+    };
+    CHECK(bad({}) && bad({{0, 0}, {1, 1}}) && bad({{0, 0}, {1, 1}, {2, 2}}));
+    CHECK(bad({{0, 0}, {1, 1}, {1, 0}, {0, 1}}));
+    CHECK(bad({{0, 0}, {NAN * 1.0, 0}, {0, 1}}) &&
+          bad({{0, 0}, {1e151, 0}, {0, 1}}));
+    CHECK(bad({{0, 0}, {2, 0}, {1, 1}, {2, 2}, {0, 2}, {1, 1}}));
+    CHECK(rnd::Polygon::make(
+              std::vector<P>{{0, 0}, {0, 0}, {1, 0}, {2, 0}, {0, 2}, {0, 0}})
+              .has_value());
+  }
+  { // mesh
+    using M = rnd::MeshSampler;
+    const std::vector<M::Point> v{{0, 0, 0}, {1, 0, 0}, {0, 1, 0},
+                                  {0, 0, 3}, {1, 0, 3}, {0, 3, 3}};
+    const std::vector<M::Triangle> t{{0, 1, 2}, {3, 4, 5}};
+    const auto mesh = M::make(v, t).value();
+    CHECK(std::fabs(mesh.area() - 2) < 1e-12);
+    std::vector<u64> c(2);
+    for (int i = 0; i < 30000; ++i) {
+      const M::Hit h = mesh(r);
+      CHECK(h.position[2] == (h.triangle == 0 ? 0 : 3) && h.position[0] >= 0 &&
+            h.position[1] >= 0);
+      ++c[h.triangle];
+    }
+    CHI(c, {0.25, 0.75});
+    CHECK(!M::make(v, std::vector<M::Triangle>{}) &&
+          !M::make(v, std::vector<M::Triangle>{{0, 1, 6}}) &&
+          !M::make(v, std::vector<M::Triangle>{{0, 0, 1}}));
+    auto nan_v = v;
+    nan_v[0][0] = NAN;
+    CHECK(!M::make(nan_v, t));
+  }
+}
+
+// ====================================================================== dist
+// ==
+static void test_dist() {
+  namespace d = rnd::dist;
+  Rng r{u64{15}};
+  const double inf = INFINITY, nan = NAN;
+  MOMENTS([&] { return r(*d::Uniform::make(1, 3)); }, 2, 1.0 / 3);
+  MOMENTS([&] { return r(*d::Normal::make(1, 2)); }, 1, 4);
+  MOMENTS([&] { return r(*d::Exponential::make(4)); }, 0.25, 0.0625);
+  MOMENTS([&] { return r(*d::Poisson::make(7)); }, 7, 7);
+  MOMENTS([&] { return r(*d::Binomial::make(20, 0.4)); }, 8, 4.8);
+  MOMENTS([&] { return r(*d::Gamma::make(2, 3)); }, 6, 18);
+  MOMENTS([&] { return r(*d::Weibull::make(2, 1)); },
+          std::sqrt(std::numbers::pi) / 2, 1 - std::numbers::pi / 4);
+  MOMENTS([&] { return r(*d::LogNormal::make(0, 0.25)); }, std::exp(0.03125),
+          (std::exp(0.0625) - 1) * std::exp(0.0625));
+  MOMENTS([&] { return r(*d::Beta::make(1, 1)); }, 0.5, 1.0 / 12);
+  MOMENTS([&] { return r(*d::Geometric::make(0.5)); }, 1, 2, 100000, 0.15);
+  { // Cauchy by quartiles
+    const auto c = *d::Cauchy::make(5, 2);
+    std::vector<u64> q(4);
+    for (int i = 0; i < 40000; ++i) {
+      const double x = c(r);
+      ++q[x < 3 ? 0u : x < 5 ? 1u : x < 7 ? 2u : 3u];
+    }
+    CHI(q, flat(4));
+    Max top{Const<ones>{}};
+    Zero bottom{Const<0>{}};
+    CHECK(std::isfinite(c(top)) && std::isfinite(c(bottom)));
+    CHECK(std::isfinite(d::Weibull::make(0.5)->operator()(bottom)));
+  }
+  for (double bad : {inf, -inf, nan}) {
+    CHECK(!d::Uniform::make(bad, 1) && !d::Uniform::make(0, bad) &&
+          !d::Normal::make(bad) && !d::Normal::make(0, bad));
+    CHECK(!d::Exponential::make(bad) && !d::Poisson::make(bad) &&
+          !d::Binomial::make(1, bad) && !d::Gamma::make(bad));
+    CHECK(!d::Gamma::make(1, bad) && !d::Weibull::make(bad) &&
+          !d::Weibull::make(1, bad) && !d::Cauchy::make(bad));
+    CHECK(!d::Cauchy::make(0, bad) && !d::LogNormal::make(bad) &&
+          !d::LogNormal::make(0, bad));
+    CHECK(!d::Beta::make(bad, 1) && !d::Beta::make(1, bad) &&
+          !d::Geometric::make(bad));
+  }
+  CHECK(!d::Uniform::make(2, 1) && !d::Normal::make(0, -1) &&
+        !d::Exponential::make(0) && !d::Poisson::make(2e9));
+  CHECK(!d::Binomial::make(2'000'000'000, 0.5) && !d::Gamma::make(0) &&
+        !d::Weibull::make(0) && !d::Cauchy::make(0, 0));
+  CHECK(!d::LogNormal::make(0, -1) && !d::Beta::make(0, 1) &&
+        !d::Geometric::make(0));
+  CHECK(fails_with(d::Uniform::make(2, 1), Error::out_of_range));
+  { // defaults
+    Rng a{u64{1}}, b = a;
+    CHECK((*d::Normal::make())(a) == b.normal() &&
+          (*d::Exponential::make())(a) == b.exponential());
+  }
+  { // multivariate normal
+    using M = d::MultivariateNormal;
+    const std::array mean{1.0, -2.0};
+    const std::array cov{4.0, 1.2, 1.2, 1.0};
+    const auto m = M::make(mean, cov).value();
+    CHECK(m.size() == 2);
+    Moments x, y;
+    double cross = 0;
+    for (int i = 0; i < 100000; ++i) {
+      const auto v = m(r);
+      x.add(v[0]);
+      y.add(v[1]);
+      cross += (v[0] - 1) * (v[1] + 2);
+    }
+    CHECK(std::fabs(x.mean - 1) < 0.04 && std::fabs(y.mean + 2) < 0.02 &&
+          std::fabs(x.variance() - 4) < 0.15);
+    CHECK(std::fabs(y.variance() - 1) < 0.04 &&
+          std::fabs(cross / 100000 - 1.2) < 0.05);
+    std::array<double, 3> wrong{};
+    Rng a{u64{1}};
+    const auto before = a;
+    CHECK(fails_with(m.sample_into(a, wrong), Error::size_mismatch) &&
+          a == before);
+    std::array<double, 2> out{};
+    Rng b = a;
+    CHECK(m.sample_into(a, out).has_value() && std::ranges::equal(out, m(b)));
+    const std::array same{1.0, 1.0, 1.0, 1.0}; // rank 1
+    const auto v = M::make(mean, same).value()(r);
+    CHECK(std::fabs((v[0] - 1) - (v[1] + 2)) < 1e-6);
+    CHECK(fails_with(M::make({}, {}), Error::empty_range) &&
+          fails_with(M::make(mean, mean), Error::size_mismatch));
+    CHECK(fails_with(M::make(mean, std::array{1.0, 0.5, 0.4, 1.0}),
+                     Error::out_of_range));
+    CHECK(fails_with(M::make(mean, std::array{1.0, 2.0, 2.0, 1.0}),
+                     Error::out_of_range));
+    CHECK(fails_with(M::make(mean, std::array{-1.0, 0.0, 0.0, 1.0}),
+                     Error::out_of_range));
+    CHECK(fails_with(M::make(mean, std::array{0.0, 1.0, 1.0, 1.0}),
+                     Error::out_of_range));
+    CHECK(fails_with(M::make(std::array{nan, 0.0}, cov), Error::out_of_range));
+  }
+  { // empirical
+    using E = d::Empirical;
+    const std::array edges{0.0, 1.0, 3.0, 4.0};
+    const std::array weights{1.0, 0.0, 3.0};
+    const auto h = E::histogram(edges, weights).value();
+    CHECK(h.quantile(0) == 0 && h.quantile(0.125) == 0.5 &&
+          h.quantile(0.625) == 3.5 && h.quantile(1) <= 4);
+    CHECK(h.quantile(-5) == 0 && h.quantile(5) > 3.999 &&
+          std::isnan(h.quantile(nan)) && h.quantile(0.25) == 3);
+    std::vector<u64> c(2);
+    for (int i = 0; i < 40000; ++i) {
+      const double x = h(r);
+      CHECK((x >= 0 && x <= 1) || (x >= 3 && x <= 4));
+      ++c[x >= 3];
+    }
+    CHI(c, {0.25, 0.75});
+    const auto tri =
+        E::curve(std::array{0.0, 1.0}, std::array{0.0, 1.0}).value();
+    CHECK(std::fabs(tri.quantile(0.25) - 0.5) < 1e-12 &&
+          std::fabs(tri.quantile(0.81) - 0.9) < 1e-12);
+    MOMENTS([&] { return tri(r); }, 2.0 / 3, 1.0 / 18);
+    CHECK(fails_with(E::histogram(edges, {}), Error::empty_range) &&
+          fails_with(E::histogram(edges, edges), Error::size_mismatch));
+    CHECK(fails_with(E::histogram(std::array{1.0, 0.0}, std::array{1.0}),
+                     Error::out_of_range));
+    CHECK(fails_with(E::histogram(std::array{0.0, 1.0}, std::array{-1.0}),
+                     Error::invalid_weight));
+    CHECK(fails_with(E::histogram(std::array{0.0, 1.0}, std::array{0.0}),
+                     Error::zero_total_weight));
+    CHECK(fails_with(E::curve(std::array{0.0}, std::array{1.0}),
+                     Error::empty_range));
+    CHECK(fails_with(E::curve(edges, weights), Error::size_mismatch));
+    CHECK(fails_with(E::curve(std::array{0.0, 0.0}, std::array{1.0, 1.0}),
+                     Error::out_of_range));
+    CHECK(fails_with(E::curve(std::array{0.0, 1.0}, std::array{nan, 1.0}),
+                     Error::invalid_weight));
+    CHECK(fails_with(E::curve(std::array{0.0, 1.0}, std::array{0.0, 0.0}),
+                     Error::zero_total_weight));
+  }
+}
+
+// ====================================================================== misc
+// ==
+static_assert(rnd::halton(1, 2) == 0.5 && rnd::halton(3, 2) == 0.75 &&
+              rnd::halton(5, 10) == 0.5);
+static_assert(rnd::sobol_point(0)[0] == 0 && rnd::sobol_point(1)[1] == 0.5 &&
+              rnd::r2_point(0)[0] == 0.5);
+static_assert(rnd::permuted_index(0, 1, 9).value() == 0);
+static_assert(rnd::jump_hash(123, 1).value() == 0 && !rnd::jump_hash(1, 0));
+static_assert(rnd::hash_at(1, 2, 3) ==
+              rnd::stream_seed(rnd::stream_seed(1, 2), 3));
+static_assert([] {
+  auto r = rnd::rng_at(1, 2);
+  return r.integer(1, 6);
+}() >= 1);
+
+static void test_misc() {
+  Rng r{u64{16}};
+  { // hash_at, rng_at
+    CHECK(rnd::hash_at(5, -1) == rnd::stream_seed(5, ones) &&
+          rnd::hash_at(5, 1, 2) != rnd::hash_at(5, 2, 1));
+    CHECK(rnd::rng_at(5, 1, 2) ==
+          rnd::Rng<rnd::SplitMix64>{rnd::hash_at(5, 1, 2)});
+  }
+  { // low discrepancy
+    CHECK(std::isnan(rnd::halton(1, 1)) && rnd::halton(0, 2) == 0 &&
+          rnd::halton(ones, 2) < 1);
+    CHECK(std::fabs(rnd::halton(5, 3) - 7.0 / 9) < 1e-15);
+    for (u64 scramble :
+         {0u, 77u}) { // every (2^a x 2^(8-a)) box of 256 points holds one point
+      for (int a = 0; a <= 8; ++a) {
+        std::set<std::pair<int, int>> boxes;
+        for (u64 i = 0; i < 256; ++i) {
+          const auto p = rnd::sobol_point(i, scramble);
+          boxes.insert({static_cast<int>(p[0] * (1 << a)),
+                        static_cast<int>(p[1] * (1 << (8 - a)))});
+        }
+        CHECK(boxes.size() == 256);
+      }
+    }
+    for (u64 i : {u64{1}, u64{1000}, ones}) {
+      const auto p = rnd::r2_point(i);
+      CHECK(p[0] >= 0 && p[0] < 1 && p[1] >= 0 && p[1] < 1);
+    }
+  }
+  { // permuted_index
+    for (u64 size : {1u, 2u, 3u, 7u, 64u, 1000u}) {
+      std::set<u64> seen;
+      for (u64 i = 0; i < size; ++i)
+        seen.insert(*rnd::permuted_index(i, size, 4));
+      CHECK(seen.size() == size && *seen.rbegin() == size - 1);
+    }
+    CHECK(*rnd::permuted_index(5, ones, 1) < ones);
+    CHECK(fails_with(rnd::permuted_index(5, 5, 1), Error::out_of_range) &&
+          !rnd::permuted_index(0, 0, 1));
+  }
+  { // Reservoir
+    std::vector<u64> c(4);
+    for (int round = 0; round < 30000; ++round) {
+      rnd::Reservoir<int> res{1};
+      for (int i = 0; i < 4; ++i)
+        CHECK(res.add(r, i, i + 1.0).has_value());
+      ++c[static_cast<std::size_t>(res.items()[0])];
+    }
+    CHI(c, {0.1, 0.2, 0.3, 0.4});
+    rnd::Reservoir<std::string> res{3};
+    CHECK(res.add(r, "zero", 0.0).has_value() && res.size() == 0);
+    CHECK(fails_with(res.add(r, "x", -1.0), Error::invalid_weight) &&
+          fails_with(res.add(r, "x", NAN * 1.0), Error::invalid_weight));
+    for (auto s : {"a", "b", "c", "d", "e"})
+      CHECK(res.add(r, s).has_value());
+    CHECK(
+        res.size() == 3 &&
+        std::set<std::string>(res.items().begin(), res.items().end()).size() ==
+            3);
+    rnd::Reservoir<int> none{0};
+    CHECK(none.add(r, 1).has_value() && none.items().empty());
+  }
+  { // PityChance
+    auto p = rnd::PityChance::make(0.1, 3, 0.2, 7).value();
+    const std::array expected{0.1, 0.1, 0.1, 0.3, 0.5, 0.7, 1.0};
+    for (u32 n = 0; n < 7; ++n) {
+      p.set_failures(n);
+      CHECK(std::fabs(p.chance() - expected[n]) < 1e-12 && p.failures() == n);
+    }
+    p.set_failures(100);
+    CHECK(p.failures() == 7 && p.chance() == 1 && p.roll(r) &&
+          p.failures() == 0);
+    Max top{Const<ones>{}};
+    for (u32 n = 1; n < 7; ++n)
+      CHECK(!p.roll(top) && p.failures() == n);
+    CHECK(p.roll(top));
+    (void)p.roll();
+    for (auto bad : {rnd::PityChance::make(-0.1, 0, 0, 1),
+                     rnd::PityChance::make(0.1, 0, 2, 1),
+                     rnd::PityChance::make(0.1, 0, 0, 0),
+                     rnd::PityChance::make(0.1, 2, 0, 1),
+                     rnd::PityChance::make(NAN, 0, 0, 1)})
+      CHECK(fails_with(bad, Error::out_of_range));
+  }
+  { // StreakChance: long-run rate equals p
+    for (double p : {0.05, 0.25, 0.7, 1.0}) {
+      auto s = rnd::StreakChance::make(p).value();
+      int hits = 0;
+      for (int i = 0; i < 100000; ++i)
+        hits += s.roll(r);
+      CHECK(std::fabs(hits / 1e5 - p) < 0.008);
+    }
+    auto s = rnd::StreakChance::make(0.0001).value();
+    s.set_failures(0xffffffffu);
+    CHECK(s.roll(r) && s.failures() == 0);
+    (void)s.roll();
+    CHECK(!rnd::StreakChance::make(0.00009) && !rnd::StreakChance::make(1.1) &&
+          !rnd::StreakChance::make(NAN));
+  }
+  { // jump_hash, assign_bucket
+    std::vector<u64> c(10);
+    for (u64 key = 0; key < 20000; ++key) {
+      const u32 a = *rnd::jump_hash(key * 7919, 10),
+                b = *rnd::jump_hash(key * 7919, 11);
+      CHECK(a < 10 && (b == a || b == 10));
+      ++c[a];
+    }
+    CHI(c, flat(10));
+    CHECK(*rnd::jump_hash(1, 0x7fffffffu) < 0x7fffffffu &&
+          fails_with(rnd::jump_hash(1, 0x80000000u), Error::out_of_range));
+    std::vector<u64> v(2);
+    for (int i = 0; i < 20000; ++i) {
+      const auto user = std::to_string(i);
+      const auto x = *rnd::assign_bucket(user, "shop", {90.0, 10.0});
+      CHECK(x == *rnd::assign_bucket(user, "shop", std::array{90.0, 10.0}));
+      ++v[x];
+    }
+    CHI(v, {0.9, 0.1});
+    CHECK(fails_with(rnd::assign_bucket("u", "e", {0.0}),
+                     Error::zero_total_weight));
+  }
+  { // Backoff
+    using ms = std::chrono::milliseconds;
+    auto b = rnd::Backoff::make(ms{100}, ms{1000}).value();
+    Max top{Const<ones>{}};
+    for (i64 limit : {100, 200, 400, 800, 1000, 1000})
+      CHECK(b.next(top) == ms{limit});
+    CHECK(b.attempts() == 6);
+    b.reset();
+    CHECK(b.attempts() == 0 && b.next(top) == ms{100} && b.next() <= ms{200});
+    CHECK(!rnd::Backoff::make(ms{0}, ms{1}) &&
+          !rnd::Backoff::make(ms{2}, ms{1}));
+    auto huge = rnd::Backoff::make(ms{1}, ms::max()).value();
+    for (int i = 0; i < 100; ++i)
+      CHECK(huge.next(r).count() >= 0);
+  }
+  { // ShuffleBag
+    auto bag = rnd::ShuffleBag<int>::make({1, 2, 3, 4, 5}).value();
+    for (int round = 0; round < 50; ++round) {
+      std::set<int> seen;
+      for (int i = 0; i < 5; ++i)
+        seen.insert(bag.next(r));
+      CHECK(seen.size() == 5 && bag.remaining() == 0);
+    }
+    (void)bag.next(r);
+    const auto saved = bag.state();
+    auto other = rnd::ShuffleBag<int>::make({1, 2, 3, 4, 5}).value();
+    CHECK(other.restore(saved).has_value() && other.remaining() == 4);
+    Rng a{u64{3}}, b = a;
+    for (int i = 0; i < 20; ++i)
+      CHECK(bag.next(a) == other.next(b));
+    for (auto s : {rnd::ShuffleBag<int>::State{{0, 1}, 0},
+                   {{0, 1, 2, 3, 3}, 0},
+                   {{0, 1, 2, 3, 5}, 0},
+                   {{0, 1, 2, 3, 4}, 6}})
+      CHECK(fails_with(other.restore(s), Error::invalid_state));
+    CHECK(fails_with(rnd::ShuffleBag<int>::make({}), Error::empty_range));
+    const int v = bag.next();
+    CHECK(v >= 1 && v <= 5);
+  }
+  { // MarkovChain
+    auto m = rnd::MarkovChain::make({{1, 3}, {2, 2}}).value();
+    std::vector<u64> from0(2), from1(2);
+    for (int i = 0; i < 60000; ++i) {
+      const std::size_t at = m.state(), to = m.next(r);
+      CHECK(to == m.state());
+      ++(at ? from1 : from0)[to];
+    }
+    CHI(from0, {0.25, 0.75});
+    CHI(from1, {0.5, 0.5});
+    auto sink = rnd::MarkovChain::make({{0, 1}, {0, 0}}).value();
+    CHECK(sink.next(r) == 1 && sink.next(r) == 1 && sink.next() == 1);
+    CHECK(sink.set_state(0).has_value() && sink.state() == 0 &&
+          fails_with(sink.set_state(2), Error::out_of_range));
+    CHECK(rnd::MarkovChain::make({{1}}, 0)->state() == 0);
+    CHECK(fails_with(rnd::MarkovChain::make({}), Error::empty_range));
+    CHECK(fails_with(rnd::MarkovChain::make({{1}}, 1), Error::out_of_range));
+    CHECK(fails_with(rnd::MarkovChain::make({{1, 1}}), Error::size_mismatch));
+    CHECK(fails_with(rnd::MarkovChain::make({{-1}}), Error::invalid_weight));
+  }
+  { // StreamSet
+    rnd::StreamSet s{42};
+    CHECK(s.master() == 42 && s.size() == 0);
+    auto &loot = s["loot"];
+    CHECK(loot == Rng{rnd::stream_seed(42, rnd::seed_from("loot"))});
+    (void)loot.next_u64();
+    (void)s["ai;1:2"].next_u64();
+    (void)s[""];
+    CHECK(&loot == &s["loot"] && s.size() == 3);
+    const std::string text = s.save();
+    auto t = rnd::StreamSet::load(text);
+    CHECK(t && t->master() == 42 && t->size() == 3 && (*t)["loot"] == loot &&
+          (*t)["ai;1:2"] == s["ai;1:2"]);
+    CHECK(t->save() == text);
+    CHECK(rnd::StreamSet::load(rnd::StreamSet{7}.save())->master() == 7);
+    for (std::string bad :
+         {std::string{}, std::string{"rnd1:"}, text.substr(0, text.size() - 1),
+          text + ";", text + "x", "rnd2" + text.substr(4),
+          std::string{"rnd1:000000000000000g"}, text + text.substr(21),
+          text.substr(0, 21) + ";999:a", text.substr(0, 21) + ";:"})
+      CHECK(!rnd::StreamSet::load(bad));
+  }
+}
+
+// ==================================================== global and parallel ==
+template <class F> static void same_as_method(int line, F both) {
+  rnd::seed(u64{77});
+  Rng m{u64{77}};
+  bool ok = true;
+  for (int i = 0; i < 3; ++i)
+    ok = ok && both(m);
+  ok = ok && rnd::global() == m;
+  check(ok, line, "free function differs from the method");
+}
+#define SAME(free, method)                                                     \
+  same_as_method(__LINE__, [](Rng &m) { return (free) == (method); })
+
+#if defined(__unix__) || defined(__APPLE__)
+static u64 forked_value() { // next global() value as seen by a forked child
+  int fd[2];
+  u64 value = 0;
+  if (pipe(fd) != 0)
+    return value;
+  std::fflush(stdout);
+  const pid_t pid = fork();
+  if (pid == 0) {
+    const u64 x = rnd::global().next_u64();
+    const bool sent =
+        write(fd[1], &x, sizeof x) == static_cast<ssize_t>(sizeof x);
+    _exit(sent ? 0 : 1);
+  }
+  close(fd[1]);
+  CHECK(read(fd[0], &value, sizeof value) ==
+        static_cast<ssize_t>(sizeof value));
+  close(fd[0]);
+  waitpid(pid, nullptr, 0);
+  return value;
+}
+#endif
+
+static void test_global() {
+#if defined(__unix__) || defined(__APPLE__)
+  // An entropy-seeded generator is reseeded in the child. This must precede
+  // seed_all_threads.
+  std::thread([] {
+    Rng copy = rnd::global();
+    CHECK(forked_value() != copy.next_u64());
+  }).join();
+#endif
+  static const std::vector<int> v{1, 2, 3, 4, 5};
+  static const std::vector<double> w{1, 2, 3, 4, 5};
+  SAME(rnd::integer(1, 9), m.integer(1, 9));
+  SAME(rnd::below(9), m.below(9));
+  SAME(rnd::real(1.0, 2.0), m.real(1.0, 2.0));
+  SAME(rnd::unit(), m.unit());
+  SAME(rnd::unit<float>(), m.unit<float>());
+  SAME(rnd::normal(), m.normal());
+  SAME(rnd::exponential(2.0), m.exponential(2.0));
+  SAME(rnd::coin(), m.coin());
+  SAME(rnd::chance(0.3), m.chance(0.3));
+  SAME(rnd::one_in(3), m.one_in(3));
+  SAME(*rnd::choice(v), *m.choice(v));
+  SAME(rnd::choice_ref(v)->get(), m.choice_ref(v)->get());
+  SAME(*rnd::choices(v, 4), *m.choices(v, 4));
+  SAME(rnd::sample(v, 3), m.sample(v, 3));
+  SAME(rnd::distinct(1, 100, 5), m.distinct(1, 100, 5));
+  SAME(rnd::permutation(6), m.permutation(6));
+  SAME(*rnd::weighted_choice(v, w), *m.weighted_choice(v, w));
+  SAME(*rnd::weighted_index(w), *m.weighted_index(w));
+  SAME(*rnd::weighted_sample(v, w, 3), *m.weighted_sample(v, w, 3));
+  SAME(rnd::bytes(11), m.bytes(11));
+  SAME(rnd::string(9), m.string(9));
+  SAME(rnd::string(9, "ab"), m.string(9, "ab"));
+  SAME(rnd::hex(5), m.hex(5));
+  SAME(rnd::nanoid(), m.nanoid());
+  SAME(rnd::ulid().substr(10), m.ulid().substr(10));
+  SAME(rnd::uuid_v4(), m.uuid_v4());
+  SAME(rnd::dice(3, 6), m.dice(3, 6));
+  SAME(rnd::dice_approx(50, 6), m.dice_approx(50, 6));
+  SAME(*rnd::roll("3d6kh2"), *m.roll("3d6kh2"));
+  SAME(rnd::roll("3d6!"_dice), m.roll("3d6!"_dice));
+  SAME(rnd::log_normal(), m.log_normal());
+  SAME(*rnd::triangular(0, 1, 2), *m.triangular(0, 1, 2));
+  SAME(*rnd::geometric(0.2), *m.geometric(0.2));
+  SAME(*rnd::gamma(2.0), *m.gamma(2.0));
+  SAME(*rnd::beta(2, 3), *m.beta(2, 3));
+  SAME(*rnd::poisson(50), *m.poisson(50));
+  SAME(*rnd::binomial(100, 0.3), *m.binomial(100, 0.3));
+  SAME(*rnd::zipf(100), *m.zipf(100));
+  SAME(*rnd::dirichlet(w), *m.dirichlet(w));
+  SAME(*rnd::negative_binomial(2, 0.5), *m.negative_binomial(2, 0.5));
+  SAME(*rnd::chi_squared(3), *m.chi_squared(3));
+  SAME(*rnd::student_t(3), *m.student_t(3));
+  SAME(*rnd::multinomial(100, w), *m.multinomial(100, w));
+  SAME(*rnd::composition(10, 4), *m.composition(10, 4));
+  SAME(*rnd::derangement(5), *m.derangement(5));
+  SAME(*rnd::hypergeometric(50, 10, 20), *m.hypergeometric(50, 10, 20));
+  SAME(*rnd::poisson_disk(5, 5, 1), *m.poisson_disk(5, 5, 1));
+  SAME((rnd::in_triangle<double>({0, 0}, {1, 0}, {0, 1})),
+       (m.in_triangle<double>({0, 0}, {1, 0}, {0, 1})));
+  SAME(rnd::in_annulus(1.0, 2.0), m.in_annulus(1.0, 2.0));
+  SAME(rnd::in_cone(1.0), m.in_cone(1.0));
+  SAME(rnd::cosine_hemisphere(), m.cosine_hemisphere());
+  SAME(rnd::on_circle(), m.on_circle());
+  SAME(rnd::in_disk(), m.in_disk());
+  SAME(rnd::on_sphere(), m.on_sphere());
+  SAME(rnd::in_ball(), m.in_ball());
+  SAME(rnd::rotation(), m.rotation());
+  enum class C { a, b, c };
+  same_as_method(__LINE__, [](Rng &m) {
+    return rnd::contiguous_enumerator(C::a, C::c) ==
+           m.contiguous_enumerator(C::a, C::c);
+  });
+  same_as_method(__LINE__, [](Rng &m) {
+    return *rnd::enumerator({C::a, C::c}) == *m.enumerator({C::a, C::c});
+  });
+  SAME(rnd::duration(std::chrono::seconds{1}, std::chrono::seconds{90}),
+       m.duration(std::chrono::seconds{1}, std::chrono::seconds{90}));
+  SAME(rnd::bits<130>(), m.bits<130>());
+  {
+    rnd::seed(u64{77});
+    Rng m{u64{77}};
+    for (int x : rnd::integers(1, 6) | std::views::take(5))
+      CHECK(x == m.integer(1, 6));
+    for (double x : rnd::reals(0.0, 1.0) | std::views::take(5))
+      CHECK(x == m.real(0.0, 1.0));
+    for (double x : rnd::normals(0.0, 1.0) | std::views::take(5))
+      CHECK(x == m.normal(0.0, 1.0));
+    std::vector<int> a = v, b = v;
+    rnd::shuffle(a);
+    m.shuffle(b);
+    CHECK(a == b);
+    rnd::partial_shuffle(a, 2);
+    m.partial_shuffle(b, 2);
+    CHECK(a == b);
+    std::array<int, 3> x{}, y{};
+    CHECK(rnd::sample_into(v, x) == 3 && m.sample_into(v, y) == 3 && x == y);
+    std::array<std::byte, 13> p{}, q{};
+    rnd::fill_bytes(p);
+    m.fill_bytes(q);
+    CHECK(p == q);
+    std::array<char, 13> s{}, t{};
+    CHECK(rnd::string_into(s).has_value() && m.string_into(t).has_value() &&
+          s == t);
+    rnd::hex_into(s);
+    m.hex_into(t);
+    CHECK(s == t && rnd::global() == m);
+    // range adaptors
+    CHECK((v | rnd::shuffled) == [&] {
+      auto c = v;
+      m.shuffle(c);
+      return c;
+    }());
+    CHECK((v | rnd::sampled(3)) == m.sample(v, 3));
+    CHECK(*(v | rnd::picked) == *m.choice(v));
+    CHECK(!(std::vector<int>{} | rnd::picked));
+    auto once = std::views::iota(0, 10) | rnd::shuffled;
+    std::ranges::sort(once);
+    CHECK(once == std::vector<int>(std::from_range, std::views::iota(0, 10)));
+  }
+  { // seeding
+    rnd::seed("abc");
+    CHECK(rnd::global() == Rng{rnd::seed_from("abc")});
+    std::seed_seq q{1, 2};
+    rnd::seed(q);
+    CHECK(rnd::global() == Rng{q});
+    const auto a = rnd::uuid_v7(), b = rnd::uuid_v7();
+    CHECK(a < b && a.version() == 7 && a.timestamp().has_value());
+  }
+  { // ScopedStream nests and restores
+    rnd::seed(u64{5});
+    const Rng outer = rnd::global();
+    {
+      const rnd::ScopedStream one{9, 1};
+      CHECK(rnd::global() == Rng{rnd::stream_seed(9, 1)});
+      (void)rnd::coin();
+      const Rng mid = rnd::global();
+      {
+        const rnd::ScopedStream two{9, 2};
+        CHECK(rnd::global() == Rng{rnd::stream_seed(9, 2)});
+      }
+      CHECK(rnd::global() == mid);
+    }
+    CHECK(rnd::global() == outer);
+  }
+  { // seed_all_threads
+    rnd::seed_all_threads(31);
+    CHECK(rnd::global() == Rng{rnd::stream_seed(31, 0)});
+    for (u64 i = 1; i <= 3; ++i) {
+      std::thread([i] {
+        CHECK(rnd::global() == Rng{rnd::stream_seed(31, i)});
+      }).join();
+    }
+    std::thread([] {
+      rnd::seed(u64{8}); // own seed: claims no stream number
+      CHECK(rnd::global() == Rng{u64{8}});
+    }).join();
+    std::thread([] {
+      CHECK(rnd::global() == Rng{rnd::stream_seed(31, 4)});
+    }).join();
+  }
+  { // threads are independent by default
+    u64 a = 0, b = 0;
+    std::thread([&] { a = rnd::global().next_u64(); }).join();
+    std::thread([&] { b = rnd::global().next_u64(); }).join();
+    CHECK(a != b);
+  }
+#if defined(__unix__) || defined(__APPLE__)
+  { // fork: a program-seeded generator is inherited as it is
+    rnd::seed(u64{4});
+    CHECK(forked_value() == Rng{u64{4}}.next_u64());
+    std::thread([] { // stream handed out by seed_all_threads: inherited too
+      Rng copy = rnd::global();
+      CHECK(forked_value() == copy.next_u64());
+    })
+        .join();
+  }
+#endif
+}
+
+static void test_parallel() {
+  std::vector<double> a(20001), b(20001);
+  const auto fn = [](Rng &r) { return r.normal(); };
+  rnd::parallel_generate(a, 42, fn, 1);
+  for (unsigned threads : {0u, 2u, 8u}) {
+    rnd::parallel_generate(b, 42, fn, threads);
+    CHECK(a == b);
+  }
+  for (std::size_t chunk : {0u, 1u, 4u}) {
+    Rng r{rnd::stream_seed(42, chunk)};
+    CHECK(a[chunk * 4096] == r.normal());
+  }
+  std::vector<double> none;
+  rnd::parallel_generate(none, 1, fn);
+  CHECK(throws<std::runtime_error>([&] {
+    rnd::parallel_generate(
+        a, 1, [](Rng &) -> double { throw std::runtime_error{"x"}; }, 4);
+  }));
+  const auto hit = [](Rng &r) { return r.dice(3, 6) >= 15; };
+  const rnd::Estimate e = rnd::simulate(200000, 7, hit, 1);
+  for (unsigned threads : {0u, 3u, 8u}) {
+    const auto f = rnd::simulate(200000, 7, hit, threads);
+    CHECK(f.mean == e.mean && f.variance == e.variance &&
+          f.standard_error == e.standard_error);
+  }
+  const double p = 20.0 / 216;
+  CHECK(e.trials == 200000 &&
+        std::fabs(e.mean - p) < 5 * std::sqrt(p * (1 - p) / 200000));
+  CHECK(std::fabs(e.variance - p * (1 - p)) < 0.005 &&
+        std::fabs(e.standard_error - std::sqrt(e.variance / 200000)) < 1e-12);
+  const auto zero = rnd::simulate(0, 1, hit),
+             one = rnd::simulate(1, 1, [](Rng &) { return 3.0; });
+  CHECK(zero.trials == 0 && zero.mean == 0 && one.mean == 3 &&
+        one.variance == 0 && one.standard_error == 0);
+  CHECK(throws<std::runtime_error>([&] {
+    (void)rnd::simulate(10000, 1,
+                        [](Rng &) -> double { throw std::runtime_error{"x"}; });
+  }));
+}
+
+// ============================================================ reproducibility
+// ==
+struct Hash {
+  u64 h = 0xcbf29ce484222325ull;
+  void word(u64 v) {
+    for (int i = 0; i < 8; ++i, v >>= 8)
+      h = (h ^ (v & 0xff)) * 0x100000001b3ull;
+  }
+  template <class T> Hash &operator<<(const T &v) {
+    if constexpr (std::integral<T> || std::is_enum_v<T>)
+      word(static_cast<u64>(v));
+    else if constexpr (std::same_as<T, float>)
+      word(std::bit_cast<u32>(v));
+    else if constexpr (std::same_as<T, double>)
+      word(std::bit_cast<u64>(v));
+    else if constexpr (std::same_as<T, std::byte>)
+      word(std::to_integer<u64>(v));
+    else if constexpr (requires { v.bytes; })
+      *this << v.bytes;
+    else if constexpr (requires {
+                         v.has_value();
+                         *v;
+                       }) {
+      if (v.has_value())
+        *this << *v;
+      else
+        word(0xdead);
+    } else
+      for (const auto &x : v)
+        *this << x;
+    return *this;
+  }
+};
+
+static u64 hash_math() {
+  namespace m = rnd::math;
+  Hash h;
+  rnd::SplitMix64 g{1};
+  for (int i = 0; i < 20000; ++i) {
+    const double u = static_cast<double>(g() >> 11) * 0x1p-53;
+    const double x = std::ldexp(1 + u, static_cast<int>(g() % 120) - 60),
+                 s = (u - 0.5) * 40;
+    h << m::log(x) << m::exp(s) << m::log1p(u - 0.5) << m::expm1(s)
+      << m::cbrt(s) << m::sin(s) << m::cos(s) << m::sin(x) << m::cos(x)
+      << m::sin(x * 1e200) << m::cos(x * 1e250);
+    const auto f = static_cast<float>(s);
+    h << m::log(f * f) << m::exp(f) << m::log1p(f * f) << m::expm1(f)
+      << m::cbrt(f) << m::sin(f) << m::cos(f);
+  }
+  return h.h;
+}
+
+static u64 hash_basic() {
+  Hash h;
+  Rng r{u64{1}};
+  for (int i = 0; i < 3000; ++i) {
+    h << r.integer(-1000, 1000) << r.below(u64{1} << 40) << r.any<u32>()
+      << r.unit() << r.unit<float>() << r.real(-3.0, 7.0) << r.real(0.f, 1e30f)
+      << r.real(-1.7e308, 1.7e308) << r.normal() << r.normal<float>(2, 3)
+      << r.exponential(3.0) << r.exponential<float>() << r.coin()
+      << r.chance(0.3) << r.one_in(7)
+      << r.duration(std::chrono::milliseconds{0}, std::chrono::seconds{9})
+             .count()
+      << r.duration(std::chrono::duration<double>{0},
+                    std::chrono::duration<double>{1})
+             .count();
+  }
+  h << r.string(100) << r.string(50, "абв") << r.hex(20) << r.bytes(33)
+    << r.uuid_v4().bytes << r.nanoid()
+    << r.ulid(std::chrono::sys_time<std::chrono::milliseconds>{})
+    << *r.password(16)
+    << r.uuid_v7(std::chrono::sys_time<std::chrono::seconds>{}).bytes;
+  for (int i = 0; i < 32; ++i)
+    h << r.uuid_v7(std::chrono::sys_time<std::chrono::seconds>{}).bytes;
+  return h.h;
+}
+
+static u64 hash_fill() {
+  Hash h;
+  Rng r{u64{2}};
+  h << r.integers(1, 100, 500) << r.reals(0.0, 1.0, 500)
+    << r.bits<200>().to_string() << r.bits<5000>().to_string();
+  std::vector<double> d(500);
+  r.fill(d, *rnd::dist::Normal::make(0, 1));
+  h << d << r.many(*rnd::dist::Exponential::make(1), 100);
+  for (double x : r.normals() | std::views::take(100))
+    h << x;
+  for (int x : r.integers(1, 6) | std::views::take(100))
+    h << x;
+  for (double x : r.reals(1.0, 2.0) | std::views::take(100))
+    h << x;
+  for (u64 x : r.distinct_indices(1000000) | std::views::take(500))
+    h << x;
+  rnd::Xoshiro256x4 x{3};
+  x.fill_unit(d);
+  h << d;
+  return h.h;
+}
+
+static u64 hash_geometry() {
+  Hash h;
+  Rng r{u64{3}};
+  for (int i = 0; i < 2000; ++i) {
+    h << r.on_circle() << r.in_disk(2.0) << r.on_sphere() << r.in_ball(3.0)
+      << r.rotation() << r.in_annulus(1.0, 2.0) << r.in_cone(0.7)
+      << r.cosine_hemisphere() << r.in_triangle<double>({0, 0}, {3, 1}, {1, 4})
+      << r.on_circle<float>() << r.in_disk<float>() << r.on_sphere<float>()
+      << r.in_ball<float>() << r.rotation<float>() << r.in_annulus<float>(1, 2)
+      << r.in_cone<float>(1) << r.cosine_hemisphere<float>()
+      << r.in_triangle<float>({0, 0}, {1, 0}, {0, 1});
+  }
+  h << r.poisson_disk(30, 20, 1);
+  const auto poly =
+      rnd::Polygon::make(std::vector<rnd::Polygon::Point>{
+                             {0, 0}, {5, 0}, {5, 1}, {1, 1}, {1, 4}, {0, 4}})
+          .value();
+  const auto mesh =
+      rnd::MeshSampler::make(
+          std::vector<rnd::MeshSampler::Point>{
+              {0, 0, 0}, {1, 0, 0}, {0, 2, 1}, {3, 3, 3}},
+          std::vector<rnd::MeshSampler::Triangle>{{0, 1, 2}, {1, 2, 3}})
+          .value();
+  for (int i = 0; i < 1000; ++i) {
+    const auto hit = mesh(r);
+    h << poly(r) << hit.position << hit.triangle;
+  }
+  return h.h;
+}
+
+static u64 hash_dist() {
+  namespace d = rnd::dist;
+  Hash h;
+  Rng r{u64{4}};
+  for (int i = 0; i < 1000; ++i) {
+    h << r.triangular(0, 1, 5) << r.geometric(0.1) << r.gamma(0.3)
+      << r.gamma(5, 2) << r.gamma(1e11) << r.beta(0.5, 0.5)
+      << r.beta(1e11, 2e11) << r.log_normal(1.0, 2.0) << r.poisson(3)
+      << r.poisson(500) << r.binomial(20, 0.3) << r.binomial(100000, 0.7)
+      << r.zipf(1000, 1.2) << r.zipf(u64{1} << 50, 0.9)
+      << r.negative_binomial(3, 0.2) << r.chi_squared(3) << r.student_t(2.5)
+      << r.hypergeometric(1000, 300, 200) << r(*d::Uniform::make(0, 1))
+      << r(*d::Normal::make()) << r(*d::Exponential::make())
+      << r(*d::Poisson::make(40)) << r(*d::Binomial::make(50, 0.5))
+      << r(*d::Gamma::make(2)) << r(*d::Weibull::make(1.5, 2))
+      << r(*d::Cauchy::make()) << r(*d::LogNormal::make())
+      << r(*d::Beta::make(2, 2)) << r(*d::Geometric::make(0.3));
+  }
+  const std::array w{1.0, 2.0, 3.0};
+  for (int i = 0; i < 200; ++i)
+    h << r.dirichlet(w) << r.multinomial(10000, w) << r.composition(100, 5)
+      << r.derangement(8);
+  const auto mv = d::MultivariateNormal::make(
+                      std::array{0.0, 1.0, 2.0},
+                      std::array{4.0, 1.0, 0.5, 1.0, 3.0, 0.2, 0.5, 0.2, 2.0})
+                      .value();
+  const auto hist = d::Empirical::histogram(std::array{0.0, 1.0, 2.0, 5.0},
+                                            std::array{1.0, 2.0, 3.0})
+                        .value();
+  const auto curve =
+      d::Empirical::curve(std::array{0.0, 1.0, 3.0}, std::array{1.0, 4.0, 0.5})
+          .value();
+  for (int i = 0; i < 1000; ++i)
+    h << mv(r) << hist(r) << curve(r)
+      << curve.quantile(rnd::halton(static_cast<u64>(i), 3));
+  return h.h;
+}
+
+static u64 hash_noise() {
+  Hash h;
+  const rnd::PerlinTable t{9};
+  for (int i = 0; i < 3000; ++i) {
+    const double x = i * 0.0731 - 100, y = i * 0.1377 - 37, z = i * 0.0191;
+    const auto fx = static_cast<float>(x), fy = static_cast<float>(y),
+               fz = static_cast<float>(z);
+    h << rnd::perlin_noise_2d(x, y, 1) << rnd::perlin_noise_2d(fx, fy, 1)
+      << rnd::simplex_noise_2d(x, y, 2) << rnd::simplex_noise_2d(fx, fy, 2)
+      << rnd::perlin_noise_3d(x, y, z, 3) << rnd::perlin_noise_3d(fx, fy, fz, 3)
+      << rnd::simplex_noise_3d(x, y, z, 4)
+      << rnd::simplex_noise_3d(fx, fy, fz, 4) << t.noise_2d(x, y)
+      << t.noise_2d(fx, fy) << t.noise_3d(x, y, z) << t.noise_3d(fx, fy, fz)
+      << rnd::value_noise_2d(x, y, 5) << rnd::value_noise_2d(fx, fy, 5)
+      << rnd::value_noise_3d(x, y, z, 5) << rnd::value_noise_3d(fx, fy, fz, 5)
+      << rnd::tileable_noise_2d(x, y, 8, 16, 6)
+      << rnd::tileable_noise_2d(fx, fy, 8, 16, 6)
+      << rnd::tileable_noise_3d(x, y, z, 8, 8, 8, 6)
+      << rnd::tileable_noise_3d(fx, fy, fz, 8, 8, 8, 6)
+      << rnd::fractal_noise_2d(x, y, u64{7})
+      << rnd::fractal_noise_2d(fx, fy, u64{7})
+      << rnd::fractal_noise_3d(x, y, z, u64{7})
+      << rnd::fractal_noise_2d(x, y, rnd::simplex_noise_2d, 7, 5, 0.6, 2.1)
+      << rnd::fractal_noise_3d(x, y, z, rnd::simplex_noise_3d, 7)
+      << rnd::warped_noise_2d(x, y, 1.5, 8) << rnd::warped_noise_2d(fx, fy)
+      << rnd::curl_noise_2d(x, y, 9) << rnd::curl_noise_2d(fx, fy, 9)
+      << rnd::ridged_noise_2d(x, y, 10) << rnd::ridged_noise_2d(fx, fy, 10);
+    const auto a = rnd::cellular_noise_2d(x, y, 11);
+    const auto b = rnd::cellular_noise_3d(fx, fy, fz, 11);
+    h << a.f1 << a.f2 << a.id << b.f1 << b.f2 << b.id;
+  }
+  std::vector<float> grid(5000);
+  (void)rnd::fill_noise_2d(grid, 100, 0.f, 0.f, 0.07f, [](float x, float y) {
+    return rnd::perlin_noise_2d(x, y, 1);
+  });
+  h << grid;
+  return h.h;
+}
+
+static u64 hash_weighted() {
+  Hash h;
+  Rng r{u64{5}};
+  const std::vector<double> w{0.1, 7, 0, 3.3, 1e-9, 2};
+  const std::vector<int> items{1, 2, 3, 4, 5, 6};
+  const auto alias = rnd::AliasTable::make(w).value();
+  const auto index = rnd::WeightedIndex::make(w).value();
+  const auto fixed = rnd::StaticAliasTable<3>::make({1, 2, 4}).value();
+  auto table =
+      rnd::WeightedTable<int>::make({{1, 2.5}, {2, 1.5}, {3, 6}}).value();
+  rnd::Reservoir<int> res{10};
+  auto markov = rnd::MarkovChain::make({
+                                           {1, 2, 3},
+                                           {3, 1, 1},
+                                           {0, 0, 0},
+                                       })
+                    .value_or(rnd::MarkovChain::make({{1, 2}, {2, 1}}).value());
+  for (int i = 0; i < 2000; ++i) {
+    h << alias(r) << index(r) << fixed(r) << **table.pick(r) << markov.next(r)
+      << r.weighted_index(w) << r.weighted_choice(items, w)
+      << r.weighted_sample(items, w, 3);
+    (void)res.add(r, i, 1.0 + i % 5);
+  }
+  h << res.items();
+  return h.h;
+}
+
+static u64 hash_disk() { // picking, shuffling, sampling
+  Hash h;
+  Rng r{u64{6}};
+  std::vector<int> v(100);
+  std::iota(v.begin(), v.end(), 0);
+  const std::list<int> l(v.begin(), v.end());
+  for (int i = 0; i < 200; ++i) {
+    std::array<int, 7> out{};
+    h << r.choice(v) << r.choice(l) << r.choice_ref(v)->get() << r.choices(v, 5)
+      << r.sample(v, 9) << r.sample(l, 9) << r.permutation(20)
+      << r.distinct(-50, 50, 8) << r.distinct(u64{0}, ones, 4);
+    (void)r.sample_into(l, out);
+    h << out;
+    r.shuffle(v);
+    h << v;
+    r.partial_shuffle(v, 10);
+    h << v;
+  }
+  return h.h;
+}
+
+static u64 hash_misc() {
+  Hash h;
+  Rng r{u64{7}};
+  auto bag = rnd::ShuffleBag<int>::make({1, 2, 3, 4, 5, 6, 7}).value();
+  auto streak = rnd::StreakChance::make(0.2).value();
+  auto pity = rnd::PityChance::make(0.01, 50, 0.05, 80).value();
+  auto backoff = rnd::Backoff::make(std::chrono::milliseconds{5},
+                                    std::chrono::milliseconds{5000})
+                     .value();
+  for (int i = 0; i < 2000; ++i) {
+    const auto n = static_cast<u64>(i);
+    h << bag.next(r) << streak.roll(r) << pity.roll(r)
+      << backoff.next(r).count() << r.dice(5, 20) << r.dice_approx(1000, 6)
+      << r.roll("4d6kh3+1") << r.roll("2d20kl1") << r.roll("10d6!")
+      << r.roll("100d8", 30) << rnd::halton(n, 2) << rnd::halton(n, 5)
+      << rnd::r2_point(n) << rnd::sobol_point(n) << rnd::sobol_point(n, 99)
+      << rnd::permuted_index(n, 5000, 3) << rnd::jump_hash(n * 1234567, 37)
+      << rnd::assign_bucket(std::to_string(i), "exp", {1.0, 1.0, 2.0});
+  }
+  const auto odds =
+      rnd::DiceExpression::parse("5d10kh3+2d6-1d4kl1")->odds().value();
+  h << odds.lowest << odds.probability << odds.mean() << odds.at_least(20);
+  return h.h;
+}
+
+template <class E> static void hash_engine(Hash &h, rnd::Rng<E> r) {
+  for (int i = 0; i < 500; ++i)
+    h << r.next_u64() << r.next_u32() << r.integer(0, 1000) << r.normal();
+  rnd::Rng<E> s = r.split();
+  for (int i = 0; i < 100; ++i)
+    h << s.next_u64();
+  r.discard(12345);
+  h << r.next_u64();
+  if constexpr (has_save<rnd::Rng<E>>)
+    h << r.save() << r.stream("x").next_u64();
+}
+
+static u64 hash_engines() {
+  Hash h;
+  hash_engine(h, rnd::Rng<rnd::SplitMix64>{u64{8}});
+  hash_engine(h, rnd::Rng<rnd::Xoshiro256StarStar>{u64{8}});
+  hash_engine(h, rnd::Rng<rnd::Pcg32>{u64{8}});
+  hash_engine(h, rnd::Rng<rnd::ChaCha8>{u64{8}});
+  hash_engine(h, rnd::Rng<rnd::Xoshiro256x4>{u64{8}});
+  hash_engine(h, rnd::Rng<rnd::Philox4x32>{u64{8}});
+  const Rng r{u64{9}};
+  h << r.jumped(3).get_state() << r.long_jumped(2).get_state();
+  return h.h;
+}
+
+static u64 hash_seeding() {
+  Hash h;
+  const auto one = [&](auto r) {
+    for (int i = 0; i < 700; ++i)
+      h << r.next_u64();
+  };
+  const u64 s = 0x123456789abcdef0ull;
+  one(rnd::Rng<std::mt19937>{s});
+  one(rnd::Rng<std::mt19937_64>{s});
+  one(rnd::Rng<std::minstd_rand>{s});
+  one(rnd::Rng<std::ranlux24>{s});
+  one(rnd::Rng<std::ranlux48>{s});
+  one(rnd::Rng<std::knuth_b>{s});
+  const auto seq = [&](auto tag) {
+    std::seed_seq q{1, 2, 3, 4};
+    one(rnd::Rng<typename decltype(tag)::type>{q});
+  };
+  seq(std::type_identity<rnd::SplitMix64>{});
+  seq(std::type_identity<rnd::Xoshiro256StarStar>{});
+  seq(std::type_identity<rnd::Pcg32>{});
+  seq(std::type_identity<rnd::ChaCha8>{});
+  seq(std::type_identity<rnd::Xoshiro256x4>{});
+  seq(std::type_identity<rnd::Philox4x32>{});
+  seq(std::type_identity<std::mt19937>{});
+  one(Rng{rnd::seed_from("level-1")});
+  h << rnd::stream_seed(s, 3) << rnd::hash_at(s, 1, -2, 3);
+  one(rnd::rng_at(s, 4, 5));
+  rnd::StreamSet set{s};
+  h << set["a"].next_u64() << set.save();
+  std::vector<u64> v(10000);
+  rnd::parallel_generate(v, s, [](Rng &r) { return r.next_u64(); });
+  h << v << rnd::simulate(10000, s, [](Rng &r) { return r.unit(); }).mean;
+  return h.h;
+}
+
+struct Group {
+  const char *name;
+  u64 (*compute)();
+  u64 expected;
+};
+static const Group kGroups[] = {
+    {"math", hash_math, 0xad9129d119654bceull},
+    {"basic", hash_basic, 0x46a1b7da4dfea7d6ull},
+    {"fill", hash_fill, 0x5743725c05d58f26ull},
+    {"geometry", hash_geometry, 0x79256b565144cc8cull},
+    {"dist", hash_dist, 0xc33b5909233ce13cull},
+    {"noise", hash_noise, 0xf0285e0d5b12abadull},
+    {"weighted", hash_weighted, 0x35c27b8a64c2143aull},
+    {"disk", hash_disk, 0x62d56a83860e033full},
+    {"misc", hash_misc, 0x7c6eb33bc48fed31ull},
+    {"engines", hash_engines, 0x8eabe5f41f224799ull},
+    {"seeding", hash_seeding, 0x56e2d17f9b6f9fbaull},
+};
+
+static bool g_print = false;
+static void test_hashes() {
+  for (const Group &g : kGroups) {
+    const u64 got = g.compute();
+    if (g_print)
+      std::printf("    {\"%s\", hash_%s, 0x%016llxull},\n", g.name, g.name,
+                  static_cast<unsigned long long>(got));
+    else {
+      if (got != g.expected)
+        std::printf("  hash %s: 0x%016llx\n", g.name,
+                    static_cast<unsigned long long>(got));
+      CHECK(got == g.expected);
+    }
+  }
+}
+
+int main(int argc, char **argv) {
+  const std::pair<std::string_view, void (*)()> sections[] = {
+      {"meta", test_meta},         {"engines", test_engines},
+      {"seeds", test_seeds},       {"math", test_math},
+      {"rng", test_rng},           {"ranges", test_ranges},
+      {"ids", test_ids},           {"tables", test_tables},
+      {"dice", test_dice},         {"noise", test_noise},
+      {"geometry", test_geometry}, {"dist", test_dist},
+      {"misc", test_misc},         {"global", test_global},
+      {"parallel", test_parallel}, {"hashes", test_hashes}};
+  std::vector<std::string_view> wanted(argv + 1, argv + argc);
+  if (std::erase(wanted, "--hashes") != 0) {
+    g_print = true;
+    wanted = {"hashes"};
+  }
+  for (auto name : wanted)
+    if (!std::ranges::contains(sections | std::views::keys, name)) {
+      std::printf("unknown section %s\n", name.data());
+      return 2;
+    }
+  for (const auto &[name, run] : sections) {
+    if (!wanted.empty() && !std::ranges::contains(wanted, name))
+      continue;
+    std::printf("[%s]\n", name.data());
+    std::fflush(stdout);
+    try {
+      run();
+    } catch (const std::exception &e) {
+      ++g_fails;
+      std::printf("  FAIL exception: %s\n", e.what());
+    }
+  }
+  std::printf("checks=%ld fails=%d\n", g_checks.load(), g_fails.load());
+  return g_fails.load() == 0 ? 0 : 1;
 }

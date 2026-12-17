@@ -2235,15 +2235,7 @@ public:
     // of headroom.
     constexpr std::uint64_t counter_seed_mask = (counter_limit >> 1) - 1;
 
-    constexpr std::uint64_t max_ms = 0xFFFF'FFFF'FFFFull; // 48 bits
-
-    const auto since_epoch = std::chrono::floor<std::chrono::milliseconds>(time)
-                                 .time_since_epoch()
-                                 .count();
-    const std::uint64_t now_ms =
-        since_epoch < 0
-            ? std::uint64_t{0}
-            : std::min(static_cast<std::uint64_t>(since_epoch), max_ms);
+    const std::uint64_t now_ms = milliseconds_of(time);
 
     // The new state is built on the side and stored once every draw has
     // succeeded: a generator that throws (SecureEngine) leaves this one
@@ -2263,10 +2255,39 @@ public:
     started_ = true;
     ms_ = next_ms;
     counter_ = next_counter;
-    const std::uint64_t c = counter_;
+    return layout(ms_, counter_, tail);
+  }
+
+  /// One UUID with no state: all 42 counter bits are random, as nothing follows
+  /// it.
+  template <std::uniform_random_bit_generator G, class Duration>
+  [[nodiscard]] static Uuid once(G &g, std::chrono::sys_time<Duration> time) {
+    const std::uint64_t counter =
+        detail::draw_u64(g) & ((std::uint64_t{1} << 42) - 1);
+    const std::uint64_t tail = detail::draw_u64(g);
+    return layout(milliseconds_of(time), counter, tail);
+  }
+
+private:
+  static constexpr std::uint64_t max_ms = 0xFFFF'FFFF'FFFFull; // 48 bits
+
+  // Times before 1970 or past the 48 bits are clamped.
+  template <class Duration>
+  [[nodiscard]] static std::uint64_t
+  milliseconds_of(std::chrono::sys_time<Duration> time) {
+    const auto since_epoch = std::chrono::floor<std::chrono::milliseconds>(time)
+                                 .time_since_epoch()
+                                 .count();
+    return since_epoch < 0
+               ? std::uint64_t{0}
+               : std::min(static_cast<std::uint64_t>(since_epoch), max_ms);
+  }
+
+  [[nodiscard]] static Uuid layout(std::uint64_t ms, std::uint64_t c,
+                                   std::uint64_t tail) {
     Uuid u;
     for (std::size_t i = 0; i < 6; ++i)
-      u.bytes[i] = static_cast<std::uint8_t>(ms_ >> (8 * (5 - i)));
+      u.bytes[i] = static_cast<std::uint8_t>(ms >> (8 * (5 - i)));
     u.bytes[6] = static_cast<std::uint8_t>(
         0x70 | ((c >> 38) & 0x0F)); // version + counter[41:38]
     u.bytes[7] = static_cast<std::uint8_t>((c >> 30) & 0xFF); // counter[37:30]
@@ -2281,7 +2302,6 @@ public:
     return u;
   }
 
-private:
   std::uint64_t ms_ = 0;
   std::uint64_t counter_ = 0;
   bool started_ = false;
@@ -3151,8 +3171,11 @@ public:
   /// or a key of 32-bit words get as many words as they ask for; others get a
   /// 64-bit seed.
   [[nodiscard]] Rng split()
-    requires(std::constructible_from<Engine, std::uint64_t> ||
-             detail::word_keyed_engine<Engine> || is_secure)
+    requires(
+        is_secure ||
+        std::constructible_from<Engine, detail::DrawnSeedSequence<Rng> &> ||
+        detail::word_keyed_engine<Engine> ||
+        std::constructible_from<Engine, std::uint64_t>)
   {
     if constexpr (is_secure) {
       return Rng(Engine::from_entropy());
@@ -3220,7 +3243,7 @@ public:
   /// from there. Fails with Error::invalid_state if the engine rejects the
   /// state.
   template <class E = Engine>
-    requires serializable_engine<E>
+    requires std::same_as<E, Engine> && serializable_engine<E>
   [[nodiscard]] constexpr std::expected<void, Error>
   set_state(const typename E::state_type &state) {
     return engine_.set_state(state);
@@ -3651,15 +3674,25 @@ public:
   [[nodiscard]] std::expected<std::ranges::range_value_t<I>, Error>
   weighted_choice(I &&items, W &&weights) {
     using V = std::ranges::range_value_t<I>;
-    const auto item_count = static_cast<std::size_t>(std::ranges::size(items));
+    const auto length = std::ranges::distance(items);
+    if (!fits_u64(length))
+      return std::unexpected{Error::out_of_range};
+    const auto item_count = static_cast<std::uint64_t>(length);
     const auto at = [&](std::size_t index) {
       return static_cast<V>(std::ranges::begin(
           items)[static_cast<std::ranges::range_difference_t<I>>(index)]);
     };
     if constexpr (std::ranges::forward_range<W>) {
       const auto summary = detail::summarize_weights(weights);
-      if (!summary)
+      if (!summary) {
+        // A size mismatch comes before a zero total, as for single-pass
+        // weights.
+        if (summary.error() == Error::zero_total_weight &&
+            static_cast<std::uint64_t>(std::ranges::distance(weights)) !=
+                item_count)
+          return std::unexpected{Error::size_mismatch};
         return std::unexpected{summary.error()};
+      }
       if (summary->count != item_count)
         return std::unexpected{Error::size_mismatch};
       return at(pick_weighted(weights, summary->total));
@@ -3714,9 +3747,13 @@ public:
   }
 
 #ifdef __cpp_lib_mdspan // libstdc++ 15 has no <mdspan>
-  /// Fills a 2D mdspan with random numbers from [lo, hi).
+  /// Fills a 2D mdspan with random numbers from [lo, hi). Values are drawn
+  /// along the contiguous dimension (columns first for layout_left, rows first
+  /// otherwise), so the same seed gives the same memory contents, not the same
+  /// value at [i, j].
   template <std::floating_point F, class Extents, class Layout, class Accessor>
-    requires(Extents::rank() == 2)
+    requires(Extents::rank() == 2 && std::same_as<F, std::remove_cv_t<F>> &&
+             std::is_assignable_v<typename Accessor::reference, F>)
   constexpr void fill(std::mdspan<F, Extents, Layout, Accessor> matrix,
                       std::type_identity_t<F> lo = 0,
                       std::type_identity_t<F> hi = 1) {
@@ -3802,30 +3839,7 @@ public:
       return std::unexpected{Error::empty_range};
     if (detail::is_multibyte(chars))
       return std::unexpected{Error::invalid_alphabet};
-    const std::uint64_t n = chars.size();
-    if (n == 1) {
-      std::ranges::fill(out, chars.front());
-      return {};
-    }
-    // A uniform number in [0, n^per_draw) has per_draw independent base-n
-    // digits.
-    std::size_t per_draw = 1;
-    std::uint64_t range = n;
-    while (range <= std::numeric_limits<std::uint64_t>::max() / n) {
-      range *= n;
-      ++per_draw;
-    }
-    // Chunked loops avoid a `i % per_draw` division for every character.
-    char *it = out.data();
-    for (std::size_t left = out.size(); left != 0;) {
-      std::uint64_t word = below(range);
-      const std::size_t chunk = std::min(left, per_draw);
-      for (std::size_t i = 0; i < chunk; ++i) {
-        *it++ = chars[static_cast<std::size_t>(word % n)];
-        word /= n;
-      }
-      left -= chunk;
-    }
+    fill_chars(out, chars);
     return {};
   }
 
@@ -3879,7 +3893,7 @@ public:
   /// `time`. For monotonic values use rnd::uuid_v7() or a UuidV7Generator.
   template <class Duration>
   [[nodiscard]] Uuid uuid_v7(std::chrono::sys_time<Duration> time) {
-    return UuidV7Generator{}(*this, time);
+    return UuidV7Generator::once(*this, time);
   }
 
   // ---- miscellaneous ----
@@ -3914,8 +3928,14 @@ public:
   template <class E>
     requires std::is_enum_v<E>
   [[nodiscard]] constexpr E contiguous_enumerator(E lo, E hi) {
-    return static_cast<E>(
-        integer(std::to_underlying(lo), std::to_underlying(hi)));
+    if constexpr (std::same_as<std::underlying_type_t<E>,
+                               bool>) // integer() rejects bool
+      return static_cast<E>(integer(static_cast<int>(std::to_underlying(lo)),
+                                    static_cast<int>(std::to_underlying(hi))) !=
+                            0);
+    else
+      return static_cast<E>(
+          integer(std::to_underlying(lo), std::to_underlying(hi)));
   }
 
   /// One of the listed enumerators; works for sparse enums:
@@ -3927,11 +3947,18 @@ public:
     return choice(values);
   }
 
-  /// A random duration from [lo, hi]; the types are unified: rng.duration(1s,
-  /// 500ms).
+  /// A random duration; the types are unified: rng.duration(1s, 500ms). Integer
+  /// reps give [lo, hi] in either order, floating-point reps give [lo, hi) as
+  /// real() does.
   template <class R1, class P1, class R2, class P2>
-  [[nodiscard]] auto duration(std::chrono::duration<R1, P1> lo,
-                              std::chrono::duration<R2, P2> hi) {
+    requires(
+        integer_type<
+            typename std::common_type_t<std::chrono::duration<R1, P1>,
+                                        std::chrono::duration<R2, P2>>::rep> ||
+        std::floating_point<typename std::common_type_t<
+            std::chrono::duration<R1, P1>, std::chrono::duration<R2, P2>>::rep>)
+  [[nodiscard]] constexpr auto duration(std::chrono::duration<R1, P1> lo,
+                                        std::chrono::duration<R2, P2> hi) {
     using D = std::common_type_t<std::chrono::duration<R1, P1>,
                                  std::chrono::duration<R2, P2>>;
     const D a = lo, b = hi;
@@ -4042,7 +4069,10 @@ public:
   [[nodiscard]] std::expected<std::vector<std::ranges::range_value_t<I>>, Error>
   weighted_sample(I &&items, W &&weights, std::size_t k) {
     using V = std::ranges::range_value_t<I>;
-    const auto item_count = static_cast<std::size_t>(std::ranges::size(items));
+    const auto length = std::ranges::distance(items);
+    if (!fits_u64(length))
+      return std::unexpected{Error::out_of_range};
+    const auto item_count = static_cast<std::uint64_t>(length);
     std::vector<double> values;
     if constexpr (std::ranges::sized_range<W>)
       values.reserve(static_cast<std::size_t>(std::ranges::size(weights)));
@@ -4122,8 +4152,11 @@ public:
     }
     if (!(acceptance >= 1e-7))
       return std::unexpected{Error::out_of_range};
+    // Byte by byte: bytes of different classes may happen to form UTF-8
+    // together.
+    std::string out(length, '\0');
     for (;;) {
-      std::string out = string(length, alphabet);
+      fill_chars(out, alphabet);
       const bool complete =
           std::ranges::all_of(classes, [&](std::string_view cls) {
             return out.find_first_of(cls) != std::string::npos;
@@ -4289,16 +4322,27 @@ public:
   // ---- more counts and shares ----
 
   /// Failures before the r-th success (r > 0 may be fractional), p in (0, 1].
-  /// Error::out_of_range also if the drawn Poisson rate exceeds 1e9.
+  /// Once r and p are accepted it cannot fail: a Poisson rate above 1e9 uses a
+  /// skew-corrected normal approximation, and the count saturates at
+  /// UINT64_MAX. Error::out_of_range also if (1 - p) / p overflows.
   [[nodiscard]] std::expected<std::uint64_t, Error>
   negative_binomial(double r, double p) {
     if (!detail::valid_shape(r) || !(p > 0.0 && p <= 1.0))
       return std::unexpected{Error::out_of_range};
     if (p == 1.0)
       return std::uint64_t{0};
-    return gamma(r, (1.0 - p) / p).and_then([this](double rate) {
-      return poisson(rate);
-    });
+    const auto rate = gamma(r, (1.0 - p) / p); // an error here draws nothing
+    if (!rate)
+      return std::unexpected{rate.error()};
+    if (*rate <= 1e9)
+      return poisson(*rate);
+    constexpr auto most = std::numeric_limits<std::uint64_t>::max();
+    if (!(*rate < 0x1p64))
+      return most;
+    const double z = normal<double>();
+    const double count = std::floor(*rate + detail::mul(std::sqrt(*rate), z) +
+                                    (detail::mul(z, z) - 1.0) / 6.0 + 0.5);
+    return count < 0x1p64 ? static_cast<std::uint64_t>(count) : most;
   }
 
   /// Chi-squared with k > 0 degrees of freedom.
@@ -4333,7 +4377,11 @@ public:
     if (!summary)
       return std::unexpected{summary.error()};
     // rest[i] = sum of values[i..]: summing from the back keeps tiny tails
-    // exact.
+    // exact. Near DBL_MAX this order can overflow where the check above did
+    // not: scale down by a power of two, which changes no ratio.
+    if (summary->total > 0x1p900)
+      for (double &v : values)
+        v = detail::mul(v, 0x1p-64);
     std::vector<double> rest(values.size() + 1, 0.0);
     for (std::size_t i = values.size(); i-- > 0;)
       rest[i] = rest[i + 1] + values[i];
@@ -4402,8 +4450,15 @@ public:
       u = F{1} - u;
       v = F{1} - v;
     }
-    return {a[0] + detail::mul(u, b[0] - a[0]) + detail::mul(v, c[0] - a[0]),
-            a[1] + detail::mul(u, b[1] - a[1]) + detail::mul(v, c[1] - a[1])};
+    const auto mix = [u, v](F pa, F pb, F pc) {
+      const F to_b = pb - pa, to_c = pc - pa;
+      if (detail::is_finite(to_b) && detail::is_finite(to_c))
+        return pa + detail::mul(u, to_b) + detail::mul(v, to_c);
+      // Opposite signs near the largest value: the edge itself overflows.
+      return detail::mul(F{1} - u - v, pa) + detail::mul(u, pb) +
+             detail::mul(v, pc);
+    };
+    return {mix(a[0], b[0], c[0]), mix(a[1], b[1], c[1])};
   }
 
   // ---- directions and rings ----
@@ -4433,8 +4488,10 @@ public:
       const F nan = std::numeric_limits<F>::quiet_NaN();
       return {nan, nan, nan};
     }
-    const F drop =
-        detail::mul(unit<F>(), F{1} - math::cos(half_angle)); // 1 - z
+    const F half =
+        math::sin(half_angle / F{2}); // 1 - cos(a) cancels for small a
+    const F drop = detail::mul(
+        unit<F>(), detail::mul(F{2}, detail::mul(half, half))); // 1 - z
     const F s = std::sqrt(std::max(F{0}, detail::mul(drop, F{2} - drop)));
     const auto [x, y] = on_circle<F>();
     return {detail::mul(s, x), detail::mul(s, y), F{1} - drop};
@@ -4768,6 +4825,35 @@ private:
           tail(mode) + tail(n - mode) - tail(k) - tail(n - k);
       if (math::log(mul(v, alpha) / (a / mul(us, us) + b)) <= bound)
         return static_cast<std::uint64_t>(k);
+    }
+  }
+
+  /// string_into() without its checks: every byte of `chars` (not empty) is one
+  /// symbol.
+  constexpr void fill_chars(std::span<char> out, std::string_view chars) {
+    const std::uint64_t n = chars.size();
+    if (n == 1) {
+      std::ranges::fill(out, chars.front());
+      return;
+    }
+    // A uniform number in [0, n^per_draw) has per_draw independent base-n
+    // digits.
+    std::size_t per_draw = 1;
+    std::uint64_t range = n;
+    while (range <= std::numeric_limits<std::uint64_t>::max() / n) {
+      range *= n;
+      ++per_draw;
+    }
+    // Chunked loops avoid a `i % per_draw` division for every character.
+    char *it = out.data();
+    for (std::size_t left = out.size(); left != 0;) {
+      std::uint64_t word = below(range);
+      const std::size_t chunk = std::min(left, per_draw);
+      for (std::size_t i = 0; i < chunk; ++i) {
+        *it++ = chars[static_cast<std::size_t>(word % n)];
+        word /= n;
+      }
+      left -= chunk;
     }
   }
 
@@ -5610,6 +5696,11 @@ enumerator(std::initializer_list<E> values) {
   return global().enumerator(values);
 }
 template <class R1, class P1, class R2, class P2>
+  requires(
+      integer_type<typename std::common_type_t<
+          std::chrono::duration<R1, P1>, std::chrono::duration<R2, P2>>::rep> ||
+      std::floating_point<typename std::common_type_t<
+          std::chrono::duration<R1, P1>, std::chrono::duration<R2, P2>>::rep>)
 [[nodiscard]] auto duration(std::chrono::duration<R1, P1> lo,
                             std::chrono::duration<R2, P2> hi) {
   return global().duration(lo, hi);
