@@ -534,14 +534,14 @@ public:
         return static_cast<V>(*std::ranges::begin(r));
       return static_cast<V>(std::ranges::begin(r)[random_offset(n)]);
     } else {
-      std::optional<V> picked;
+      std::optional<V> chosen;
       std::uint64_t seen = 0;
       for (auto &&x : r)
         if (++seen == 1 || below(seen) == 0)
-          picked.emplace(std::forward<decltype(x)>(x));
-      if (!picked)
+          chosen.emplace(std::forward<decltype(x)>(x));
+      if (!chosen)
         return std::unexpected{Error::empty_range};
-      return *std::move(picked);
+      return *std::move(chosen);
     }
   }
 
