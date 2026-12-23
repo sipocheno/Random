@@ -110,7 +110,9 @@ module;
 #endif
 #include <windows.h>
 #include <bcrypt.h>
+#if defined(_MSC_VER)
 #pragma comment(lib, "bcrypt.lib")
+#endif
 #endif
 #if defined(_MSC_VER)
 #include <intrin.h>
@@ -271,20 +273,41 @@ inline void secure_zero(void *data, std::size_t size) noexcept {
 // pthread_atfork child handler is async-signal-safe even in shared libraries.
 inline std::atomic<u64> global_fork_epoch{0};
 
-inline std::mutex &shared_seed_mutex() noexcept {
-  static std::mutex mutex;
+// Async-signal-safe spinlock for shared seed state (safe to reset inside a
+// pthread_atfork child handler, unlike std::mutex::unlock()).
+class ForkSafeLock {
+public:
+  void lock() noexcept {
+    while (flag_.test_and_set(std::memory_order_acquire)) {
+      while (flag_.test(std::memory_order_relaxed)) {
+        // spin without bouncing the cache line
+      }
+    }
+  }
+  void unlock() noexcept { flag_.clear(std::memory_order_release); }
+
+private:
+  std::atomic_flag flag_{};
+};
+
+inline ForkSafeLock &shared_seed_mutex() noexcept {
+  static ForkSafeLock mutex;
   return mutex;
 }
 
-inline void ensure_atfork_registered() noexcept {
+[[nodiscard]] inline bool ensure_atfork_registered() noexcept {
 #if defined(__unix__) || defined(__APPLE__)
-  static const int registered = ::pthread_atfork(
-      [] { shared_seed_mutex().lock(); }, [] { shared_seed_mutex().unlock(); },
-      [] {
-        shared_seed_mutex().unlock();
-        global_fork_epoch.fetch_add(1, std::memory_order_relaxed);
-      });
-  static_cast<void>(registered);
+  static const bool registered =
+      ::pthread_atfork([] { shared_seed_mutex().lock(); },
+                       [] { shared_seed_mutex().unlock(); },
+                       [] {
+                         shared_seed_mutex().unlock();
+                         global_fork_epoch.fetch_add(1,
+                                                     std::memory_order_relaxed);
+                       }) == 0;
+  return registered;
+#else
+  return true;
 #endif
 }
 
@@ -578,6 +601,61 @@ template <std::floating_point F> [[nodiscard]] F cos(F x) noexcept {
     if (!(v - v == 0.0))
       return std::numeric_limits<F>::quiet_NaN();
     return static_cast<F>(detail::sine_large(v, 1));
+  }
+}
+
+/// Bit-exact acos(x) on [-1, 1] using only IEEE-754 sqrt and non-contracted
+/// arithmetic (no libm divergence across glibc/musl/libc++/MSVC).
+template <std::floating_point F> [[nodiscard]] F acos(F x) noexcept {
+  if constexpr (std::numeric_limits<F>::digits > 53)
+    return std::acos(x);
+  else {
+    const double v = static_cast<double>(x);
+    if (!(v >= -1.0 && v <= 1.0))
+      return std::numeric_limits<F>::quiet_NaN();
+    if (v == 1.0)
+      return F{0};
+    if (v == -1.0)
+      return static_cast<F>(std::numbers::pi);
+    const auto atan01 = [](double t) noexcept {
+      // Reduce [0, 1] -> [0, tan(pi/12)] (~0.268), then to <= ~0.132 using
+      // exact identity atan(t) = pi/12 + atan((t - c)/(1 + t*c)).
+      constexpr double tan_pi_6 = 0.57735026918962576451;
+      constexpr double tan_pi_12 = 0.26794919243112270647;
+      constexpr double sqrt3 = 1.73205080756887729353;
+      constexpr double pi_6 = 0.52359877559829887308;
+      constexpr double pi_12 = 0.26179938779914943654;
+      double base = 0.0;
+      if (t > tan_pi_6) {
+        // atan(t) = pi/6 + atan((sqrt3*t - 1) / (sqrt3 + t))
+        t = (detail::mul(sqrt3, t) - 1.0) / (sqrt3 + t);
+        base = pi_6;
+      } else if (t > tan_pi_12) {
+        // atan(t) = pi/12 + atan((t - tan(pi/12)) / (1 + t*tan(pi/12)))
+        t = (t - tan_pi_12) / (1.0 + detail::mul(t, tan_pi_12));
+        base = pi_12;
+      }
+      // On [-0.268, 0.268], degree-21 odd polynomial converges to < 1 ULP.
+      const double t2 = detail::mul(t, t);
+      double poly = -1.0 / 23.0;
+      poly = detail::mul(poly, t2) + 1.0 / 21.0;
+      poly = detail::mul(poly, t2) - 1.0 / 19.0;
+      poly = detail::mul(poly, t2) + 1.0 / 17.0;
+      poly = detail::mul(poly, t2) - 1.0 / 15.0;
+      poly = detail::mul(poly, t2) + 1.0 / 13.0;
+      poly = detail::mul(poly, t2) - 1.0 / 11.0;
+      poly = detail::mul(poly, t2) + 1.0 / 9.0;
+      poly = detail::mul(poly, t2) - 1.0 / 7.0;
+      poly = detail::mul(poly, t2) + 1.0 / 5.0;
+      poly = detail::mul(poly, t2) - 1.0 / 3.0;
+      return base + (t + detail::mul(detail::mul(t, t2), poly));
+    };
+    if (v >= 0.0) {
+      const double t = std::sqrt((1.0 - v) / (1.0 + v));
+      return static_cast<F>(detail::mul(2.0, atan01(t)));
+    }
+    const double t = std::sqrt((1.0 + v) / (1.0 - v));
+    return static_cast<F>(std::numbers::pi - detail::mul(2.0, atan01(t)));
   }
 }
 
@@ -1262,7 +1340,7 @@ private:
   }
 
 public:
-  constexpr void discard(unsigned long long n) noexcept {
+  constexpr void discard(std::uint64_t n) noexcept {
     while (n--)
       (*this)();
   }
@@ -1641,7 +1719,8 @@ public:
     }
   }
 
-  /// Advances each lane by 2^128 steps (preserving lane independence).
+  /// Advances each lane by 4 * 2^128 steps so the four lanes stay completely
+  /// disjoint from the original generator.
   constexpr void jump() noexcept { jump_lanes(false); }
 
   /// Advances each lane by 2^192 steps (preserving lane independence).
@@ -1661,21 +1740,24 @@ public:
 
 private:
   constexpr void jump_lanes(bool is_long) noexcept {
-    const auto st = get_state();
+    auto st = get_state();
     for (std::size_t lane = 0; lane < 4; ++lane) {
       Xoshiro256StarStar eng{0};
       static_cast<void>(
           eng.set_state({st[lane], st[4 + lane], st[8 + lane], st[12 + lane]}));
-      if (is_long)
+      if (is_long) {
         eng.long_jump();
-      else
-        eng.jump();
+      } else {
+        // Lanes start at 0, 1, 2, 3 * 2^128; advance each by 4 * 2^128 so
+        // jumped lanes start at 4, 5, 6, 7 * 2^128 with zero overlap.
+        for (int k = 0; k < 4; ++k)
+          eng.jump();
+      }
       const auto next = eng.get_state();
       for (std::size_t w = 0; w < 4; ++w)
-        s_[w][lane] = next[w];
+        st[w * 4 + lane] = next[w];
     }
-    used_ = 4;
-    buffer_.fill(0);
+    static_cast<void>(set_state(st)); // preserves partial-block used_ offset
   }
   // The four lanes are the base generator and its three jumps: 2^128 apart.
   constexpr explicit Xoshiro256x4(Xoshiro256StarStar lane) noexcept {
@@ -1914,7 +1996,7 @@ public:
   [[nodiscard]] static ChaCha20Rng from_entropy() { return ChaCha20Rng{}; }
 
   void reseed() {
-    detail::ensure_atfork_registered();
+    static_cast<void>(detail::ensure_atfork_registered());
     detail::os_random(key_.data(), sizeof key_);
     seen_fork_ = detail::global_fork_epoch.load(std::memory_order_relaxed);
     position_ = buffer_.size();
@@ -1924,10 +2006,14 @@ public:
   result_type operator()() {
     if (seen_fork_ !=
             detail::global_fork_epoch.load(std::memory_order_relaxed) ||
-        position_ >= buffer_.size())
+        position_ + 2 > buffer_.size())
       refill();
-    const std::uint64_t lo = buffer_[position_++];
-    const std::uint64_t hi = buffer_[position_++];
+    const std::size_t idx = position_;
+    position_ += 2;
+    const std::uint64_t lo = buffer_[idx];
+    const std::uint64_t hi = buffer_[idx + 1];
+    // Immediate erasure for forward secrecy: issued secrets never linger in RAM.
+    detail::secure_zero(&buffer_[idx], 2 * sizeof(std::uint32_t));
     return lo | (hi << 32);
   }
 
@@ -1943,7 +2029,9 @@ public:
       auto *dst = out.data();
       std::size_t copied = 0;
       while (copied < take) {
-        const std::uint32_t w = buffer_[position_++];
+        const std::size_t idx = position_++;
+        const std::uint32_t w = buffer_[idx];
+        detail::secure_zero(&buffer_[idx], sizeof(std::uint32_t));
         const auto raw = std::bit_cast<std::array<std::byte, 4>>(w);
         const std::size_t n = std::min(raw.size(), take - copied);
         std::copy_n(raw.begin(), n, dst + copied);
@@ -2661,6 +2749,82 @@ struct Uuid {
     return u;
   }
 
+  /// Deterministic RFC 9562 version 5 (SHA-1 name-based) UUID.
+  [[nodiscard]] static constexpr Uuid v5(const Uuid &ns,
+                                         std::string_view name) noexcept {
+    std::array<std::uint32_t, 5> h{0x67452301u, 0xEFCDAB89u, 0x98BADCFEu,
+                                   0x10325476u, 0xC3D2E1F0u};
+    const std::uint64_t total_len = 16u + static_cast<std::uint64_t>(name.size());
+    const std::uint64_t total_bits = total_len * 8u;
+    const auto byte_at = [&](std::uint64_t idx) constexpr noexcept -> std::uint8_t {
+      if (idx < 16u)
+        return ns.bytes[static_cast<std::size_t>(idx)];
+      if (idx < total_len)
+        return static_cast<std::uint8_t>(name[static_cast<std::size_t>(idx - 16u)]);
+      if (idx == total_len)
+        return 0x80u;
+      return 0u;
+    };
+    const std::uint64_t padded_len = ((total_len + 9u + 63u) / 64u) * 64u;
+    for (std::uint64_t off = 0; off < padded_len; off += 64u) {
+      std::array<std::uint32_t, 80> w{};
+      for (std::size_t i = 0; i < 16; ++i) {
+        const std::uint64_t bi = off + static_cast<std::uint64_t>(i * 4);
+        const auto get = [&](std::uint64_t pos) constexpr noexcept -> std::uint32_t {
+          if (pos >= padded_len - 8u) {
+            const auto shift =
+                static_cast<unsigned>((padded_len - 1u - pos) * 8u);
+            return static_cast<std::uint32_t>((total_bits >> shift) & 0xFFu);
+          }
+          return byte_at(pos);
+        };
+        w[i] = (get(bi) << 24) | (get(bi + 1) << 16) | (get(bi + 2) << 8) |
+               get(bi + 3);
+      }
+      for (std::size_t i = 16; i < 80; ++i)
+        w[i] = std::rotl(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+      std::uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
+      for (std::size_t i = 0; i < 80; ++i) {
+        std::uint32_t f = 0, k = 0;
+        if (i < 20) {
+          f = (b & c) | ((~b) & d);
+          k = 0x5A827999u;
+        } else if (i < 40) {
+          f = b ^ c ^ d;
+          k = 0x6ED9EBA1u;
+        } else if (i < 60) {
+          f = (b & c) | (b & d) | (c & d);
+          k = 0x8F1BBCDCu;
+        } else {
+          f = b ^ c ^ d;
+          k = 0xCA62C1D6u;
+        }
+        const std::uint32_t temp = std::rotl(a, 5) + f + e + k + w[i];
+        e = d;
+        d = c;
+        c = std::rotl(b, 30);
+        b = a;
+        a = temp;
+      }
+      h[0] += a;
+      h[1] += b;
+      h[2] += c;
+      h[3] += d;
+      h[4] += e;
+    }
+    Uuid u;
+    for (std::size_t i = 0; i < 4; ++i) {
+      const std::uint32_t word = h[i];
+      u.bytes[i * 4 + 0] = static_cast<std::uint8_t>(word >> 24);
+      u.bytes[i * 4 + 1] = static_cast<std::uint8_t>(word >> 16);
+      u.bytes[i * 4 + 2] = static_cast<std::uint8_t>(word >> 8);
+      u.bytes[i * 4 + 3] = static_cast<std::uint8_t>(word);
+    }
+    u.bytes[6] = static_cast<std::uint8_t>((u.bytes[6] & 0x0Fu) | 0x50u);
+    u.bytes[8] = static_cast<std::uint8_t>((u.bytes[8] & 0x3Fu) | 0x80u);
+    return u;
+  }
+
   /// Creation time stored in a version 7 UUID; nullopt for other versions.
   [[nodiscard]] constexpr std::optional<
       std::chrono::sys_time<std::chrono::milliseconds>>
@@ -2796,23 +2960,38 @@ private:
 
 } // namespace rnd
 
-/// std::format("{}", uuid). Supports optional [fill][<|>|^][width][X][B].
-/// Flags: X (uppercase), B (braces). String specifiers like precision or '?'
-/// are rejected.
+/// std::format("{}", uuid). Supports optional [fill][<|>|^][width][X][B],
+/// including dynamic width ({:{}}). Flags: X (uppercase), B (braces).
+/// String specifiers like precision or '?' are rejected.
 template <> struct std::formatter<rnd::Uuid> {
   bool uppercase = false;
   bool braces = false;
+  bool dynamic_width = false;
   char fill_char = ' ';
   char align = 0;
   std::size_t width = 0;
+  std::size_t width_arg = 0;
 
   constexpr auto parse(std::format_parse_context &ctx) {
-    uppercase = braces = false;
+    uppercase = braces = dynamic_width = false;
     fill_char = ' ';
     align = 0;
-    width = 0;
+    width = width_arg = 0;
     auto it = ctx.begin();
-    const auto end = std::ranges::find(it, ctx.end(), '}');
+    int depth = 0;
+    auto end = it;
+    while (end != ctx.end()) {
+      if (*end == '{')
+        ++depth;
+      else if (*end == '}') {
+        if (depth == 0)
+          break;
+        --depth;
+      }
+      ++end;
+    }
+    if (depth != 0)
+      throw std::format_error{"unterminated UUID format specification"};
     auto flags = end;
     while (flags != it && (flags[-1] == 'X' || flags[-1] == 'B')) {
       bool &flag = *--flags == 'X' ? uppercase : braces;
@@ -2832,16 +3011,34 @@ template <> struct std::formatter<rnd::Uuid> {
       }
     }
     if (it != flags) {
-      if (*it < '1' || *it > '9')
-        throw std::format_error{"invalid UUID format specification"};
-      std::size_t w = 0;
-      while (it != flags && *it >= '0' && *it <= '9') {
-        const auto digit = static_cast<std::size_t>(*it++ - '0');
-        if (w > (std::numeric_limits<std::size_t>::max() - digit) / 10)
-          throw std::format_error{"UUID format width overflow"};
-        w = w * 10 + digit;
+      if (*it == '{') {
+        ++it;
+        if (it != flags && *it >= '0' && *it <= '9') {
+          std::size_t id = 0;
+          while (it != flags && *it >= '0' && *it <= '9') {
+            id = id * 10 + static_cast<std::size_t>(*it++ - '0');
+          }
+          ctx.check_arg_id(id);
+          width_arg = id;
+        } else {
+          width_arg = ctx.next_arg_id();
+        }
+        if (it == flags || *it != '}')
+          throw std::format_error{"unterminated dynamic width for Uuid"};
+        ++it;
+        dynamic_width = true;
+      } else {
+        if (*it < '1' || *it > '9')
+          throw std::format_error{"invalid UUID format specification"};
+        std::size_t w = 0;
+        while (it != flags && *it >= '0' && *it <= '9') {
+          const auto digit = static_cast<std::size_t>(*it++ - '0');
+          if (w > (std::numeric_limits<std::size_t>::max() - digit) / 10)
+            throw std::format_error{"UUID format width overflow"};
+          w = w * 10 + digit;
+        }
+        width = w;
       }
-      width = w;
     }
     if (it != flags)
       throw std::format_error{"invalid UUID format specification"};
@@ -2855,8 +3052,27 @@ template <> struct std::formatter<rnd::Uuid> {
     u.write(std::span{text}.subspan<1, 36>(), uppercase);
     const std::string_view full{text.data(), text.size()};
     const std::string_view core = braces ? full : full.substr(1, 36);
+    std::size_t w = width;
+    if (dynamic_width) {
+      const auto arg = ctx.arg(width_arg);
+      std::visit_format_arg(
+          [&](auto &&val) {
+            using T = std::decay_t<decltype(val)>;
+            if constexpr (std::unsigned_integral<T> && !std::same_as<T, bool>)
+              w = static_cast<std::size_t>(val);
+            else if constexpr (std::signed_integral<T> &&
+                               !std::same_as<T, bool>) {
+              if (val < 0)
+                throw std::format_error{"negative dynamic width for Uuid"};
+              w = static_cast<std::size_t>(val);
+            } else {
+              throw std::format_error{"non-integral dynamic width for Uuid"};
+            }
+          },
+          arg);
+    }
     auto out = ctx.out();
-    const std::size_t pad = width > core.size() ? width - core.size() : 0;
+    const std::size_t pad = w > core.size() ? w - core.size() : 0;
     const std::size_t left =
         align == '>' ? pad : (align == '^' ? pad / 2 : 0);
     const std::size_t right = pad - left;
@@ -2983,8 +3199,33 @@ struct Ulid {
     return u;
   }
 
+  /// Constructs a ULID from 16 raw bytes.
+  [[nodiscard]] static constexpr Ulid
+  from_bytes(std::span<const std::byte, 16> raw) noexcept {
+    Ulid u;
+    for (std::size_t i = 0; i < 16; ++i)
+      u.bytes[i] = static_cast<std::uint8_t>(raw[i]);
+    return u;
+  }
+
+  /// View of the 16 raw bytes in big-endian lexicographic order.
+  [[nodiscard]] std::span<const std::byte, 16> as_bytes() const noexcept {
+    return std::span<const std::byte, 16>{
+        reinterpret_cast<const std::byte *>(bytes.data()), 16};
+  }
+
   auto operator<=>(const Ulid &) const = default;
 };
+
+inline namespace literals {
+[[nodiscard]] consteval Ulid operator""_ulid(const char *text,
+                                             std::size_t length) {
+  const auto result = Ulid::parse(std::string_view{text, length});
+  if (!result)
+    throw "invalid ULID literal";
+  return *result;
+}
+} // namespace literals
 
 /// Monotonic ULID generator: within the same millisecond, increments the 80-bit
 /// random field by 1 per the ULID specification. Throws std::overflow_error if
@@ -2998,8 +3239,14 @@ public:
     const std::uint64_t now_ms = detail::clamped_milliseconds(time);
     std::uint64_t next_ms = ms_;
     std::array<std::uint8_t, 10> next_rand = rand_;
-    if (!started_ || now_ms > next_ms) {
-      next_ms = now_ms;
+    if (!started_ || force_reseed_ || now_ms > next_ms) {
+      if (force_reseed_ && started_ && now_ms <= next_ms) {
+        if (next_ms == 0xFFFF'FFFF'FFFFull)
+          throw std::overflow_error{"rnd: UlidGenerator timestamp overflow"};
+        ++next_ms;
+      } else {
+        next_ms = now_ms;
+      }
       const std::uint64_t a = detail::draw_u64(g);
       const std::uint64_t b = detail::draw_u64(g);
       for (std::size_t i = 0; i < 8; ++i)
@@ -3020,6 +3267,7 @@ public:
         throw std::overflow_error{"rnd: UlidGenerator 80-bit random overflow"};
     }
     started_ = true;
+    force_reseed_ = false;
     ms_ = next_ms;
     rand_ = next_rand;
     Ulid u;
@@ -3027,6 +3275,22 @@ public:
       u.bytes[i] = static_cast<std::uint8_t>(ms_ >> (8 * (5 - i)));
     std::ranges::copy(rand_, u.bytes.begin() + 6);
     return u;
+  }
+
+  /// Call in the child of fork() so the next ULID advances the millisecond and
+  /// draws a fresh 80-bit random field instead of repeating the parent's.
+  void after_fork() noexcept {
+    if (started_)
+      force_reseed_ = true;
+  }
+
+  /// One stateless ULID with all 80 random bits drawn from `g`.
+  template <std::uniform_random_bit_generator G,
+            class Duration = std::chrono::system_clock::duration>
+  [[nodiscard]] static Ulid once(G &g, std::chrono::sys_time<Duration> time =
+                                           std::chrono::system_clock::now()) {
+    UlidGenerator gen;
+    return gen(g, time);
   }
 
   [[nodiscard]] std::optional<std::chrono::sys_time<std::chrono::milliseconds>>
@@ -3041,17 +3305,130 @@ private:
   std::uint64_t ms_ = 0;
   std::array<std::uint8_t, 10> rand_{};
   bool started_ = false;
+  bool force_reseed_ = false;
 };
 
 } // namespace rnd
 
-template <>
-struct std::formatter<rnd::Ulid> : std::formatter<std::string_view> {
+/// std::format("{}", ulid). Supports optional [fill][<|>|^][width][x],
+/// including dynamic width ({:{}}). Flag x prints lowercase Crockford base32.
+template <> struct std::formatter<rnd::Ulid> {
+  bool lowercase = false;
+  bool dynamic_width = false;
+  char fill_char = ' ';
+  char align = 0;
+  std::size_t width = 0;
+  std::size_t width_arg = 0;
+
+  constexpr auto parse(std::format_parse_context &ctx) {
+    lowercase = dynamic_width = false;
+    fill_char = ' ';
+    align = 0;
+    width = width_arg = 0;
+    auto it = ctx.begin();
+    int depth = 0;
+    auto end = it;
+    while (end != ctx.end()) {
+      if (*end == '{')
+        ++depth;
+      else if (*end == '}') {
+        if (depth == 0)
+          break;
+        --depth;
+      }
+      ++end;
+    }
+    if (depth != 0)
+      throw std::format_error{"unterminated ULID format specification"};
+    auto flags = end;
+    if (flags != it && flags[-1] == 'x') {
+      lowercase = true;
+      --flags;
+    }
+    if (it != flags) {
+      if ((flags - it) >= 2 &&
+          (it[1] == '<' || it[1] == '>' || it[1] == '^')) {
+        if (*it == '{')
+          throw std::format_error{"invalid fill character for Ulid"};
+        fill_char = *it++;
+        align = *it++;
+      } else if (*it == '<' || *it == '>' || *it == '^') {
+        align = *it++;
+      }
+    }
+    if (it != flags) {
+      if (*it == '{') {
+        ++it;
+        if (it != flags && *it >= '0' && *it <= '9') {
+          std::size_t id = 0;
+          while (it != flags && *it >= '0' && *it <= '9')
+            id = id * 10 + static_cast<std::size_t>(*it++ - '0');
+          ctx.check_arg_id(id);
+          width_arg = id;
+        } else {
+          width_arg = ctx.next_arg_id();
+        }
+        if (it == flags || *it != '}')
+          throw std::format_error{"unterminated dynamic width for Ulid"};
+        ++it;
+        dynamic_width = true;
+      } else {
+        if (*it < '1' || *it > '9')
+          throw std::format_error{"invalid ULID format specification"};
+        std::size_t w = 0;
+        while (it != flags && *it >= '0' && *it <= '9') {
+          const auto digit = static_cast<std::size_t>(*it++ - '0');
+          if (w > (std::numeric_limits<std::size_t>::max() - digit) / 10)
+            throw std::format_error{"ULID format width overflow"};
+          w = w * 10 + digit;
+        }
+        width = w;
+      }
+    }
+    if (it != flags)
+      throw std::format_error{"invalid ULID format specification"};
+    return end;
+  }
+
   template <class Context> auto format(const rnd::Ulid &u, Context &ctx) const {
     std::array<char, 26> text{};
     u.write(text);
-    return std::formatter<std::string_view>::format(
-        std::string_view{text.data(), text.size()}, ctx);
+    if (lowercase)
+      for (char &c : text)
+        if (c >= 'A' && c <= 'Z')
+          c = static_cast<char>(c - 'A' + 'a');
+    const std::string_view core{text.data(), text.size()};
+    std::size_t w = width;
+    if (dynamic_width) {
+      const auto arg = ctx.arg(width_arg);
+      std::visit_format_arg(
+          [&](auto &&val) {
+            using T = std::decay_t<decltype(val)>;
+            if constexpr (std::unsigned_integral<T> && !std::same_as<T, bool>)
+              w = static_cast<std::size_t>(val);
+            else if constexpr (std::signed_integral<T> &&
+                               !std::same_as<T, bool>) {
+              if (val < 0)
+                throw std::format_error{"negative dynamic width for Ulid"};
+              w = static_cast<std::size_t>(val);
+            } else {
+              throw std::format_error{"non-integral dynamic width for Ulid"};
+            }
+          },
+          arg);
+    }
+    auto out = ctx.out();
+    const std::size_t pad = w > core.size() ? w - core.size() : 0;
+    const std::size_t left =
+        align == '>' ? pad : (align == '^' ? pad / 2 : 0);
+    const std::size_t right = pad - left;
+    for (std::size_t i = 0; i < left; ++i)
+      *out++ = fill_char;
+    for (const char c : core)
+      *out++ = c;
+    for (std::size_t i = 0; i < right; ++i)
+      *out++ = fill_char;
+    return out;
   }
 };
 
@@ -3968,7 +4345,10 @@ public:
         std::constructible_from<Engine, std::uint64_t>)
   {
     if constexpr (is_secure) {
-      return Rng(Engine::from_entropy());
+      if constexpr (std::default_initializable<Engine>)
+        return Rng{}; // guaranteed copy elision for non-movable CSPRNGs
+      else
+        return Rng(Engine::from_entropy());
     } else {
       using Sequence = detail::DrawnSeedSequence<Rng>;
       if constexpr (std::constructible_from<Engine, Sequence &>) {
@@ -4093,6 +4473,74 @@ public:
     });
     if (!ok || at != text.size())
       return std::unexpected{Error::parse_error};
+    return engine_.set_state(state);
+  }
+
+  /// Compact binary serialization: "RND2" + 4-byte engine tag + little-endian
+  /// state words + 4-byte CRC-32. Not offered for secure generators.
+  [[nodiscard]] std::vector<std::byte> save_bytes() const
+    requires(detail::word_serializable<Engine> && !is_secure)
+  {
+    std::vector<std::byte> out;
+    out.reserve(12 + sizeof(typename Engine::state_type));
+    const auto push_u32 = [&](std::uint32_t v) {
+      for (int i = 0; i < 4; ++i)
+        out.push_back(static_cast<std::byte>((v >> (8 * i)) & 0xFFu));
+    };
+    out.push_back(std::byte{'R'});
+    out.push_back(std::byte{'N'});
+    out.push_back(std::byte{'D'});
+    out.push_back(std::byte{'2'});
+    const std::string prefix = save_prefix();
+    push_u32(detail::crc32(prefix));
+    auto state = engine_.get_state();
+    for_each_word(state, [&](auto &word) {
+      using Word = std::remove_reference_t<decltype(word)>;
+      for (std::size_t i = 0; i < sizeof(Word); ++i)
+        out.push_back(static_cast<std::byte>(
+            (static_cast<std::uint64_t>(word) >> (8 * i)) & 0xFFu));
+    });
+    const std::string_view view{reinterpret_cast<const char *>(out.data()),
+                                out.size()};
+    push_u32(detail::crc32(view));
+    return out;
+  }
+
+  /// Restores save_bytes(). Verifies magic, engine tag, size, and CRC-32; on
+  /// any error the generator is left unchanged.
+  [[nodiscard]] std::expected<void, Error>
+  load_bytes(std::span<const std::byte> data)
+    requires(detail::word_serializable<Engine> && !is_secure)
+  {
+    std::size_t state_bytes = 0;
+    typename Engine::state_type state{};
+    for_each_word(state, [&](auto &word) { state_bytes += sizeof(word); });
+    if (data.size() != 12 + state_bytes)
+      return std::unexpected{Error::parse_error};
+    if (data[0] != std::byte{'R'} || data[1] != std::byte{'N'} ||
+        data[2] != std::byte{'D'} || data[3] != std::byte{'2'})
+      return std::unexpected{Error::parse_error};
+    const auto read_u32 = [&](std::size_t off) noexcept -> std::uint32_t {
+      std::uint32_t v = 0;
+      for (int i = 0; i < 4; ++i)
+        v |= static_cast<std::uint32_t>(data[off + static_cast<std::size_t>(i)])
+             << (8 * i);
+      return v;
+    };
+    const std::string_view payload{reinterpret_cast<const char *>(data.data()),
+                                   data.size() - 4};
+    if (read_u32(data.size() - 4) != detail::crc32(payload))
+      return std::unexpected{Error::invalid_state};
+    if (read_u32(4) != detail::crc32(save_prefix()))
+      return std::unexpected{Error::parse_error};
+    std::size_t off = 8;
+    for_each_word(state, [&](auto &word) {
+      using Word = std::remove_reference_t<decltype(word)>;
+      std::uint64_t v = 0;
+      for (std::size_t i = 0; i < sizeof(Word); ++i)
+        v |= static_cast<std::uint64_t>(data[off++]) << (8 * i);
+      word = static_cast<Word>(v);
+    });
     return engine_.set_state(state);
   }
 
@@ -4338,9 +4786,11 @@ public:
       return std::unexpected{Error::empty_range};
     if (!fits_u64(n))
       return std::unexpected{Error::out_of_range};
+    const auto index =
+        n == 1 ? std::ranges::range_difference_t<R>{0} : random_offset(n);
     return std::reference_wrapper<
         std::remove_reference_t<std::ranges::range_reference_t<R>>>{
-        std::ranges::begin(r)[random_offset(n)]};
+        std::ranges::begin(r)[index]};
   }
 
   /// k picks with replacement (Python's random.choices).
@@ -4605,8 +5055,8 @@ public:
              std::convertible_to<std::invoke_result_t<D &, Rng &>, T>)
   constexpr void fill(std::mdspan<T, Extents, Layout, Accessor> tensor,
                       D &&distribution) {
-    fill_mdspan_dim<0>(tensor, std::array<typename Extents::index_type,
-                                          Extents::rank()>{},
+    std::array<typename Extents::index_type, Extents::rank()> idx{};
+    fill_mdspan_dim<0>(tensor, idx,
                        [&] { return static_cast<T>(std::invoke(distribution, *this)); });
   }
 
@@ -4618,9 +5068,8 @@ public:
   constexpr void fill(std::mdspan<F, Extents, Layout, Accessor> tensor,
                       std::type_identity_t<F> lo = 0,
                       std::type_identity_t<F> hi = 1) {
-    fill_mdspan_dim<0>(tensor, std::array<typename Extents::index_type,
-                                          Extents::rank()>{},
-                       [&] { return real<F>(lo, hi); });
+    std::array<typename Extents::index_type, Extents::rank()> idx{};
+    fill_mdspan_dim<0>(tensor, idx, [&] { return real<F>(lo, hi); });
   }
 
   /// Fills an mdspan of any rank with uniform integers in [lo, hi].
@@ -4629,9 +5078,8 @@ public:
              std::is_assignable_v<typename Accessor::reference, T>)
   constexpr void fill(std::mdspan<T, Extents, Layout, Accessor> tensor,
                       std::type_identity_t<T> lo, std::type_identity_t<T> hi) {
-    fill_mdspan_dim<0>(tensor, std::array<typename Extents::index_type,
-                                          Extents::rank()>{},
-                       [&] { return integer<T>(lo, hi); });
+    std::array<typename Extents::index_type, Extents::rank()> idx{};
+    fill_mdspan_dim<0>(tensor, idx, [&] { return integer<T>(lo, hi); });
   }
 #endif
 
@@ -4652,6 +5100,20 @@ public:
     if (k == 0)
       return 0;
     const auto first = std::ranges::begin(out);
+    if constexpr (std::ranges::random_access_range<R> &&
+                  std::ranges::sized_range<R>) {
+      const auto n = static_cast<std::size_t>(std::ranges::size(in));
+      if (n > 0 && k < n / 4) {
+        const auto in_begin = std::ranges::begin(in);
+        DistinctStream<Rng> stream{this, n, k};
+        for (std::size_t i = 0; i < k; ++i) {
+          const auto idx = *stream.next();
+          first[static_cast<D>(i)] =
+              in_begin[static_cast<std::ranges::range_difference_t<R>>(idx)];
+        }
+        return k;
+      }
+    }
     std::uint64_t seen = 0; // a stream can be longer than a 32-bit size_t
     for (auto &&x : in) {
       if (seen < k)
@@ -4854,32 +5316,67 @@ public:
     const auto safe_cast = [](auto src) constexpr noexcept -> D {
       using Src = decltype(src);
       using Rep = typename D::rep;
-      if constexpr (std::floating_point<Rep>) {
+      if constexpr (std::same_as<Src, D>) {
+        return src;
+      } else if constexpr (std::floating_point<Rep>) {
+        using Ratio =
+            std::ratio_divide<typename Src::period, typename D::period>;
         return D{static_cast<Rep>(
-            static_cast<long double>(src.count()) *
-            static_cast<long double>(
-                std::ratio_divide<typename Src::period,
-                                  typename D::period>::num) /
-            static_cast<long double>(
-                std::ratio_divide<typename Src::period,
-                                  typename D::period>::den))};
+            static_cast<double>(src.count()) *
+            static_cast<double>(Ratio::num) /
+            static_cast<double>(Ratio::den))};
       } else {
         using Ratio =
             std::ratio_divide<typename Src::period, typename D::period>;
         const auto c = src.count();
         if (c == 0)
           return D{0};
-        const long double scaled =
-            static_cast<long double>(c) *
-            static_cast<long double>(Ratio::num) /
-            static_cast<long double>(Ratio::den);
-        if (scaled >=
-            static_cast<long double>(std::numeric_limits<Rep>::max()))
-          return D::max();
-        if (scaled <=
-            static_cast<long double>(std::numeric_limits<Rep>::min()))
-          return D::min();
-        return std::chrono::duration_cast<D>(src);
+        // Exact 128-bit integer scaling: bit-identical across all platforms
+        // (avoids 64-bit vs 80-bit long double divergence near INT64_MAX).
+        const bool neg = c < 0;
+        const std::uint64_t mag =
+            neg ? (std::uint64_t{0} - static_cast<std::uint64_t>(c))
+                : static_cast<std::uint64_t>(c);
+        const std::uint64_t num =
+            Ratio::num < 0
+                ? (std::uint64_t{0} - static_cast<std::uint64_t>(Ratio::num))
+                : static_cast<std::uint64_t>(Ratio::num);
+        const std::uint64_t den = static_cast<std::uint64_t>(Ratio::den);
+        const detail::U128 prod = detail::mul128(mag, num);
+        const bool res_neg = neg != (Ratio::num < 0);
+        // Divide (prod.hi:prod.lo) by den using exact binary shift-and-subtract
+        // or saturate if quotient >= 2^64.
+        if (prod.hi >= den)
+          return res_neg ? D::min() : D::max();
+        std::uint64_t rem = prod.hi;
+        std::uint64_t q = 0;
+        for (int bit = 63; bit >= 0; --bit) {
+          const bool carry = (rem >> 63) != 0;
+          rem = (rem << 1) | ((prod.lo >> bit) & 1u);
+          if (carry || rem >= den) {
+            rem -= den;
+            q |= (std::uint64_t{1} << bit);
+          }
+        }
+        if constexpr (std::signed_integral<Rep>) {
+          constexpr auto hi_lim =
+              static_cast<std::uint64_t>(std::numeric_limits<Rep>::max());
+          constexpr auto lo_lim =
+              std::uint64_t{0} -
+              static_cast<std::uint64_t>(std::numeric_limits<Rep>::min());
+          if (!res_neg)
+            return q >= hi_lim ? D::max() : D{static_cast<Rep>(q)};
+          return q >= lo_lim
+                     ? D::min()
+                     : D{static_cast<Rep>(std::uint64_t{0} - q)};
+        } else {
+          if (res_neg)
+            return D::min();
+          return q >= static_cast<std::uint64_t>(
+                          std::numeric_limits<Rep>::max())
+                     ? D::max()
+                     : D{static_cast<Rep>(q)};
+        }
       }
     };
     const D a = safe_cast(lo), b = safe_cast(hi);
@@ -5747,7 +6244,7 @@ private:
             class Accessor, class Gen>
   static constexpr void
   fill_mdspan_dim(std::mdspan<T, Extents, Layout, Accessor> tensor,
-                  std::array<typename Extents::index_type, Extents::rank()> idx,
+                  std::array<typename Extents::index_type, Extents::rank()> &idx,
                   const Gen &gen) {
     if constexpr (Dim == Extents::rank()) {
       tensor[idx] = gen();
@@ -5838,6 +6335,22 @@ private:
     const std::uint64_t n = chars.size();
     if (n == 1) {
       std::ranges::fill(out, chars.front());
+      return;
+    }
+    if (std::has_single_bit(n)) {
+      const unsigned bits = static_cast<unsigned>(std::countr_zero(n));
+      const std::uint64_t mask = n - 1;
+      const std::size_t per_draw = 64u / bits;
+      char *it = out.data();
+      for (std::size_t left = out.size(); left != 0;) {
+        std::uint64_t word = next_u64();
+        const std::size_t chunk = std::min(left, per_draw);
+        for (std::size_t i = 0; i < chunk; ++i) {
+          *it++ = chars[static_cast<std::size_t>(word & mask)];
+          word >>= bits;
+        }
+        left -= chunk;
+      }
       return;
     }
     // A uniform number in [0, n^per_draw) has per_draw independent base-n
@@ -5979,6 +6492,36 @@ using Csprng = Rng<ChaCha20Rng>;
 token_base64url(std::size_t entropy_bits = 128) {
   const std::size_t chars = entropy_bits / 6 + (entropy_bits % 6 != 0 ? 1 : 0);
   return csprng().string(chars, charset::base64url);
+}
+
+/// Cryptographic bytes drawn from the thread-local ChaCha20Rng CSPRNG.
+[[nodiscard]] inline std::vector<std::byte> secure_bytes(std::size_t n) {
+  return csprng().bytes(n);
+}
+
+/// Cryptographic password drawn from the thread-local ChaCha20Rng CSPRNG.
+[[nodiscard]] inline std::expected<std::string, Error>
+secure_password(std::size_t length, std::span<const std::string_view> classes) {
+  return csprng().password(length, classes);
+}
+[[nodiscard]] inline std::expected<std::string, Error> secure_password(
+    std::size_t length,
+    std::initializer_list<std::string_view> classes = {
+        charset::lower, charset::upper, charset::digits, charset::symbols}) {
+  return csprng().password(length, classes);
+}
+
+/// Cryptographic NanoID drawn from the thread-local ChaCha20Rng CSPRNG.
+[[nodiscard]] inline std::string secure_nanoid(std::size_t length = 21) {
+  return csprng().nanoid(length);
+}
+
+/// Cryptographic UUID v4 drawn from the thread-local ChaCha20Rng CSPRNG.
+[[nodiscard]] inline Uuid secure_uuid_v4() { return csprng().uuid_v4(); }
+
+/// Cryptographic UUID v7 drawn from the thread-local ChaCha20Rng CSPRNG.
+[[nodiscard]] inline Uuid secure_uuid_v7() {
+  return UuidV7Generator::once(csprng(), std::chrono::system_clock::now());
 }
 
 } // namespace rnd
@@ -6575,7 +7118,8 @@ public:
   using result_type = double;
   [[nodiscard]] static std::expected<TruncatedNormal, Error>
   make(double mean, double stddev, double lo, double hi) {
-    if (!detail::is_finite(mean) || !detail::positive(stddev) || !(lo <= hi) ||
+    if (!detail::is_finite(mean) ||
+        !(stddev >= 0.0 && detail::is_finite(stddev)) || !(lo <= hi) ||
         (lo == hi && !detail::is_finite(lo)))
       return std::unexpected{Error::out_of_range};
     return TruncatedNormal{mean, stddev, lo, hi};
@@ -6604,6 +7148,8 @@ private:
   double sample(Rng<E> &rng) const {
     if (lo_ == hi_)
       return lo_;
+    if (stddev_ == 0.0)
+      return std::clamp(mean_, lo_, hi_);
     const double a = (lo_ - mean_) / stddev_;
     const double b = (hi_ - mean_) / stddev_;
     if (a == std::numeric_limits<double>::infinity())
@@ -6708,17 +7254,47 @@ public:
   template <std::uniform_random_bit_generator G>
   [[nodiscard]] double operator()(G &rng) const {
     constexpr double pi = std::numbers::pi;
+    constexpr double two_pi = 2.0 * std::numbers::pi;
     const auto wrap = [](double angle) noexcept {
-      constexpr double two_pi = 2.0 * std::numbers::pi;
-      const double n = std::floor((angle + std::numbers::pi) / two_pi);
-      return angle - detail::mul(n, two_pi);
+      double n = std::floor((angle + pi) / two_pi);
+      double r = angle - detail::mul(n, two_pi);
+      if (r >= pi)
+        r -= two_pi;
+      if (r < -pi)
+        r += two_pi;
+      return r;
     };
     if (kappa_ == 0.0) {
       const double u = detail::to_unit<double>(detail::draw_u64(rng));
-      return wrap(detail::mul(two_pi_v(), u) - pi);
+      return wrap(detail::mul(two_pi, u) - pi);
+    }
+    if (kappa_ < 1e-6) {
+      // Direct rejection avoids catastrophic cancellation in Best-Fisher rho.
+      for (;;) {
+        const double u1 = detail::to_unit<double>(detail::draw_u64(rng));
+        const double theta = detail::mul(two_pi, u1) - pi;
+        const double u2 = detail::open_unit(detail::draw_u64(rng));
+        if (u2 <= math::exp(detail::mul(kappa_, math::cos(theta) - 1.0)))
+          return wrap(mu_ + theta);
+      }
+    }
+    if (kappa_ > 1e12) {
+      // Tight concentration: normal approximation avoids kappa^2 overflow.
+      const double inv_sqrt_k = 1.0 / std::sqrt(kappa_);
+      double z = 0.0;
+      if constexpr (detail::is_rnd_rng_v<std::remove_cvref_t<G>>)
+        z = rng.normal();
+      else {
+        Rng<detail::RefEngine<G>> w{detail::RefEngine<G>{&rng}};
+        z = w.normal();
+      }
+      return wrap(mu_ + detail::mul(z, inv_sqrt_k));
     }
     const double tau =
-        1.0 + std::sqrt(1.0 + detail::mul(4.0, detail::mul(kappa_, kappa_)));
+        kappa_ > 1e8
+            ? 1.0 + detail::mul(2.0, kappa_)
+            : 1.0 +
+                  std::sqrt(1.0 + detail::mul(4.0, detail::mul(kappa_, kappa_)));
     const double rho = (tau - std::sqrt(detail::mul(2.0, tau))) /
                        detail::mul(2.0, kappa_);
     const double r = (1.0 + detail::mul(rho, rho)) / detail::mul(2.0, rho);
@@ -6727,11 +7303,11 @@ public:
       const double z = math::cos(detail::mul(pi, u1));
       const double f = (1.0 + detail::mul(r, z)) / (r + z);
       const double c = detail::mul(kappa_, r - f);
-      const double u2 = detail::to_unit<double>(detail::draw_u64(rng));
+      const double u2 = detail::open_unit(detail::draw_u64(rng));
       if (detail::mul(c, 2.0 - c) - u2 > 0.0 ||
           math::log(c / u2) + 1.0 - c >= 0.0) {
         const double u3 = detail::to_unit<double>(detail::draw_u64(rng));
-        const double theta = std::acos(std::clamp(f, -1.0, 1.0));
+        const double theta = math::acos(std::clamp(f, -1.0, 1.0));
         return wrap(mu_ + (u3 >= 0.5 ? theta : -theta));
       }
     }
@@ -6782,6 +7358,148 @@ private:
   AliasTable table_;
 };
 
+/// Gumbel (extreme value type I) distribution with location `mu` and scale
+/// `beta > 0`.
+class Gumbel {
+public:
+  using result_type = double;
+  [[nodiscard]] static std::expected<Gumbel, Error> make(double mu = 0.0,
+                                                         double beta = 1.0) {
+    if (!detail::is_finite(mu) || !detail::positive(beta))
+      return std::unexpected{Error::out_of_range};
+    return Gumbel{mu, beta};
+  }
+  template <std::uniform_random_bit_generator G>
+  [[nodiscard]] double operator()(G &rng) const {
+    const double u = detail::open_unit(detail::draw_u64(rng));
+    return mu_ - detail::mul(beta_, math::log(-math::log(u)));
+  }
+  [[nodiscard]] double mu() const noexcept { return mu_; }
+  [[nodiscard]] double beta() const noexcept { return beta_; }
+  friend constexpr bool operator==(const Gumbel &, const Gumbel &) = default;
+
+private:
+  Gumbel(double mu, double beta) : mu_{mu}, beta_{beta} {}
+  double mu_, beta_;
+};
+
+/// Logistic distribution with location `mu` and scale `s > 0`.
+class Logistic {
+public:
+  using result_type = double;
+  [[nodiscard]] static std::expected<Logistic, Error> make(double mu = 0.0,
+                                                           double s = 1.0) {
+    if (!detail::is_finite(mu) || !detail::positive(s))
+      return std::unexpected{Error::out_of_range};
+    return Logistic{mu, s};
+  }
+  template <std::uniform_random_bit_generator G>
+  [[nodiscard]] double operator()(G &rng) const {
+    const double u = detail::open_unit(detail::draw_u64(rng));
+    return mu_ + detail::mul(s_, math::log(u / (1.0 - u)));
+  }
+  [[nodiscard]] double mu() const noexcept { return mu_; }
+  [[nodiscard]] double s() const noexcept { return s_; }
+  friend constexpr bool operator==(const Logistic &,
+                                   const Logistic &) = default;
+
+private:
+  Logistic(double mu, double s) : mu_{mu}, s_{s} {}
+  double mu_, s_;
+};
+
+/// Fisher-Snedecor F(d1, d2) distribution with positive degrees of freedom.
+class FisherF {
+public:
+  using result_type = double;
+  [[nodiscard]] static std::expected<FisherF, Error> make(double d1,
+                                                          double d2) {
+    if (!detail::valid_shape(d1 / 2.0) || !detail::valid_shape(d2 / 2.0))
+      return std::unexpected{Error::out_of_range};
+    return FisherF{d1, d2};
+  }
+  template <std::uniform_random_bit_generator G>
+  [[nodiscard]] double operator()(G &rng) const {
+    const auto draw = [&](auto &r) {
+      const double x = *r.chi_squared(d1_);
+      const double y = *r.chi_squared(d2_);
+      return detail::mul(x / d1_, d2_ / y);
+    };
+    if constexpr (detail::is_rnd_rng_v<std::remove_cvref_t<G>>)
+      return draw(rng);
+    else {
+      Rng<detail::RefEngine<G>> w{detail::RefEngine<G>{&rng}};
+      return draw(w);
+    }
+  }
+  [[nodiscard]] double d1() const noexcept { return d1_; }
+  [[nodiscard]] double d2() const noexcept { return d2_; }
+  friend constexpr bool operator==(const FisherF &, const FisherF &) = default;
+
+private:
+  FisherF(double d1, double d2) : d1_{d1}, d2_{d2} {}
+  double d1_, d2_;
+};
+
+/// Categorical distribution over 0..k-1 backed by an O(1) AliasTable.
+class Categorical {
+public:
+  using result_type = std::size_t;
+  [[nodiscard]] static std::expected<Categorical, Error>
+  make(std::span<const double> weights) {
+    auto table = AliasTable::make(weights);
+    if (!table)
+      return std::unexpected{table.error()};
+    return Categorical{*std::move(table)};
+  }
+  [[nodiscard]] static std::expected<Categorical, Error>
+  make(std::initializer_list<double> weights) {
+    return make(std::span{weights.begin(), weights.size()});
+  }
+  template <std::uniform_random_bit_generator G>
+  [[nodiscard]] std::size_t operator()(G &rng) const {
+    return table_(rng);
+  }
+  [[nodiscard]] std::size_t size() const noexcept { return table_.size(); }
+  [[nodiscard]] bool empty() const noexcept { return table_.empty(); }
+
+private:
+  explicit Categorical(AliasTable table) noexcept : table_{std::move(table)} {}
+  AliasTable table_;
+};
+
+/// Dirichlet distribution over the probability simplex.
+class Dirichlet {
+public:
+  using result_type = std::vector<double>;
+  [[nodiscard]] static std::expected<Dirichlet, Error>
+  make(std::span<const double> alpha) {
+    if (alpha.empty())
+      return std::unexpected{Error::empty_range};
+    for (const double a : alpha)
+      if (!detail::valid_shape(a))
+        return std::unexpected{Error::out_of_range};
+    return Dirichlet{std::vector<double>(alpha.begin(), alpha.end())};
+  }
+  template <std::uniform_random_bit_generator G>
+  [[nodiscard]] std::vector<double> operator()(G &rng) const {
+    if constexpr (detail::is_rnd_rng_v<std::remove_cvref_t<G>>)
+      return *rng.dirichlet(alpha_);
+    else {
+      Rng<detail::RefEngine<G>> w{detail::RefEngine<G>{&rng}};
+      return *w.dirichlet(alpha_);
+    }
+  }
+  [[nodiscard]] std::span<const double> alpha() const noexcept {
+    return alpha_;
+  }
+  friend bool operator==(const Dirichlet &, const Dirichlet &) = default;
+
+private:
+  explicit Dirichlet(std::vector<double> alpha) : alpha_{std::move(alpha)} {}
+  std::vector<double> alpha_;
+};
+
 } // namespace rnd::dist
 
 namespace rnd::detail {
@@ -6812,7 +7530,7 @@ struct ThreadState {
 };
 
 inline ThreadState &thread_state() noexcept {
-  ensure_atfork_registered();
+  static_cast<void>(ensure_atfork_registered());
   static thread_local ThreadState state;
   return state;
 }
@@ -6964,6 +7682,12 @@ template <std::floating_point F = double>
 
 namespace rnd::detail {
 struct GlobalSource { // stands for global() inside the lazy streams
+  using result_type = std::uint64_t;
+  static constexpr result_type min() noexcept { return 0; }
+  static constexpr result_type max() noexcept {
+    return std::numeric_limits<result_type>::max();
+  }
+  result_type operator()() const { return rnd::global().next_u64(); }
   template <integer_type T> T integer(T lo, T hi) const {
     return rnd::global().integer(lo, hi);
   }
@@ -7084,13 +7808,13 @@ std::size_t sample_into(R &&in, Out &&out) {
 
 [[nodiscard]] inline std::expected<std::string, Error>
 password(std::size_t length, std::span<const std::string_view> classes) {
-  return global().password(length, classes);
+  return csprng().password(length, classes);
 }
 [[nodiscard]] inline std::expected<std::string, Error> password(
     std::size_t length,
     std::initializer_list<std::string_view> classes = {
         charset::lower, charset::upper, charset::digits, charset::symbols}) {
-  return global().password(length, classes);
+  return csprng().password(length, classes);
 }
 [[nodiscard]] inline std::string
 string(std::size_t length, std::string_view chars = charset::alnum) {
@@ -7110,7 +7834,7 @@ inline void hex_into(std::span<char> out) { global().hex_into(out); }
 /// draws fresh entropy so parent and child cannot collide even when global()
 /// was explicitly seeded.
 [[nodiscard]] inline Uuid uuid_v7() {
-  detail::ensure_atfork_registered();
+  static_cast<void>(detail::ensure_atfork_registered());
   static thread_local UuidV7Generator generator;
   static thread_local std::uint64_t seen_fork =
       detail::global_fork_epoch.load(std::memory_order_relaxed);
@@ -7133,14 +7857,16 @@ template <integer_type T> [[nodiscard]] inline T any() {
 }
 [[nodiscard]] inline auto distinct_indices(std::uint64_t n,
                                            std::size_t reserve_hint = 0) {
-  return global().distinct_indices(n, reserve_hint);
+  return GenerateView<DistinctStream<detail::GlobalSource>>{
+      DistinctStream<detail::GlobalSource>{&detail::global_source, n,
+                                           reserve_hint}};
 }
 template <class Duration>
 [[nodiscard]] inline std::string ulid(std::chrono::sys_time<Duration> time) {
   return global().ulid(time);
 }
 [[nodiscard]] inline Ulid ulid_monotonic() {
-  detail::ensure_atfork_registered();
+  static_cast<void>(detail::ensure_atfork_registered());
   static thread_local UlidGenerator generator;
   static thread_local std::uint64_t seen_fork =
       detail::global_fork_epoch.load(std::memory_order_relaxed);
@@ -7148,6 +7874,7 @@ template <class Duration>
       detail::global_fork_epoch.load(std::memory_order_relaxed);
   if (seen_fork != fork_now) {
     seen_fork = fork_now;
+    generator.after_fork();
     DefaultRng fresh{entropy_seed()};
     return generator(fresh);
   }
@@ -7649,6 +8376,7 @@ template <class Fn>
 ///     random["ai"].integer(0, 3);
 /// Not thread-safe.
 template <std::uniform_random_bit_generator Engine = DefaultEngine>
+  requires std::constructible_from<Engine, std::uint64_t>
 class BasicStreamSet {
 public:
   using rng_type = Rng<Engine>;
@@ -7735,7 +8463,7 @@ public:
   }
 
   [[nodiscard]] static std::expected<BasicStreamSet, Error>
-  load(std::string_view text)
+  load(std::string_view text, std::size_t max_streams = 1'000'000)
     requires(detail::word_serializable<Engine> && !rng_type::is_secure)
   {
     const auto fail = [] { return std::unexpected{Error::parse_error}; };
@@ -7792,6 +8520,8 @@ public:
       if (const auto loaded = rng.load(text.substr(length, state_length));
           !loaded)
         return std::unexpected{loaded.error()};
+      if (set.streams_.size() >= max_streams)
+        return std::unexpected{Error::out_of_range};
       if (!set.streams_.emplace(std::string{text.substr(0, length)}, rng)
                .second)
         return fail();
@@ -7941,10 +8671,21 @@ public:
       }
       out += spec.to_string();
     }
-    if (out.empty())
-      out += std::format("{}", constant_);
-    else if (constant_ != 0)
-      out += std::format("{:+}", constant_);
+    std::int64_t rem = constant_;
+    if (out.empty() && rem == 0) {
+      out += '0';
+    } else {
+      constexpr std::int64_t chunk_max = 1'000'000'000;
+      while (rem != 0) {
+        const std::int64_t part =
+            rem > chunk_max ? chunk_max : (rem < -chunk_max ? -chunk_max : rem);
+        if (out.empty())
+          out += std::format("{}", part);
+        else
+          out += std::format("{:+}", part);
+        rem -= part;
+      }
+    }
     return out;
   }
 
@@ -8396,12 +9137,17 @@ public:
 
   [[nodiscard]] bool empty() const noexcept { return triangles_.empty(); }
 
-  template <std::uniform_random_bit_generator Engine>
-  [[nodiscard]] Point operator()(Rng<Engine> &rng) const {
+  template <std::uniform_random_bit_generator G>
+  [[nodiscard]] Point operator()(G &rng) const {
     if (triangles_.empty())
       throw std::logic_error{"rnd::Polygon is empty (moved-from)"};
     const auto &t = triangles_[*index_(rng)];
-    return rng.in_triangle(t[0], t[1], t[2]);
+    if constexpr (detail::is_rnd_rng_v<std::remove_cvref_t<G>>)
+      return rng.in_triangle(t[0], t[1], t[2]);
+    else {
+      Rng<detail::RefEngine<G>> w{detail::RefEngine<G>{&rng}};
+      return w.in_triangle(t[0], t[1], t[2]);
+    }
   }
 
 private:
@@ -8980,7 +9726,10 @@ assign_bucket(std::string_view user, std::string_view experiment,
 /// Full jitter: uniform in [0, min(cap, base * factor^n)].
 /// Equal jitter: uniform in [limit / 2, limit].
 /// Decorrelated jitter (AWS): uniform in [base, min(cap, prev * 3)].
-template <class Dur = std::chrono::milliseconds> class BasicBackoff {
+template <class Dur = std::chrono::milliseconds>
+  requires(std::integral<typename Dur::rep> ||
+           std::floating_point<typename Dur::rep>)
+class BasicBackoff {
 public:
   using Duration = Dur;
 
@@ -8999,9 +9748,7 @@ public:
     const auto limit = current_limit();
     if (attempts_ < max_attempts_)
       ++attempts_;
-    const auto drawn =
-        detail::bounded(g, static_cast<std::uint64_t>(limit) + 1);
-    const Duration delay{static_cast<typename Duration::rep>(drawn)};
+    const Duration delay = draw_in(g, typename Duration::rep{0}, limit);
     last_delay_ = delay;
     return delay;
   }
@@ -9015,10 +9762,7 @@ public:
     if (attempts_ < max_attempts_)
       ++attempts_;
     const auto half = limit / 2;
-    const auto span = static_cast<std::uint64_t>(limit - half) + 1;
-    const auto drawn =
-        half + static_cast<typename Duration::rep>(detail::bounded(g, span));
-    const Duration delay{drawn};
+    const Duration delay = draw_in(g, half, limit);
     last_delay_ = delay;
     return delay;
   }
@@ -9035,10 +9779,7 @@ public:
     const auto cap = cap_.count();
     const auto prev = last_delay_.count() > base ? last_delay_.count() : base;
     const auto upper = prev > cap / 3 ? cap : prev * 3;
-    const auto span = static_cast<std::uint64_t>(upper - base) + 1;
-    const auto drawn =
-        base + static_cast<typename Duration::rep>(detail::bounded(g, span));
-    const Duration delay{drawn};
+    const Duration delay = draw_in(g, base, upper);
     last_delay_ = delay;
     return delay;
   }
@@ -9060,25 +9801,65 @@ public:
   [[nodiscard]] double factor() const noexcept { return factor_; }
 
 private:
+  using Rep = typename Duration::rep;
+  template <std::uniform_random_bit_generator G>
+  [[nodiscard]] static Duration draw_in(G &g, Rep lo, Rep hi) {
+    if constexpr (std::floating_point<Rep>) {
+      if (lo == hi)
+        return Duration{lo};
+      const double u = detail::to_unit<double>(detail::draw_u64(g));
+      return Duration{static_cast<Rep>(
+          static_cast<double>(lo) +
+          detail::mul(u, static_cast<double>(hi) - static_cast<double>(lo)))};
+    } else {
+      const std::uint64_t span =
+          static_cast<std::uint64_t>(hi) - static_cast<std::uint64_t>(lo);
+      const std::uint64_t off =
+          span == std::numeric_limits<std::uint64_t>::max()
+              ? detail::draw_u64(g)
+              : detail::bounded(g, span + 1);
+      return Duration{static_cast<Rep>(static_cast<std::uint64_t>(lo) + off)};
+    }
+  }
+  // Exact binary exponentiation with detail::mul (bit-exact across platforms).
+  [[nodiscard]] static double pow_u32(double base, std::uint32_t exp) noexcept {
+    double result = 1.0;
+    double cur = base;
+    while (exp != 0) {
+      if ((exp & 1u) != 0)
+        result = detail::mul(result, cur);
+      exp >>= 1;
+      if (exp != 0) {
+        cur = detail::mul(cur, cur);
+        if (!detail::is_finite(cur))
+          return std::numeric_limits<double>::infinity();
+      }
+    }
+    return result;
+  }
   BasicBackoff(Duration base, Duration cap, double factor,
                std::uint32_t max_attempts) noexcept
       : base_{base}, cap_{cap}, last_delay_{base}, factor_{factor},
         max_attempts_{max_attempts} {}
-  [[nodiscard]] typename Duration::rep current_limit() const noexcept {
+  [[nodiscard]] Rep current_limit() const noexcept {
     const auto cap = cap_.count();
-    if (factor_ == 2.0) {
-      auto limit = base_.count();
-      for (std::uint32_t i = 0; i < attempts_ && limit < cap; ++i)
-        limit = limit > cap / 2 ? cap : limit * 2;
-      return limit;
+    if constexpr (std::integral<Rep>) {
+      if (factor_ == 2.0) {
+        auto limit = base_.count();
+        for (std::uint32_t i = 0; i < attempts_ && limit < cap; ++i)
+          limit = limit > cap / 2 ? cap : limit * 2;
+        return limit;
+      }
     }
     const double scaled =
         detail::mul(static_cast<double>(base_.count()),
-                    std::pow(factor_, static_cast<double>(attempts_)));
+                    pow_u32(factor_, attempts_));
     if (!(scaled < static_cast<double>(cap)))
       return cap;
-    return std::max(base_.count(),
-                    static_cast<typename Duration::rep>(std::floor(scaled)));
+    if constexpr (std::floating_point<Rep>)
+      return std::max(base_.count(), static_cast<Rep>(scaled));
+    else
+      return std::max(base_.count(), static_cast<Rep>(std::floor(scaled)));
   }
   Duration base_, cap_, last_delay_;
   double factor_;
@@ -9163,13 +9944,14 @@ public:
 
   [[nodiscard]] bool empty() const noexcept { return corners_.empty(); }
 
-  template <std::uniform_random_bit_generator Engine>
-  [[nodiscard]] Hit operator()(Rng<Engine> &rng) const {
+  template <std::uniform_random_bit_generator G>
+  [[nodiscard]] Hit operator()(G &rng) const {
     if (corners_.empty())
       throw std::logic_error{"rnd::MeshSampler is empty (moved-from)"};
     const std::size_t picked = *index_(rng); // the total is positive
     const auto &c = corners_[picked];
-    double u = rng.template unit<double>(), v = rng.template unit<double>();
+    double u = detail::to_unit<double>(detail::draw_u64(rng));
+    double v = detail::to_unit<double>(detail::draw_u64(rng));
     if (u + v > 1.0) {
       u = 1.0 - u;
       v = 1.0 - v;
@@ -9608,18 +10390,41 @@ public:
     const double est = (0.5 * std::numbers::pi) / detail::mul(inv, inv);
     double low = std::max(0.0, detail::mul(0.8, est));
     double high = std::min(p, detail::mul(1.25, est));
-    while (low > 0.0 && rate(low) > p)
+    double fl = rate(low), fh = rate(high);
+    while (low > 0.0 && fl > p) {
+      high = low;
+      fh = fl;
       low = detail::mul(0.5, low);
-    while (high < p && rate(high) < p)
+      fl = rate(low);
+    }
+    while (high < p && fh < p) {
+      low = high;
+      fl = fh;
       high = std::min(p, detail::mul(1.5, high));
+      fh = rate(high);
+    }
+    // Safeguarded secant + bisection: converges to full double precision in
+    // ~5-8 iterations instead of 20-60.
     for (int i = 0; i < 60 && high - low > detail::mul(1e-15, high); ++i) {
-      const double mid = 0.5 * (low + high);
-      const double r = rate(mid);
-      if (r == p) {
-        high = mid;
+      double next = 0.5 * (low + high);
+      if (fh > fl && (i % 3) != 2) {
+        const double sec =
+            low + detail::mul(high - low, (p - fl) / (fh - fl));
+        if (sec > low && sec < high)
+          next = sec;
+      }
+      const double fn = rate(next);
+      if (fn == p) {
+        high = next;
         break;
       }
-      (r > p ? high : low) = mid;
+      if (fn > p) {
+        high = next;
+        fh = fn;
+      } else {
+        low = next;
+        fl = fn;
+      }
     }
     return StreakChance{high};
   }

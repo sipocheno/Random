@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 4.5)
-project(Random VERSION 1.2.0 LANGUAGES CXX)
+project(Random VERSION 1.3.0 LANGUAGES CXX)
 
 # The std module and all targets must be built with the same language settings.
 set(CMAKE_CXX_STANDARD 23)

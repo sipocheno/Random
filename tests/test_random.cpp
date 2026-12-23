@@ -1941,11 +1941,18 @@ static void test_ids() {
     CHECK(std::format("{:*^42B}", u) == "**{" + low + "}**");
     CHECK(std::format("{:X>40}", u) == "XXXX" + low);
     CHECK(std::format("{0:X} {0}", u) == up + " " + low); // flags are reset
-    for (std::string_view bad :
-         {"{:XX}", "{:BB}", "{:XBX}", "{:q}", "{:>{}}"}) {
-      int width = 40;
+    for (std::string_view bad : {"{:XX}", "{:BB}", "{:XBX}", "{:q}"}) {
       CHECK(throws<std::format_error>(
-          [&] { (void)std::vformat(bad, std::make_format_args(u, width)); }));
+          [&] { (void)std::vformat(bad, std::make_format_args(u)); }));
+    }
+    {
+      int w = 40;
+      CHECK(std::vformat("{:>{}}", std::make_format_args(u, w)) ==
+            "    " + low);
+      CHECK(std::vformat("{:>{}X}", std::make_format_args(u, w)) ==
+            "    " + up);
+      CHECK(std::vformat("{0:*^{1}B}", std::make_format_args(u, w)) ==
+            "*{" + low + "}*");
     }
     CHECK(rnd::Uuid::nil() < u && u != kId &&
           std::hash<rnd::Uuid>{}(u) != std::hash<rnd::Uuid>{}(kId));
@@ -3141,10 +3148,13 @@ static void test_dist() {
     CHECK(!d::Triangular::make(2.0, 1.0, 3.0) &&
           !d::Triangular::make(-1.7e308, 0.0, 1.7e308));
     CHECK(!d::TruncatedNormal::make(nan, 1.0, 0.0, 1.0) &&
-          !d::TruncatedNormal::make(0.0, 0.0, 0.0, 1.0) &&
+          !d::TruncatedNormal::make(0.0, -1.0, 0.0, 1.0) &&
           !d::TruncatedNormal::make(0.0, 1.0, 2.0, 1.0) &&
           !d::TruncatedNormal::make(0.0, 1.0, inf, inf) &&
           !d::TruncatedNormal::make(0.0, 1.0, nan, 1.0));
+    CHECK(r(*d::TruncatedNormal::make(0.5, 0.0, 0.0, 1.0)) == 0.5 &&
+          r(*d::TruncatedNormal::make(5.0, 0.0, 0.0, 1.0)) == 1.0 &&
+          r(*d::TruncatedNormal::make(-5.0, 0.0, 0.0, 1.0)) == 0.0);
   }
   {
     const auto z = d::Zipf::make(20, 1.5).value();
@@ -4381,7 +4391,7 @@ struct Group {
 };
 static const Group kGroups[] = {
     {"math", hash_math, 0xad9129d119654bceull},
-    {"basic", hash_basic, 0x46a1b7da4dfea7d6ull},
+    {"basic", hash_basic, 0x5edc7dc3da75d531ull},
     {"fill", hash_fill, 0x5743725c05d58f26ull},
     {"geometry", hash_geometry, 0x79256b565144cc8cull},
     {"dist", hash_dist, 0xc33b5909233ce13cull},
@@ -4774,6 +4784,237 @@ static void test_v12() {
   }
 }
 
+static void test_v13() {
+  Rng r{u64{1337}};
+
+  { // 1. ChaCha20Rng bytes(60) + operator()() (no OOB read) & split()
+    rnd::Csprng c;
+    const auto b60 = c.bytes(60);
+    CHECK(b60.size() == 60);
+    const u64 after60 = c.next_u64();
+    (void)after60;
+    for (int i = 0; i < 15; ++i)
+      CHECK(c.bytes(4).size() == 4);
+    const u64 after15 = c.next_u64();
+    (void)after15;
+    rnd::Csprng s = c.split();
+    CHECK(s.next_u64() != c.next_u64());
+  }
+
+  { // 2. VonMises extreme kappa (no hang, no NaN, strictly in [-pi, pi))
+    constexpr double pi = std::numbers::pi;
+    for (double k : {0.0, 1e-12, 1e-8, 1e-7, 1e-6, 1e-5, 1.0, 1e8, 1e12, 1e15,
+                     1e200}) {
+      const auto vm = rnd::dist::VonMises::make(0.0, k).value();
+      for (int i = 0; i < 64; ++i) {
+        const double x = vm(r);
+        CHECK(std::isfinite(x) && x >= -pi && x < pi);
+      }
+    }
+  }
+
+  { // 3. Bit-exact rnd::math::acos accuracy vs std::acos
+    double max_err = 0.0;
+    for (int i = -1000; i <= 1000; ++i) {
+      const double x = static_cast<double>(i) / 1000.0;
+      const double err = std::abs(rnd::math::acos(x) - std::acos(x));
+      max_err = std::max(max_err, err);
+    }
+    CHECK(max_err < 1e-14);
+    CHECK(rnd::math::acos(1.0) == 0.0 &&
+          rnd::math::acos(-1.0) == std::numbers::pi &&
+          std::isnan(rnd::math::acos(1.5)));
+  }
+
+  { // 4. Xoshiro256x4::jump() disjoint lanes + partial block preservation
+    rnd::Xoshiro256x4 a{u64{99}};
+    (void)a(); // advance used_ to 1 (partial block!)
+    auto b = a;
+    b.jump();
+    const auto sa = a.get_state();
+    const auto sb = b.get_state();
+    CHECK(sa[16] == sb[16]); // partial-block used_ offset preserved
+    for (std::size_t lb = 0; lb < 4; ++lb) {
+      for (std::size_t la = 0; la < 4; ++la) {
+        const bool same =
+            sa[la] == sb[lb] && sa[4 + la] == sb[4 + lb] &&
+            sa[8 + la] == sb[8 + lb] && sa[12 + la] == sb[12 + lb];
+        CHECK(!same);
+      }
+    }
+    // Jumping by 4*2^128 matches advancing a single Xoshiro256StarStar lane
+    // 4 times via jump() — lane 0 of b equals lane 0 of a after 4 jumps.
+    rnd::Xoshiro256StarStar lane0{0};
+    static_cast<void>(lane0.set_state({sa[0], sa[4], sa[8], sa[12]}));
+    for (int k = 0; k < 4; ++k)
+      lane0.jump();
+    const auto exp = lane0.get_state();
+    CHECK(sb[0] == exp[0] && sb[4] == exp[1] && sb[8] == exp[2] &&
+          sb[12] == exp[3]);
+  }
+
+#if defined(__unix__) || defined(__APPLE__)
+  { // 5. ulid_monotonic() after fork() in same millisecond must not collide
+    const rnd::Ulid before = rnd::ulid_monotonic();
+    (void)before;
+    int fd[2];
+    CHECK(pipe(fd) == 0);
+    const pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+      close(fd[0]);
+      const rnd::Ulid c = rnd::ulid_monotonic();
+      static_cast<void>(write(fd[1], c.bytes.data(), c.bytes.size()));
+      close(fd[1]);
+      _exit(0);
+    }
+    close(fd[1]);
+    std::array<std::uint8_t, 16> child_raw{};
+    CHECK(read(fd[0], child_raw.data(), child_raw.size()) == 16);
+    close(fd[0]);
+    waitpid(pid, nullptr, 0);
+    rnd::Ulid child;
+    child.bytes = child_raw;
+    const rnd::Ulid parent = rnd::ulid_monotonic();
+    CHECK(child != parent && child > before);
+  }
+#endif
+
+  { // 6. Ulid literal, from_bytes/as_bytes, once, formatter {:x} & dynamic width
+    constexpr auto kUlid = "01ARZ3NDEKTSV4RRFFQ69G5FAV"_ulid;
+    CHECK(rnd::Ulid::from_bytes(kUlid.as_bytes()) == kUlid);
+    CHECK(std::format("{:x}", kUlid) == "01arz3ndektsv4rrffq69g5fav");
+    int w = 30;
+    CHECK(std::vformat("{:>{}x}", std::make_format_args(kUlid, w)) ==
+          "    01arz3ndektsv4rrffq69g5fav");
+    const auto u_once = rnd::UlidGenerator::once(r);
+    CHECK(!u_once.is_nil());
+  }
+
+  { // 7. Rng::duration() exact near INT64_MAX (no long double rounding!)
+    using namespace std::chrono;
+    constexpr auto hi = nanoseconds{std::numeric_limits<std::int64_t>::max()};
+    constexpr auto lo = hi - nanoseconds{5};
+    const auto d = r.duration(lo, hi);
+    CHECK(d >= lo && d <= hi);
+    const auto d_exact = r.duration(hi, hi);
+    CHECK(d_exact == hi);
+    const auto neg = r.duration(nanoseconds{-10}, nanoseconds{-5});
+    CHECK(neg >= nanoseconds{-10} && neg <= nanoseconds{-5});
+    const auto cross = r.duration(hours::max(), nanoseconds{0});
+    CHECK(cross >= nanoseconds{0});
+  }
+
+  { // 8. BasicBackoff float duration & uint64_t UINT64_MAX cap (no div-by-zero)
+    using FDur = std::chrono::duration<double>;
+    auto fbo = rnd::BasicBackoff<FDur>::make(FDur{0.25}, FDur{2.0}, 1.5).value();
+    bool saw_frac = false;
+    for (int i = 0; i < 32; ++i) {
+      const FDur d = fbo.next(r);
+      CHECK(d >= FDur{0.0} && d <= FDur{2.0});
+      if (d.count() > 0.0 && d.count() != std::floor(d.count()))
+        saw_frac = true;
+    }
+    CHECK(saw_frac);
+    using UDur = std::chrono::duration<std::uint64_t>;
+    auto ubo = rnd::BasicBackoff<UDur>::make(
+                   UDur{std::numeric_limits<std::uint64_t>::max()},
+                   UDur{std::numeric_limits<std::uint64_t>::max()})
+                   .value();
+    (void)ubo.next(r);
+    (void)ubo.next_equal_jitter(r);
+    (void)ubo.next_decorrelated_jitter(r);
+  }
+
+  { // 9. DiceExpression large constant round-trip
+    const auto e =
+        rnd::DiceExpression::parse("1000000000+1000000000").value();
+    const std::string text = e.to_string();
+    const auto reparsed = rnd::DiceExpression::parse(text);
+    CHECK(reparsed.has_value() && reparsed->odds()->exactly(2000000000) == 1.0);
+  }
+
+  { // 10. Uuid::v5 RFC 4122/9562 DNS vector
+    constexpr auto kDns = "6ba7b810-9dad-11d1-80b4-00c04fd430c8"_uuid;
+    constexpr auto kExpected = "2ed6657d-e927-568b-95e1-2665a8aea6a2"_uuid;
+    CHECK(rnd::Uuid::v5(kDns, "www.example.com") == kExpected);
+  }
+
+  { // 11. save_bytes / load_bytes binary serialization + CRC-32 check
+    Rng a{u64{777}}, b{u64{1}};
+    (void)a.next_u64();
+    const auto bin = a.save_bytes();
+    CHECK(b.load_bytes(bin).has_value() && b == a);
+    CHECK(a.next_u64() == b.next_u64());
+    auto corrupt = bin;
+    corrupt[10] ^= std::byte{0x01};
+    CHECK(fails_with(b.load_bytes(corrupt), Error::invalid_state));
+    rnd::Rng<rnd::Pcg32> pcg{u64{1}};
+    CHECK(fails_with(pcg.load_bytes(bin), Error::parse_error));
+  }
+
+  { // 12. Security helpers
+    CHECK(rnd::secure_bytes(32).size() == 32);
+    CHECK(rnd::secure_password(16)->size() == 16);
+    CHECK(rnd::secure_nanoid(21).size() == 21);
+    CHECK(rnd::secure_uuid_v4().version() == 4);
+    CHECK(rnd::secure_uuid_v7().version() == 7);
+    CHECK(rnd::password(16)->size() == 16);
+  }
+
+  { // 13. choice_ref(single) no-draw, sample_into O(k), StreamSet max_streams
+    Rng g{u64{123}};
+    const auto before = g;
+    std::array<int, 1> single{7};
+    CHECK(g.choice_ref(single)->get() == 7 && g == before);
+    std::vector<int> out(5);
+    CHECK(g.sample_into(std::views::iota(0, 10000), out) == 5);
+    rnd::StreamSet ss{1};
+    (void)ss["a"].next_u64();
+    (void)ss["b"].next_u64();
+    const auto saved = ss.save();
+    CHECK(fails_with(rnd::StreamSet::load(saved, 1), Error::out_of_range));
+    CHECK(rnd::StreamSet::load(saved, 2).has_value());
+  }
+
+  { // 14. Polygon / MeshSampler with std::mt19937_64 & new dist classes
+    std::mt19937_64 mt{42};
+    auto poly =
+        rnd::Polygon::make(std::array<rnd::Polygon::Point, 3>{
+                               {{0, 0}, {1, 0}, {0, 1}}})
+            .value();
+    const auto pp = poly(mt);
+    CHECK(pp[0] >= 0.0 && pp[1] >= 0.0 && pp[0] + pp[1] <= 1.000001);
+    const std::array<rnd::MeshSampler::Point, 3> verts{
+        {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}}};
+    const std::array<rnd::MeshSampler::Triangle, 1> tris{{{0, 1, 2}}};
+    auto mesh = rnd::MeshSampler::make(verts, tris).value();
+    const auto mh = mesh(mt);
+    CHECK(mh.triangle == 0);
+
+    const auto gu = rnd::dist::Gumbel::make(1.0, 2.0).value();
+    CHECK(gu.mu() == 1.0 && gu.beta() == 2.0 && gu == gu &&
+          std::isfinite(gu(mt)));
+    const auto lo = rnd::dist::Logistic::make(0.0, 1.5).value();
+    CHECK(lo.mu() == 0.0 && lo.s() == 1.5 && lo == lo && std::isfinite(lo(mt)));
+    const auto ff = rnd::dist::FisherF::make(5.0, 10.0).value();
+    CHECK(ff.d1() == 5.0 && ff.d2() == 10.0 && ff == ff && ff(mt) >= 0.0);
+    const auto cat = rnd::dist::Categorical::make({1.0, 2.0, 3.0}).value();
+    CHECK(cat.size() == 3 && cat(mt) < 3);
+    const auto dir = rnd::dist::Dirichlet::make(std::array{1.0, 2.0, 3.0}).value();
+    const auto dv = dir(mt);
+    CHECK(dv.size() == 3 && std::abs(dv[0] + dv[1] + dv[2] - 1.0) < 1e-12);
+  }
+
+  { // 15. Xoshiro256StarStar::discard(uint64_t), StreakChance fast, hex fast
+    rnd::Xoshiro256StarStar xs{u64{7}};
+    xs.discard(std::uint64_t{10});
+    CHECK(rnd::StreakChance::make(1e-4).has_value());
+    CHECK(r.hex(32).size() == 64);
+    CHECK(r.string(48, rnd::charset::base64url).size() == 48);
+  }
+}
+
 static bool g_print = false;
 static void test_hashes() {
   for (const Group &g : kGroups) {
@@ -4799,7 +5040,8 @@ int main(int argc, char **argv) {
       {"dice", test_dice},         {"noise", test_noise},
       {"geometry", test_geometry}, {"dist", test_dist},
       {"misc", test_misc},         {"global", test_global},     {"parallel", test_parallel},
-      {"v12", test_v12},           {"hashes", test_hashes}};
+      {"v12", test_v12},           {"v13", test_v13},
+      {"hashes", test_hashes}};
   std::vector<std::string_view> wanted(argv + 1, argv + argc);
   if (std::erase(wanted, "--hashes") != 0) {
     g_print = true;
