@@ -2589,9 +2589,9 @@ private:
   std::vector<std::byte> data_;
 };
 
-/// Explicit cryptographic API namespace (all generators backed by the
-/// fork-safe, fast-key-erasure ChaCha20Rng CSPRNG).
-namespace crypto {
+} // namespace rnd
+
+export namespace rnd::crypto {
 
 /// Constant-time equality comparison for secrets, tags, and tokens.
 [[nodiscard]] inline bool
@@ -2631,7 +2631,9 @@ token_base64url(std::size_t entropy_bits = 128) {
   return rnd::token_base64url(entropy_bits);
 }
 
-} // namespace crypto
+} // namespace rnd::crypto
+
+export namespace rnd {
 
 } // namespace rnd
 

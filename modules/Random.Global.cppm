@@ -376,9 +376,11 @@ string_into(std::span<char> out, std::string_view chars = charset::alnum) {
 }
 inline void hex_into(std::span<char> out) { global().hex_into(out); }
 [[nodiscard]] inline Uuid uuid_v4() { return global().uuid_v4(); }
+} // namespace rnd
+
+export namespace rnd::crypto {
 /// Cryptographic monotonic UUID v7 drawn from the fork-safe ChaCha20Rng
 /// CSPRNG. Guarantees parent/child uniqueness after fork().
-namespace crypto {
 [[nodiscard]] inline Uuid uuid_v7_monotonic() {
   static thread_local UuidV7Generator generator;
   static thread_local std::uint64_t seen_fork = detail::fork_generation();
@@ -402,7 +404,9 @@ namespace crypto {
   }
   return generator(csprng());
 }
-} // namespace crypto
+} // namespace rnd::crypto
+
+export namespace rnd {
 
 /// Current time, strictly increasing within the calling thread. After fork()
 /// draws fresh entropy unless the child explicitly re-seeded global().

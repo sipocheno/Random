@@ -12,7 +12,7 @@ import :rng;
 #pragma fp_contract(off)
 #endif
 
-namespace rnd::detail {
+export namespace rnd::detail {
 
 // Exact Stirling error term for ln(k!) used by Binomial BTRS.
 inline double stirling_tail(double k) noexcept {

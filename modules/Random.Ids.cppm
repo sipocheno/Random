@@ -462,7 +462,7 @@ private:
 
 } // namespace rnd
 
-namespace rnd::detail {
+export namespace rnd::detail {
 
 // Shared parser/emitter for std::formatter<Uuid> and std::formatter<Ulid>.
 struct IdFormatSpec {

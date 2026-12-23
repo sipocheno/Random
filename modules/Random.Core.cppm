@@ -310,24 +310,26 @@ inline ForkSafeLock &shared_seed_mutex() noexcept {
 #if defined(__linux__) && defined(MADV_WIPEONFORK)
 // Zero-syscall fork()/clone()/clone3() detector backed by MADV_WIPEONFORK.
 // Normal path is a single relaxed atomic load from L1 cache.
+inline std::atomic<u64> *init_wipe_on_fork_page() noexcept {
+  const long ps = ::sysconf(_SC_PAGESIZE);
+  if (ps <= 0)
+    return nullptr;
+  const auto len = static_cast<std::size_t>(ps);
+  void *mem = ::mmap(nullptr, len, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (mem == MAP_FAILED)
+    return nullptr;
+  if (::madvise(mem, len, MADV_WIPEONFORK) != 0) {
+    ::munmap(mem, len);
+    return nullptr;
+  }
+  auto *atom = static_cast<std::atomic<u64> *>(mem);
+  atom->store(1, std::memory_order_release);
+  return atom;
+}
+
 inline std::atomic<u64> *wipe_on_fork_sentinel() noexcept {
-  static std::atomic<u64> *const page = []() noexcept -> std::atomic<u64> * {
-    const long ps = ::sysconf(_SC_PAGESIZE);
-    if (ps <= 0)
-      return nullptr;
-    const auto len = static_cast<std::size_t>(ps);
-    void *mem = ::mmap(nullptr, len, PROT_READ | PROT_WRITE,
-                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (mem == MAP_FAILED)
-      return nullptr;
-    if (::madvise(mem, len, MADV_WIPEONFORK) != 0) {
-      ::munmap(mem, len);
-      return nullptr;
-    }
-    auto *atom = static_cast<std::atomic<u64> *>(mem);
-    atom->store(1, std::memory_order_release);
-    return atom;
-  }();
+  static std::atomic<u64> *const page = init_wipe_on_fork_page();
   return page;
 }
 

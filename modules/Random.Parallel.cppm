@@ -223,6 +223,10 @@ void run_chunks(std::uint64_t chunks, unsigned threads, const Body &body) {
     std::rethrow_exception(error);
 }
 
+} // namespace rnd::detail
+
+export namespace rnd::detail {
+
 struct WelfordPart {
   std::uint64_t count = 0;
   double mean = 0.0;
