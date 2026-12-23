@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 4.5)
-project(Random VERSION 1.3.0 LANGUAGES CXX)
+project(Random VERSION 1.4.0 LANGUAGES CXX)
 
 # The std module and all targets must be built with the same language settings.
 set(CMAKE_CXX_STANDARD 23)
@@ -29,7 +29,21 @@ endif()
 
 add_library(random)
 add_library(rnd::random ALIAS random)
-target_sources(random PUBLIC FILE_SET CXX_MODULES FILES Random.cppm)
+target_sources(random PUBLIC FILE_SET CXX_MODULES FILES
+  Random.cppm
+  modules/Random.Core.cppm
+  modules/Random.Engines.cppm
+  modules/Random.Noise.cppm
+  modules/Random.Ids.cppm
+  modules/Random.Tables.cppm
+  modules/Random.Dice.cppm
+  modules/Random.Streams.cppm
+  modules/Random.Rng.cppm
+  modules/Random.Distributions.cppm
+  modules/Random.Global.cppm
+  modules/Random.Parallel.cppm
+  modules/Random.Tools.cppm
+)
 target_compile_features(random PUBLIC cxx_std_23)
 target_compile_options(random PRIVATE ${random_warnings})
 target_link_libraries(random PUBLIC Threads::Threads)
@@ -45,7 +59,17 @@ endif()
 
 if(RANDOM_BUILD_TESTS)
   include(CTest)
-  add_executable(random_tests tests/test_random.cpp)
+  add_executable(random_tests
+    tests/test_main.cpp
+    tests/test_core.cpp
+    tests/test_rng.cpp
+    tests/test_dice.cpp
+    tests/test_noise_geo.cpp
+    tests/test_dist_misc.cpp
+    tests/test_parallel_global.cpp
+    tests/test_regressions.cpp
+  )
+  target_include_directories(random_tests PRIVATE tests)
   target_compile_options(random_tests PRIVATE ${random_warnings})
   target_link_libraries(random_tests PRIVATE rnd::random)
   add_test(NAME random_tests COMMAND random_tests)

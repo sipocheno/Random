@@ -1,6 +1,23 @@
 # Random
 
-A single-file C++23 module for reproducible, high-quality randomness.
+A modular C++23 library for reproducible, high-quality randomness. Consumers still simply write `import Random;` — the implementation is split into clean module partitions under `modules/`:
+
+| Partition | Responsibility |
+| --- | --- |
+| `Random:core` | Platform RNG, `secure_zero`, `ForkSafeLock`, `rnd::math`, concepts, `Error`, `charset` |
+| `Random:engines` | `SplitMix64`, `Xoshiro256StarStar`, `Xoshiro256x4`, `Pcg32`, `Philox4x32`, `ChaCha8`, `ChaCha20Rng`, `SecureEngine`, seeds, `hash_at` |
+| `Random:noise` | 2D/3D Perlin, simplex, value, tileable, cellular, curl, ridged, fractal, warped, `PerlinTable`, `halton`/`halton_nd`, `r2_point`, `sobol_point` |
+| `Random:ids` | `Uuid` (v4/v5/v7/v8, RFC 9562 namespaces), `UuidV7Generator`, `Ulid`, `UlidGenerator`, formatters, hashes |
+| `Random:tables` | `AliasTable`, `StaticAliasTable`, `WeightedIndex` |
+| `Random:dice` | `DiceSpec`, `""_dice`, `std::formatter<DiceSpec>` |
+| `Random:streams` | `SlotMap`, `GenerateView`, `IntegerStream`, `RealStream`, `NormalStream`, `DistinctStream` |
+| `Random:rng` | `Rng<Engine>`, `DefaultRng`, `SecureRng`, `Csprng`, `SecureBuffer`, `token_*`, `secure_*` |
+| `Random:distributions` | `rnd::dist::*` distribution value objects (incl. `MultivariateNormal`, `Empirical`) |
+| `Random:global` | Thread-local `global()`, `ScopedStream`, free-function wrappers, range adaptors |
+| `Random:parallel` | `run_chunks`, `parallel_generate`, `simulate`, `fill_noise_2d` |
+| `Random:tools` | `BasicStreamSet`, `DiceExpression`, `WeightedTable`, `Polygon`, `MeshSampler`, `permuted_index`/`inverse_permuted_index`, `Reservoir`, `PityChance`, `rendezvous_hash`/`jump_hash`/`assign_bucket`, `BasicBackoff`, `ShuffleBag`, `MarkovChain`, `SparseMarkovChain`, `StreakChance` |
+
+Tests are similarly split into `tests/test_core.cpp`, `test_rng.cpp`, `test_dice.cpp`, `test_noise_geo.cpp`, `test_dist_misc.cpp`, `test_parallel_global.cpp`, `test_regressions.cpp`, and `test_main.cpp` (with shared helpers in `test_common.hpp`).
 
 ## Features
 
@@ -60,7 +77,7 @@ target_link_libraries(my_app PRIVATE rnd::random)
 Or after `cmake --install build --prefix /path/to/prefix`:
 
 ```cmake
-find_package(Random 1.3 CONFIG REQUIRED)
+find_package(Random 1.4 CONFIG REQUIRED)
 target_link_libraries(my_app PRIVATE rnd::random)
 ```
 
