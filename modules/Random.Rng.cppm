@@ -1750,7 +1750,8 @@ public:
     std::vector<std::uint64_t> bars;
     if (parts > 1)
       bars = distinct<std::uint64_t>(0, places - 1, parts - 1);
-    std::ranges::sort(bars);
+    if (!bars.empty())
+      std::sort(bars.data(), bars.data() + bars.size());
     std::vector<std::uint64_t> out;
     out.reserve(parts);
     std::uint64_t next = 0;

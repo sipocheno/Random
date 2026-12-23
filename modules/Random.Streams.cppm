@@ -363,7 +363,7 @@ public:
         i_ + (span == std::numeric_limits<std::uint64_t>::max()
                   ? detail::draw_u64(*rng_) // any URBG, Rng included
                   : detail::bounded(*rng_, span + 1));
-    const std::uint64_t picked = displaced_.get(j);
+    const std::uint64_t selected = displaced_.get(j);
     if (j != i_)
       displaced_.set(j, displaced_.get(i_));
     displaced_.erase(i_); // slot i_ is never read again
@@ -371,7 +371,7 @@ public:
       done_ = true;
     else
       ++i_;
-    return picked;
+    return selected;
   }
 
 private:

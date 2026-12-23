@@ -21,11 +21,20 @@ int main(int argc, char **argv) {
     g_print = true;
     wanted = {"hashes"};
   }
-  for (auto name : wanted)
-    if (!std::ranges::contains(sections | std::views::keys, name)) {
+  for (auto name : wanted) {
+    bool found = false;
+    for (const auto &[section_name, run] : sections) {
+      (void)run;
+      if (section_name == name) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
       std::printf("unknown section %s\n", name.data());
       return 2;
     }
+  }
   for (const auto &[name, run] : sections) {
     if (!wanted.empty() && !std::ranges::contains(wanted, name))
       continue;
