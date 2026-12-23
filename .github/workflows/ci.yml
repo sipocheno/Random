@@ -4,15 +4,44 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+  TSAN_OPTIONS: "halt_on_error=1:second_deadlock_stack=1"
 
 jobs:
   linux-gcc:
-    name: Linux GCC (${{ matrix.sanitizers || 'release' }})
+    name: Linux GCC (${{ matrix.label }})
     runs-on: ubuntu-24.04
+    timeout-minutes: ${{ matrix.sanitizers != '' && 25 || 15 }}
     strategy:
       fail-fast: false
       matrix:
-        sanitizers: ["", "address,undefined", "thread"]
+        include:
+          - label: release
+            build_type: Release
+            sanitizers: ""
+            extra_flags: ""
+          - label: debug
+            build_type: Debug
+            sanitizers: ""
+            extra_flags: "-D_GLIBCXX_ASSERTIONS"
+          - label: asan-ubsan
+            build_type: RelWithDebInfo
+            sanitizers: "address,undefined"
+            extra_flags: "-fno-sanitize-recover=all"
+          - label: tsan
+            build_type: RelWithDebInfo
+            sanitizers: "thread"
+            extra_flags: "-fno-sanitize-recover=all"
     steps:
       - uses: actions/checkout@v4
       - name: Install GCC 15 and Ninja
@@ -25,94 +54,160 @@ jobs:
         with:
           cmake-version: "4.x"
       - name: Configure
-        run: >
-          cmake -B build -G Ninja
-          -DCMAKE_CXX_COMPILER=g++-15
-          -DCMAKE_BUILD_TYPE=Release
-          -DRANDOM_SANITIZERS="${{ matrix.sanitizers }}"
+        run: |
+          CXX_FLAGS=()
+          if [ -n "${{ matrix.extra_flags }}" ]; then
+            CXX_FLAGS+=("${{ matrix.extra_flags }}")
+          fi
+          cmake -B build -G Ninja \
+            -DCMAKE_CXX_COMPILER=g++-15 \
+            -DCMAKE_BUILD_TYPE="${{ matrix.build_type }}" \
+            -DRANDOM_SANITIZERS="${{ matrix.sanitizers }}" \
+            -DCMAKE_CXX_FLAGS="${CXX_FLAGS[*]}"
       - name: Build
         run: cmake --build build -j
       - name: Test
+        env:
+          ASAN_OPTIONS: "detect_leaks=1:halt_on_error=1:strict_string_checks=1"
         run: |
           if [ "${{ matrix.sanitizers }}" = "thread" ]; then
-            ./build/random_tests --only parallel noise global
+            ./build/random_tests parallel noise global v12 v13
           else
             ctest --test-dir build --output-on-failure
           fi
 
   linux-clang:
-    name: Linux Clang (${{ matrix.stdlib }}, ${{ matrix.sanitizers || 'release' }})
+    name: Linux Clang (${{ matrix.label }})
     runs-on: ubuntu-24.04
+    timeout-minutes: ${{ matrix.sanitizers != '' && 25 || 15 }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - stdlib: libstdc++
+          - label: libstdc++-release
+            stdlib: libstdc++
+            build_type: Release
             sanitizers: ""
-          - stdlib: libc++
+          - label: libc++-release
+            stdlib: libc++
+            build_type: Release
             sanitizers: ""
-          - stdlib: libc++
+          - label: libc++-asan-ubsan
+            stdlib: libc++
+            build_type: RelWithDebInfo
             sanitizers: "address,undefined"
     steps:
       - uses: actions/checkout@v4
-      - name: Install Clang and Ninja
+      - name: Install Clang 20, clang-scan-deps, stdlib, and Ninja
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang-20 libc++-20-dev libc++abi-20-dev ninja-build
+          sudo apt-get install -y ca-certificates curl gnupg lsb-release software-properties-common ninja-build
+          # Add LLVM 20 apt repository for Ubuntu 24.04 (noble)
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] http://apt.llvm.org/$(lsb_release -cs)/ llvm-toolchain-$(lsb_release -cs)-20 main" | sudo tee /etc/apt/sources.list.d/llvm-20.list
+          if [ "${{ matrix.stdlib }}" = "libstdc++" ]; then
+            sudo add-apt-repository -y ppa:ubuntu-toolchain-r/test
+          fi
+          sudo apt-get update
+          PKGS=(clang-20 clang-tools-20)
+          if [ "${{ matrix.stdlib }}" = "libc++" ]; then
+            PKGS+=(libc++-20-dev libc++abi-20-dev)
+          else
+            PKGS+=(g++-15 libstdc++-15-dev)
+          fi
+          sudo apt-get install -y "${PKGS[@]}"
       - name: Install CMake 4.5+
         uses: jwlawson/actions-setup-cmake@v2
         with:
           cmake-version: "4.x"
       - name: Configure
         run: |
-          EXTRA=""
+          CXX_FLAGS=()
+          LINK_FLAGS=()
           if [ "${{ matrix.stdlib }}" = "libc++" ]; then
-            EXTRA="-DCMAKE_CXX_FLAGS=-stdlib=libc++"
+            CXX_FLAGS+=("-stdlib=libc++")
+            LINK_FLAGS+=("-stdlib=libc++")
           fi
           if [ "${{ matrix.sanitizers }}" = "address,undefined" ]; then
-            EXTRA="$EXTRA -fno-vectorize"
+            CXX_FLAGS+=("-fno-vectorize" "-fno-sanitize-recover=all")
           fi
+          SCAN_DEPS="$(command -v clang-scan-deps-20)"
           cmake -B build -G Ninja \
             -DCMAKE_CXX_COMPILER=clang++-20 \
-            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_COMPILER_CLANG_SCAN_DEPS="$SCAN_DEPS" \
+            -DCMAKE_BUILD_TYPE="${{ matrix.build_type }}" \
             -DRANDOM_SANITIZERS="${{ matrix.sanitizers }}" \
-            $EXTRA
+            -DCMAKE_CXX_FLAGS="${CXX_FLAGS[*]}" \
+            -DCMAKE_EXE_LINKER_FLAGS="${LINK_FLAGS[*]}"
       - name: Build
         run: cmake --build build -j
       - name: Test
+        env:
+          ASAN_OPTIONS: "detect_leaks=1:halt_on_error=1:strict_string_checks=1"
         run: ctest --test-dir build --output-on-failure
 
   macos-arm64:
-    name: macOS ARM64 Clang (libc++)
+    name: macOS ARM64 Clang (${{ matrix.label }})
     runs-on: macos-15
+    timeout-minutes: ${{ matrix.sanitizers != '' && 25 || 15 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: release
+            build_type: Release
+            sanitizers: ""
+          - label: asan-ubsan
+            build_type: RelWithDebInfo
+            sanitizers: "address,undefined"
     steps:
       - uses: actions/checkout@v4
-      - name: Install LLVM, CMake, Ninja
-        run: brew install llvm cmake ninja
+      - name: Install LLVM and Ninja
+        run: brew install llvm ninja
+      - name: Install CMake 4.5+
+        uses: jwlawson/actions-setup-cmake@v2
+        with:
+          cmake-version: "4.x"
       - name: Configure
         run: |
-          LLVM_PREFIX=$(brew --prefix llvm)
+          LLVM_PREFIX="$(brew --prefix llvm)"
+          CXX_FLAGS=()
+          if [ "${{ matrix.sanitizers }}" = "address,undefined" ]; then
+            CXX_FLAGS+=("-fno-vectorize" "-fno-sanitize-recover=all")
+          fi
           cmake -B build -G Ninja \
             -DCMAKE_CXX_COMPILER="$LLVM_PREFIX/bin/clang++" \
+            -DCMAKE_CXX_COMPILER_CLANG_SCAN_DEPS="$LLVM_PREFIX/bin/clang-scan-deps" \
             -DCMAKE_CXX_STDLIB_MODULES_JSON="$LLVM_PREFIX/lib/c++/libc++.modules.json" \
-            -DCMAKE_BUILD_TYPE=Release
+            -DCMAKE_EXE_LINKER_FLAGS="-L$LLVM_PREFIX/lib/c++ -Wl,-rpath,$LLVM_PREFIX/lib/c++" \
+            -DCMAKE_BUILD_TYPE="${{ matrix.build_type }}" \
+            -DRANDOM_SANITIZERS="${{ matrix.sanitizers }}" \
+            -DCMAKE_CXX_FLAGS="${CXX_FLAGS[*]}"
       - name: Build
         run: cmake --build build -j
       - name: Test
+        env:
+          ASAN_OPTIONS: "halt_on_error=1:detect_leaks=0:strict_string_checks=1"
         run: ctest --test-dir build --output-on-failure
 
   windows-msvc:
     name: Windows MSVC
     runs-on: windows-2022
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - name: Install CMake 4.5+ and Ninja
+      - name: Install CMake 4.5+
         uses: jwlawson/actions-setup-cmake@v2
         with:
           cmake-version: "4.x"
+      - name: Install Ninja
+        uses: seanmiddleditch/gha-setup-ninja@v5
       - uses: ilammy/msvc-dev-cmd@v1
       - name: Configure
-        run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+        run: >
+          cmake -B build -G Ninja
+          -DCMAKE_CXX_COMPILER=cl
+          -DCMAKE_BUILD_TYPE=Release
       - name: Build
         run: cmake --build build -j
       - name: Test

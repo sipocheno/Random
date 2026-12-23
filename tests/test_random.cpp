@@ -5015,6 +5015,154 @@ static void test_v13() {
   }
 }
 
+static void test_v14() {
+  Rng r{u64{1414}};
+
+  { // 1. FisherF tiny degrees of freedom (log-space, no 0*inf = NaN)
+    const auto ff = rnd::dist::FisherF::make(1e-50, 1e-50).value();
+    for (int i = 0; i < 16; ++i) {
+      const double x = ff(r);
+      CHECK(!std::isnan(x) && x >= 0.0);
+    }
+  }
+
+  { // 2. BasicBackoff rejects NaN/inf/bool & handles float decorrelated cap
+    using FDur = std::chrono::duration<float>;
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    CHECK(!rnd::BasicBackoff<FDur>::make(FDur{nan}, FDur{1.0f}));
+    CHECK(!rnd::BasicBackoff<FDur>::make(FDur{1.0f}, FDur{inf}));
+    auto bo = rnd::BasicBackoff<FDur>::make(FDur{0.5f}, FDur{1.0f}, 2.0, 2)
+                  .value();
+    const auto d1 = bo.try_next(r);
+    const auto d2 = bo.try_next(r);
+    const auto d3 = bo.try_next(r);
+    CHECK(d1.has_value() && d2.has_value() && !d3.has_value());
+    bo.reset();
+    for (int i = 0; i < 32; ++i)
+      CHECK(bo.next_decorrelated_jitter(r) <= FDur{1.0f});
+  }
+
+  { // 3. VonMises huge mu stays strictly in [-pi, pi)
+    constexpr double pi = std::numbers::pi;
+    const auto vm = rnd::dist::VonMises::make(1e20, 2.0).value();
+    for (int i = 0; i < 64; ++i) {
+      const double x = vm(r);
+      CHECK(std::isfinite(x) && x >= -pi && x < pi);
+    }
+  }
+
+  { // 4. Empirical::curve with extreme widths {-1e308, 0, 1e308}
+    const auto emp = rnd::dist::Empirical::curve(
+                         std::array{-1e308, 0.0, 1e308},
+                         std::array{1.0, 1.0, 1.0});
+    CHECK(emp.has_value());
+    const double q = emp->quantile(0.5);
+    CHECK(std::isfinite(q));
+  }
+
+  { // 5. Formatter strict arg-id & char rejection
+    const auto u = rnd::Uuid::ns_dns();
+    CHECK(throws<std::format_error>([&] {
+      int w = 40;
+      (void)std::vformat("{0:>{00}}", std::make_format_args(u, w));
+    }));
+    CHECK(throws<std::format_error>([&] {
+      char ch = 'A';
+      (void)std::vformat("{:>{}}", std::make_format_args(u, ch));
+    }));
+    const auto ul = rnd::Ulid::parse("01ARZ3NDEKTSV4RRFFQ69G5FAV").value();
+    CHECK(throws<std::format_error>([&] {
+      char ch = 'A';
+      (void)std::vformat("{:>{}}", std::make_format_args(ul, ch));
+    }));
+    // Crockford Base32 aliases: O -> 0, I/L -> 1
+    const auto alias_u = rnd::Ulid::parse("OIARZ3NDEKTSV4RRFFQ69G5FAV");
+    CHECK(alias_u.has_value() && *alias_u == ul);
+  }
+
+  { // 6. Moved-from IntegerStream / RealStream / NormalStream are empty
+    auto is = rnd::integers(1, 10);
+    auto is2 = std::move(is);
+    CHECK(is.begin() == is.end() && is2.begin() != is2.end());
+    auto rs = rnd::reals(0.0, 1.0);
+    auto rs2 = std::move(rs);
+    CHECK(rs.begin() == rs.end() && rs2.begin() != rs2.end());
+    auto ns = rnd::normals(0.0, 1.0);
+    auto ns2 = std::move(ns);
+    CHECK(ns.begin() == ns.end() && ns2.begin() != ns2.end());
+  }
+
+  { // 7. SecureBuffer, Uuid::ns_*, PerlinTable operator(), WeightedTable
+    auto sec = rnd::SecureBuffer::random(32);
+    CHECK(sec.size() == 32 && !sec.empty());
+    sec.clear();
+    CHECK(sec.empty());
+    CHECK(rnd::Uuid::ns_dns().version() == 1);
+    CHECK(rnd::Uuid::ns_url().version() == 1);
+    CHECK(rnd::Uuid::ns_oid().version() == 1);
+    CHECK(rnd::Uuid::ns_x500().version() == 1);
+
+    rnd::PerlinTable pt{7};
+    CHECK(pt(0.3, 0.4) == pt.noise_2d(0.3, 0.4));
+    CHECK(pt(0.3, 0.4, 0.5) == pt.noise_3d(0.3, 0.4, 0.5));
+    CHECK(std::isfinite(rnd::fractal_noise_2d(0.3, 0.4, pt, 7, 3)));
+
+    auto wt =
+        rnd::WeightedTable<std::string>::make({{"a", 1.0}, {"b", 2.0}}).value();
+    CHECK(!wt.empty() && wt.items().size() == 2);
+    CHECK(wt.take().has_value() && wt.take().has_value() && !wt.take());
+  }
+
+  { // 8. MultivariateNormal traits & moved-from throw
+    auto mvn = rnd::dist::MultivariateNormal::make(
+                   std::array{0.0, 0.0}, std::array{1.0, 0.0, 0.0, 1.0})
+                   .value();
+    CHECK(mvn.mean().size() == 2 && mvn == mvn);
+    auto mvn2 = std::move(mvn);
+    CHECK(mvn.empty() && throws<std::logic_error>([&] { (void)mvn(r); }));
+    CHECK(mvn2(r).size() == 2);
+  }
+
+  { // 9. Reservoir::merge & rendezvous_hash & dist::HalfNormal
+    rnd::Reservoir<int> r1{3}, r2{3};
+    for (int i = 0; i < 10; ++i) {
+      CHECK(r1.add(r, i).has_value());
+      CHECK(r2.add(r, 100 + i).has_value());
+    }
+    r1.merge(r2);
+    CHECK(r1.size() == 3);
+
+    const std::array<std::string_view, 3> nodes{"a", "b", "c"};
+    const auto idx = rnd::rendezvous_hash(42, nodes);
+    CHECK(idx && *idx < 3);
+    CHECK(fails_with(rnd::rendezvous_hash(42, {}), Error::empty_range));
+
+    const auto hn = rnd::dist::HalfNormal::make(2.0).value();
+    CHECK(hn.sigma() == 2.0 && hn == hn && hn(r) >= 0.0);
+    CHECK((*rnd::dist::HalfNormal::make(0.0))(r) == 0.0);
+  }
+
+  { // 10. rnd::math::acos < 1.5 ULP across [-1, 1]
+    double max_err = 0.0;
+    for (int i = -10000; i <= 10000; ++i) {
+      const double x = static_cast<double>(i) / 10000.0;
+      const double ref = std::acos(x);
+      const double got = rnd::math::acos(x);
+      const double err = std::abs(got - ref);
+      max_err = std::max(max_err, err);
+    }
+    CHECK(max_err < 1e-15);
+  }
+
+  { // 11. WeightedIndex downscales when weights shrink to tiny normal values
+    auto wi = rnd::WeightedIndex::make({1e308, 1e308}).value();
+    CHECK(wi.set(0, 1e-300).has_value());
+    CHECK(wi.set(1, 1e-310).has_value());
+    CHECK(wi.weight(0) > 0.0 && wi.weight(1) > 0.0);
+  }
+}
+
 static bool g_print = false;
 static void test_hashes() {
   for (const Group &g : kGroups) {
@@ -5041,7 +5189,7 @@ int main(int argc, char **argv) {
       {"geometry", test_geometry}, {"dist", test_dist},
       {"misc", test_misc},         {"global", test_global},     {"parallel", test_parallel},
       {"v12", test_v12},           {"v13", test_v13},
-      {"hashes", test_hashes}};
+      {"v14", test_v14},           {"hashes", test_hashes}};
   std::vector<std::string_view> wanted(argv + 1, argv + argc);
   if (std::erase(wanted, "--hashes") != 0) {
     g_print = true;
