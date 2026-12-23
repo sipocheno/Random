@@ -37,16 +37,6 @@ jobs:
             build_type: Debug
             sanitizers: ""
             extra_flags: "-D_GLIBCXX_ASSERTIONS"
-          - gcc: 15
-            label: asan-ubsan
-            build_type: RelWithDebInfo
-            sanitizers: "address,undefined"
-            extra_flags: "-fno-sanitize-recover=all"
-          - gcc: 15
-            label: tsan
-            build_type: RelWithDebInfo
-            sanitizers: "thread"
-            extra_flags: "-fno-sanitize-recover=all"
           - gcc: 16
             label: release
             build_type: Release
@@ -57,6 +47,16 @@ jobs:
             build_type: Debug
             sanitizers: ""
             extra_flags: "-D_GLIBCXX_ASSERTIONS"
+          - gcc: 16
+            label: asan-ubsan
+            build_type: RelWithDebInfo
+            sanitizers: "address,undefined"
+            extra_flags: "-fno-sanitize-recover=all"
+          - gcc: 16
+            label: tsan
+            build_type: RelWithDebInfo
+            sanitizers: "thread"
+            extra_flags: "-fno-sanitize-recover=all"
     steps:
       - uses: actions/checkout@v4
         with:
