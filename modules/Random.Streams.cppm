@@ -161,12 +161,11 @@ public:
       return *this;
     }
     void operator++(int) { ++*this; }
-    [[nodiscard]] friend bool operator==(const Iterator &it,
-                                         std::default_sentinel_t) {
-      if (!it.view_)
+    [[nodiscard]] bool operator==(std::default_sentinel_t) const {
+      if (!view_)
         return true; // a default-constructed iterator is at the end
-      it.view_->fetch();
-      return !it.view_->current_.has_value();
+      view_->fetch();
+      return !view_->current_.has_value();
     }
 
   private:
