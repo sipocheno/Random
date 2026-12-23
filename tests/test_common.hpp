@@ -175,4 +175,5 @@ void test_v12();
 void test_v13();
 void test_v14();
 void test_v15();
+void test_audit();
 void test_hashes();

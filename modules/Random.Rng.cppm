@@ -22,6 +22,24 @@ import :streams;
 
 export namespace rnd {
 
+/// Detailed result of rolling a DiceSpec (individual dice, kept/dropped mask,
+/// explosion counts, natural max/1 detection, and success count).
+struct RollDetail {
+  struct Die {
+    std::int64_t value = 0; ///< total value for this die (including explosions)
+    std::vector<std::int64_t> chain; ///< individual rolls (length > 1 if exploded/rerolled)
+    bool kept = true;
+    bool exploded = false;
+    bool rerolled = false;
+  };
+  std::int64_t total = 0;
+  std::int64_t modifier = 0;
+  std::int64_t successes = 0;
+  std::vector<Die> dice;
+  bool natural_max = false;
+  bool natural_one = false;
+};
+
 // ---------------------------------------------------------------------- Rng --
 
 /// The main class. Wraps any engine and is itself a URBG
@@ -673,7 +691,8 @@ public:
   }
 
   /// `count` distinct integers from [lo, hi] (random order). The full 64-bit
-  /// range works too.
+  /// range works too. Uses dense iota + partial_shuffle when count > span / 8
+  /// and span fits comfortably in memory (<= 2^24).
   template <integer_type T>
   [[nodiscard]] std::vector<T> distinct(T lo, T hi, std::size_t count) {
     if (hi < lo)
@@ -683,6 +702,15 @@ public:
     std::uint64_t k = count;
     if (span != std::numeric_limits<std::uint64_t>::max())
       k = std::min(k, span + 1);
+    if (span <= (std::uint64_t{1} << 24) && k > span / 8) {
+      const auto total = static_cast<std::size_t>(span + 1);
+      std::vector<T> pool(total);
+      for (std::size_t i = 0; i < total; ++i)
+        pool[i] = static_cast<T>(base + i);
+      partial_shuffle(pool, static_cast<std::size_t>(k));
+      pool.resize(static_cast<std::size_t>(k));
+      return pool;
+    }
     auto stream =
         DistinctStream<Rng>::inclusive(this, span, static_cast<std::size_t>(k));
     std::vector<T> out;
@@ -804,6 +832,74 @@ public:
     }
     std::ranges::generate(out, [&] { return real(lo, hi); });
     return out;
+  }
+
+  // ---- batch API ----
+
+  /// Fills `out` with raw 64-bit outputs (fast path for Xoshiro256x4 /
+  /// Philox4x32 / Philox4x64).
+  constexpr void fill_u64(std::span<std::uint64_t> out) {
+    if constexpr (std::same_as<Engine, Xoshiro256x4> ||
+                  std::same_as<Engine, Philox4x32> ||
+                  std::same_as<Engine, Philox4x64>) {
+      engine_.fill(out);
+    } else {
+      for (std::uint64_t &w : out)
+        w = next_u64();
+    }
+  }
+
+  /// Fills `out` with uniform floating-point values in [0, 1).
+  template <std::floating_point F> constexpr void fill_unit(std::span<F> out) {
+    if constexpr (std::same_as<Engine, Xoshiro256x4> &&
+                  std::same_as<F, double>) {
+      engine_.fill_unit(out);
+    } else {
+      for (F &v : out)
+        v = unit<F>();
+    }
+  }
+
+  /// Fills `out` with uniform floating-point values in [lo, hi).
+  template <std::floating_point F>
+  constexpr void fill_uniform(std::span<F> out, F lo, F hi) {
+    if (!detail::is_finite(lo) || !detail::is_finite(hi)) {
+      std::ranges::fill(out, std::numeric_limits<F>::quiet_NaN());
+      return;
+    }
+    if (hi < lo)
+      std::swap(lo, hi);
+    if (lo == hi) {
+      std::ranges::fill(out, lo);
+      return;
+    }
+    if constexpr (std::same_as<Engine, Xoshiro256x4> &&
+                  std::same_as<F, double>) {
+      engine_.fill_unit(out);
+      const double width = hi - lo;
+      const bool finite_width = width <= std::numeric_limits<double>::max();
+      for (double &u : out) {
+        const double v = finite_width
+                             ? lo + detail::mul(width, u)
+                             : detail::mul(u, hi) + detail::mul(1.0 - u, lo);
+        u = v >= hi ? detail::step_down(hi, lo) : v;
+      }
+      return;
+    }
+    for (F &v : out)
+      v = real<F>(lo, hi);
+  }
+
+  /// Fills `out` with normal(mean, stddev) values (AS241, bit-identical to
+  /// calling normal() in a loop).
+  template <std::floating_point F>
+  void fill_normal(std::span<F> out, F mean = 0, F stddev = 1) {
+    if (!detail::is_finite(mean) || !detail::is_finite(stddev) || stddev < 0) {
+      std::ranges::fill(out, std::numeric_limits<F>::quiet_NaN());
+      return;
+    }
+    for (F &v : out)
+      v = normal<F>(mean, stddev);
   }
 
 #ifdef __cpp_lib_mdspan // libstdc++ 15 has no <mdspan>
@@ -1194,7 +1290,7 @@ public:
   /// Triangular distribution on [lo, hi] with the peak at `mode`.
   [[nodiscard]] std::expected<double, Error> triangular(double lo, double mode,
                                                         double hi) {
-    if (!(lo <= mode && mode <= hi && std::isfinite(hi - lo)))
+    if (!(lo <= mode && mode <= hi && detail::is_finite(hi - lo)))
       return std::unexpected{Error::out_of_range};
     if (lo == hi)
       return lo;
@@ -1405,26 +1501,14 @@ public:
     return string(length, charset::base64url);
   }
 
-  /// ULID: 26 Crockford base32 characters, 48-bit milliseconds then 80 random
-  /// bits, so text order follows time. Not monotonic within one millisecond.
+  /// ULID: 128-bit sortable identifier (48-bit Unix ms + 80 random bits).
+  /// Use .to_string() for the 26-char Crockford base32 text representation.
   /// Times before 1970 or past the 48 bits are clamped, as in uuid_v7().
   template <class Duration>
-  [[nodiscard]] std::string ulid(std::chrono::sys_time<Duration> when) {
-    constexpr std::string_view digits = charset::crockford_base32;
-    std::string out(26, '0');
-    const auto put = [&](std::size_t first, std::size_t count,
-                         std::uint64_t value) {
-      for (std::size_t i = count; i-- > 0; value >>= 5)
-        out[first + i] = digits[static_cast<std::size_t>(value & 31u)];
-    };
-    put(0, 10, detail::clamped_milliseconds(when));
-    put(10, 8, next_u64() >> 24);
-    put(18, 8, next_u64() >> 24);
-    return out;
+  [[nodiscard]] Ulid ulid(std::chrono::sys_time<Duration> when) {
+    return UlidGenerator::once(*this, when);
   }
-  [[nodiscard]] std::string ulid() {
-    return ulid(std::chrono::system_clock::now());
-  }
+  [[nodiscard]] Ulid ulid() { return ulid(std::chrono::system_clock::now()); }
 
   // ---- Poisson ----
 
@@ -1629,7 +1713,7 @@ public:
     // rest[i] = sum of values[i..]: summing from the back keeps tiny tails
     // exact. Near DBL_MAX scale down by max_w (or power of two) so sums cannot
     // overflow.
-    if (!std::isfinite(total)) {
+    if (!detail::is_finite(total)) {
       for (double &v : values)
         v /= max_w;
     } else if (total > 0x1p900) {
@@ -1909,12 +1993,8 @@ public:
     if (sides == 1)
       return std::int64_t{count};
     std::int64_t sum = 0;
-    for (std::uint32_t i = 0; i < count; ++i) {
-      const std::int64_t face = integer<std::int64_t>(1, sides);
-      if (face > std::numeric_limits<std::int64_t>::max() - sum)
-        return std::numeric_limits<std::int64_t>::max();
-      sum += face;
-    }
+    for (std::uint32_t i = 0; i < count; ++i)
+      sum = detail::saturating_add(sum, integer<std::int64_t>(1, sides));
     return sum;
   }
 
@@ -1955,45 +2035,162 @@ public:
         [&](const DiceSpec &d) { return roll(d, approx_above); });
   }
 
+  /// Detailed roll returning every die's raw/chain values, kept/dropped status,
+  /// explosion/reroll flags, natural max/1 detection, and success count.
+  [[nodiscard]] RollDetail roll_detailed(const DiceSpec &spec) {
+    const std::uint32_t count = spec.count(), sides = spec.sides(),
+                        keep = spec.keep();
+    const bool exploding = spec.exploding(), fudge = spec.fudge();
+    const bool reroll = spec.reroll(), reroll_once = spec.reroll_once();
+    const std::uint32_t reroll_max = spec.reroll_max();
+    const std::uint32_t max_exp = spec.max_explosions();
+
+    RollDetail detail;
+    detail.modifier = spec.modifier();
+    detail.dice.reserve(count);
+
+    const auto roll_face = [&]() -> std::int64_t {
+      return fudge ? integer<std::int64_t>(-1, 1)
+                   : integer<std::int64_t>(1, sides);
+    };
+
+    for (std::uint32_t i = 0; i < count; ++i) {
+      RollDetail::Die die;
+      std::int64_t face = roll_face();
+      die.chain.push_back(face);
+      if (reroll && face <= static_cast<std::int64_t>(reroll_max)) {
+        die.rerolled = true;
+        if (reroll_once) {
+          face = roll_face();
+          die.chain.push_back(face);
+        } else {
+          for (int r = 0;
+               r < 100 && face <= static_cast<std::int64_t>(reroll_max); ++r) {
+            face = roll_face();
+            die.chain.push_back(face);
+          }
+        }
+      }
+      std::int64_t total = face;
+      if (exploding && face == static_cast<std::int64_t>(sides)) {
+        die.exploded = true;
+        for (std::uint32_t extra = 0;
+             face == static_cast<std::int64_t>(sides) && extra < max_exp;
+             ++extra) {
+          face = roll_face();
+          die.chain.push_back(face);
+          total = detail::saturating_add(total, face);
+        }
+      }
+      die.value = total;
+      detail.dice.push_back(std::move(die));
+    }
+
+    if (keep != 0) {
+      std::vector<std::size_t> order(count);
+      for (std::size_t i = 0; i < count; ++i)
+        order[i] = i;
+      const auto kth = order.begin() + static_cast<std::ptrdiff_t>(keep);
+      const auto cmp = [&](std::size_t a, std::size_t b) {
+        return spec.keep_highest() ? detail.dice[a].value > detail.dice[b].value
+                                   : detail.dice[a].value < detail.dice[b].value;
+      };
+      std::ranges::nth_element(order, kth, cmp);
+      for (std::size_t i = keep; i < count; ++i)
+        detail.dice[order[i]].kept = false;
+    }
+
+    std::int64_t sum = 0;
+    std::int64_t successes = 0;
+    bool all_max = !detail.dice.empty();
+    bool all_one = !detail.dice.empty();
+    const std::int64_t max_face = fudge ? 1 : static_cast<std::int64_t>(sides);
+    const std::int64_t min_face = fudge ? -1 : 1;
+    for (const auto &die : detail.dice) {
+      if (!die.kept)
+        continue;
+      sum = detail::saturating_add(sum, die.value);
+      if (spec.count_successes() && die.value >= spec.success_threshold())
+        ++successes;
+      const std::int64_t first_face = die.chain.back();
+      if (first_face != max_face)
+        all_max = false;
+      if (first_face != min_face)
+        all_one = false;
+    }
+    detail.successes = successes;
+    detail.natural_max = all_max;
+    detail.natural_one = all_one;
+    detail.total = detail::saturating_add(
+        spec.count_successes() ? successes : sum, spec.modifier());
+    return detail;
+  }
+
   /// The same for an already parsed expression: rng.roll("4d6kh3+2"_dice).
   [[nodiscard]] std::int64_t
   roll(const DiceSpec &spec,
        std::uint32_t approx_above = std::numeric_limits<std::uint32_t>::max()) {
     const std::uint32_t count = spec.count(), sides = spec.sides(),
                         keep = spec.keep();
-    const bool exploding = spec.exploding();
+    const bool exploding = spec.exploding(), fudge = spec.fudge();
+    const bool reroll = spec.reroll(), reroll_once = spec.reroll_once();
+    const std::uint32_t reroll_max = spec.reroll_max();
+    const std::uint32_t max_exp = spec.max_explosions();
+    const bool count_succ = spec.count_successes();
+
+    const auto roll_face = [&]() -> std::int64_t {
+      return fudge ? integer<std::int64_t>(-1, 1)
+                   : integer<std::int64_t>(1, sides);
+    };
 
     const auto one_die = [&] {
-      std::int64_t face = integer<std::int64_t>(1, sides);
+      std::int64_t face = roll_face();
+      if (reroll && face <= static_cast<std::int64_t>(reroll_max)) {
+        if (reroll_once) {
+          face = roll_face();
+        } else {
+          for (int r = 0;
+               r < 100 && face <= static_cast<std::int64_t>(reroll_max); ++r)
+            face = roll_face();
+        }
+      }
       std::int64_t total = face;
-      for (int extra = 0; exploding && face == sides && extra < 100; ++extra) {
-        face = integer<std::int64_t>(1, sides);
-        total += face;
+      for (std::uint32_t extra = 0;
+           exploding && face == static_cast<std::int64_t>(sides) &&
+           extra < max_exp;
+           ++extra) {
+        face = roll_face();
+        total = detail::saturating_add(total, face);
       }
       return total;
     };
 
-    if (keep == 0 && !exploding && count > approx_above)
-      return dice_approx(count, sides) + spec.modifier();
+    if (keep == 0 && !exploding && !fudge && !reroll && !count_succ &&
+        count > approx_above)
+      return detail::saturating_add(dice_approx(count, sides), spec.modifier());
 
     std::int64_t sum = 0;
     if (keep != 0) {
       std::vector<std::int64_t> rolls(count);
       std::ranges::generate(rolls, one_die);
-      // Only the set of kept dice matters, not their order: O(count) on
-      // average.
       const auto kth = rolls.begin() + static_cast<std::ptrdiff_t>(keep);
       if (spec.keep_highest())
         std::ranges::nth_element(rolls, kth, std::ranges::greater{});
       else
         std::ranges::nth_element(rolls, kth);
       for (const std::int64_t value : rolls | std::views::take(keep))
-        sum += value;
+        sum = detail::saturating_add(
+            sum, count_succ ? (value >= spec.success_threshold() ? 1 : 0)
+                            : value);
     } else {
-      for (std::uint32_t i = 0; i < count; ++i)
-        sum += one_die();
+      for (std::uint32_t i = 0; i < count; ++i) {
+        const std::int64_t value = one_die();
+        sum = detail::saturating_add(
+            sum, count_succ ? (value >= spec.success_threshold() ? 1 : 0)
+                            : value);
+      }
     }
-    return sum + spec.modifier();
+    return detail::saturating_add(sum, spec.modifier());
   }
 
 private:
@@ -2332,11 +2529,15 @@ secure_password(std::size_t length, std::span<const std::string_view> classes) {
 }
 
 /// Move-only RAII buffer for sensitive bytes/secrets; always wiped with
-/// detail::secure_zero() on destruction or clear().
+/// detail::secure_zero() on destruction or clear(), with best-effort OS memory
+/// locking (mlock/VirtualLock) and MADV_DONTDUMP/MADV_WIPEONFORK on Linux.
 class SecureBuffer {
 public:
   SecureBuffer() = default;
-  explicit SecureBuffer(std::size_t n) : data_(n) {}
+  explicit SecureBuffer(std::size_t n) : data_(n) {
+    if (!data_.empty())
+      detail::harden_secret_memory(data_.data(), data_.size());
+  }
   SecureBuffer(const SecureBuffer &) = delete;
   SecureBuffer &operator=(const SecureBuffer &) = delete;
   SecureBuffer(SecureBuffer &&other) noexcept : data_{std::move(other.data_)} {}
@@ -2359,6 +2560,18 @@ public:
   [[nodiscard]] std::span<const std::byte> span() const noexcept {
     return data_;
   }
+  [[nodiscard]] std::byte *data() noexcept { return data_.data(); }
+  [[nodiscard]] const std::byte *data() const noexcept { return data_.data(); }
+  [[nodiscard]] auto begin() noexcept { return data_.begin(); }
+  [[nodiscard]] auto end() noexcept { return data_.end(); }
+  [[nodiscard]] auto begin() const noexcept { return data_.begin(); }
+  [[nodiscard]] auto end() const noexcept { return data_.end(); }
+  [[nodiscard]] std::byte &operator[](std::size_t i) noexcept {
+    return data_[i];
+  }
+  [[nodiscard]] const std::byte &operator[](std::size_t i) const noexcept {
+    return data_[i];
+  }
   [[nodiscard]] std::size_t size() const noexcept { return data_.size(); }
   [[nodiscard]] bool empty() const noexcept { return data_.empty(); }
   void clear() noexcept {
@@ -2368,11 +2581,57 @@ public:
 
 private:
   void wipe() noexcept {
-    if (!data_.empty())
+    if (!data_.empty()) {
       detail::secure_zero(data_.data(), data_.size());
+      detail::unharden_secret_memory(data_.data(), data_.size());
+    }
   }
   std::vector<std::byte> data_;
 };
+
+/// Explicit cryptographic API namespace (all generators backed by the
+/// fork-safe, fast-key-erasure ChaCha20Rng CSPRNG).
+namespace crypto {
+
+/// Constant-time equality comparison for secrets, tags, and tokens.
+[[nodiscard]] inline bool
+constant_time_equal(std::span<const std::byte> a,
+                    std::span<const std::byte> b) noexcept {
+  if (a.size() != b.size())
+    return false;
+  unsigned char diff = 0;
+  for (std::size_t i = 0; i < a.size(); ++i)
+    diff |= static_cast<unsigned char>(a[i] ^ b[i]);
+  return diff == 0;
+}
+
+[[nodiscard]] inline std::vector<std::byte> bytes(std::size_t n) {
+  return secure_bytes(n);
+}
+[[nodiscard]] inline std::expected<std::string, Error>
+password(std::size_t length, std::span<const std::string_view> classes) {
+  return secure_password(length, classes);
+}
+[[nodiscard]] inline std::expected<std::string, Error> password(
+    std::size_t length,
+    std::initializer_list<std::string_view> classes = {
+        charset::lower, charset::upper, charset::digits, charset::symbols}) {
+  return secure_password(length, classes);
+}
+[[nodiscard]] inline std::string nanoid(std::size_t length = 21) {
+  return secure_nanoid(length);
+}
+[[nodiscard]] inline Uuid uuid_v4() { return secure_uuid_v4(); }
+[[nodiscard]] inline Uuid uuid_v7() { return secure_uuid_v7(); }
+[[nodiscard]] inline std::string token_hex(std::size_t entropy_bits = 256) {
+  return rnd::token_hex(entropy_bits);
+}
+[[nodiscard]] inline std::string
+token_base64url(std::size_t entropy_bits = 128) {
+  return rnd::token_base64url(entropy_bits);
+}
+
+} // namespace crypto
 
 } // namespace rnd
 

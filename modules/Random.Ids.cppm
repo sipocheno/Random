@@ -156,6 +156,101 @@ struct Uuid {
     return u;
   }
 
+  /// Deterministic RFC 9562 version 3 (MD5 name-based) UUID. Provided for
+  /// compatibility with legacy systems; prefer v5() for new code.
+  [[nodiscard]] static constexpr Uuid v3(const Uuid &ns,
+                                         std::string_view name) noexcept {
+    constexpr std::array<std::uint32_t, 64> s{
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+        5, 9,  14, 20, 5, 9,  14, 20, 5, 9,  14, 20, 5, 9,  14, 20,
+        4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21};
+    constexpr std::array<std::uint32_t, 64> k{
+        0xd76aa478u, 0xe8c7b756u, 0x242070dbu, 0xc1bdceeeu, 0xf57c0fafu,
+        0x4787c62au, 0xa8304613u, 0xfd469501u, 0x698098d8u, 0x8b44f7afu,
+        0xffff5bb1u, 0x895cd7beu, 0x6b901122u, 0xfd987193u, 0xa679438eu,
+        0x49b40821u, 0xf61e2562u, 0xc040b340u, 0x265e5a51u, 0xe9b6c7aau,
+        0xd62f105du, 0x02441453u, 0xd8a1e681u, 0xe7d3fbc8u, 0x21e1cde6u,
+        0xc33707d6u, 0xf4d50d87u, 0x455a14edu, 0xa9e3e905u, 0xfcefa3f8u,
+        0x676f02d9u, 0x8d2a4c8au, 0xfffa3942u, 0x8771f681u, 0x6d9d6122u,
+        0xfde5380cu, 0xa4beea44u, 0x4bdecfa9u, 0xf6bb4b60u, 0xbebfbc70u,
+        0x289b7ec6u, 0xeaa127fau, 0xd4ef3085u, 0x04881d05u, 0xd9d4d039u,
+        0xe6db99e5u, 0x1fa27cf8u, 0xc4ac5665u, 0xf4292244u, 0x432aff97u,
+        0xab9423a7u, 0xfc93a039u, 0x655b59c3u, 0x8f0ccc92u, 0xffeff47du,
+        0x85845dd1u, 0x6fa87e4fu, 0xfe2ce6e0u, 0xa3014314u, 0x4e0811a1u,
+        0xf7537e82u, 0xbd3af235u, 0x2ad7d2bbu, 0xeb86d391u};
+    std::uint32_t a0 = 0x67452301u, b0 = 0xefcdab89u, c0 = 0x98badcfeu,
+                  d0 = 0x10325476u;
+    const std::uint64_t total_len = 16u + static_cast<std::uint64_t>(name.size());
+    const std::uint64_t total_bits = total_len * 8u;
+    const auto byte_at = [&](std::uint64_t idx) constexpr noexcept -> std::uint8_t {
+      if (idx < 16u)
+        return ns.bytes[static_cast<std::size_t>(idx)];
+      if (idx < total_len)
+        return static_cast<std::uint8_t>(
+            name[static_cast<std::size_t>(idx - 16u)]);
+      if (idx == total_len)
+        return 0x80u;
+      return 0u;
+    };
+    const std::uint64_t padded_len = ((total_len + 9u + 63u) / 64u) * 64u;
+    for (std::uint64_t off = 0; off < padded_len; off += 64u) {
+      std::array<std::uint32_t, 16> m{};
+      for (std::size_t i = 0; i < 16; ++i) {
+        const std::uint64_t bi = off + static_cast<std::uint64_t>(i * 4);
+        const auto get =
+            [&](std::uint64_t pos) constexpr noexcept -> std::uint32_t {
+          if (pos >= padded_len - 8u) {
+            const auto shift =
+                static_cast<unsigned>((pos - (padded_len - 8u)) * 8u);
+            return static_cast<std::uint32_t>((total_bits >> shift) & 0xFFu);
+          }
+          return byte_at(pos);
+        };
+        m[i] = get(bi) | (get(bi + 1) << 8) | (get(bi + 2) << 16) |
+               (get(bi + 3) << 24);
+      }
+      std::uint32_t a = a0, b = b0, c = c0, d = d0;
+      for (std::size_t i = 0; i < 64; ++i) {
+        std::uint32_t f = 0;
+        std::size_t g = 0;
+        if (i < 16) {
+          f = (b & c) | ((~b) & d);
+          g = i;
+        } else if (i < 32) {
+          f = (d & b) | ((~d) & c);
+          g = (5 * i + 1) % 16;
+        } else if (i < 48) {
+          f = b ^ c ^ d;
+          g = (3 * i + 5) % 16;
+        } else {
+          f = c ^ (b | (~d));
+          g = (7 * i) % 16;
+        }
+        f += a + k[i] + m[g];
+        a = d;
+        d = c;
+        c = b;
+        b += std::rotl(f, static_cast<int>(s[i]));
+      }
+      a0 += a;
+      b0 += b;
+      c0 += c;
+      d0 += d;
+    }
+    const std::array<std::uint32_t, 4> digest{a0, b0, c0, d0};
+    Uuid u;
+    for (std::size_t i = 0; i < 4; ++i) {
+      u.bytes[i * 4 + 0] = static_cast<std::uint8_t>(digest[i] & 0xFFu);
+      u.bytes[i * 4 + 1] = static_cast<std::uint8_t>((digest[i] >> 8) & 0xFFu);
+      u.bytes[i * 4 + 2] = static_cast<std::uint8_t>((digest[i] >> 16) & 0xFFu);
+      u.bytes[i * 4 + 3] = static_cast<std::uint8_t>((digest[i] >> 24) & 0xFFu);
+    }
+    u.bytes[6] = static_cast<std::uint8_t>((u.bytes[6] & 0x0Fu) | 0x30u);
+    u.bytes[8] = static_cast<std::uint8_t>((u.bytes[8] & 0x3Fu) | 0x80u);
+    return u;
+  }
+
   /// Deterministic RFC 9562 version 5 (SHA-1 name-based) UUID.
   [[nodiscard]] static constexpr Uuid v5(const Uuid &ns,
                                          std::string_view name) noexcept {
@@ -367,50 +462,30 @@ private:
 
 } // namespace rnd
 
-/// std::format("{}", uuid). Supports optional [fill][<|>|^][width][X][B],
-/// including dynamic width ({:{}}). Flags: X (uppercase), B (braces).
-/// String specifiers like precision or '?' are rejected.
-template <> struct std::formatter<rnd::Uuid> {
-  bool uppercase = false;
-  bool braces = false;
+namespace rnd::detail {
+
+// Shared parser/emitter for std::formatter<Uuid> and std::formatter<Ulid>.
+struct IdFormatSpec {
   bool dynamic_width = false;
   char fill_char = ' ';
   char align = 0;
   std::size_t width = 0;
   std::size_t width_arg = 0;
 
-  constexpr auto parse(std::format_parse_context &ctx) {
-    uppercase = braces = dynamic_width = false;
+  template <class ParseCtx>
+  constexpr auto parse_alignment_and_width(ParseCtx &ctx,
+                                           typename ParseCtx::iterator it,
+                                           typename ParseCtx::iterator flags,
+                                           const char *label) {
+    dynamic_width = false;
     fill_char = ' ';
     align = 0;
     width = width_arg = 0;
-    auto it = ctx.begin();
-    int depth = 0;
-    auto end = it;
-    while (end != ctx.end()) {
-      if (*end == '{')
-        ++depth;
-      else if (*end == '}') {
-        if (depth == 0)
-          break;
-        --depth;
-      }
-      ++end;
-    }
-    if (depth != 0)
-      throw std::format_error{"unterminated UUID format specification"};
-    auto flags = end;
-    while (flags != it && (flags[-1] == 'X' || flags[-1] == 'B')) {
-      bool &flag = *--flags == 'X' ? uppercase : braces;
-      if (flag)
-        throw std::format_error{"duplicate UUID format flag"};
-      flag = true;
-    }
     if (it != flags) {
       if ((flags - it) >= 2 &&
           (it[1] == '<' || it[1] == '>' || it[1] == '^')) {
         if (*it == '{')
-          throw std::format_error{"invalid fill character for Uuid"};
+          throw std::format_error{label};
         fill_char = *it++;
         align = *it++;
       } else if (*it == '<' || *it == '>' || *it == '^') {
@@ -422,12 +497,12 @@ template <> struct std::formatter<rnd::Uuid> {
         ++it;
         if (it != flags && *it >= '0' && *it <= '9') {
           if (*it == '0' && (it + 1) != flags && it[1] >= '0' && it[1] <= '9')
-            throw std::format_error{"leading zero in UUID width arg-id"};
+            throw std::format_error{label};
           std::size_t id = 0;
           while (it != flags && *it >= '0' && *it <= '9') {
             const auto d = static_cast<std::size_t>(*it++ - '0');
             if (id > (std::numeric_limits<std::size_t>::max() - d) / 10)
-              throw std::format_error{"UUID width arg-id overflow"};
+              throw std::format_error{label};
             id = id * 10 + d;
           }
           ctx.check_arg_id(id);
@@ -436,55 +511,69 @@ template <> struct std::formatter<rnd::Uuid> {
           width_arg = ctx.next_arg_id();
         }
         if (it == flags || *it != '}')
-          throw std::format_error{"unterminated dynamic width for Uuid"};
+          throw std::format_error{label};
         ++it;
         dynamic_width = true;
+        if constexpr (requires { ctx.check_dynamic_spec_integral(width_arg); })
+          ctx.check_dynamic_spec_integral(width_arg);
       } else {
         if (*it < '1' || *it > '9')
-          throw std::format_error{"invalid UUID format specification"};
+          throw std::format_error{label};
         std::size_t w = 0;
         while (it != flags && *it >= '0' && *it <= '9') {
           const auto digit = static_cast<std::size_t>(*it++ - '0');
           if (w > (std::numeric_limits<std::size_t>::max() - digit) / 10)
-            throw std::format_error{"UUID format width overflow"};
+            throw std::format_error{label};
           w = w * 10 + digit;
         }
         width = w;
       }
     }
     if (it != flags)
-      throw std::format_error{"invalid UUID format specification"};
+      throw std::format_error{label};
+    return it;
+  }
+
+  static constexpr auto find_end(std::format_parse_context &ctx,
+                                 const char *label) {
+    int depth = 0;
+    auto end = ctx.begin();
+    while (end != ctx.end()) {
+      if (*end == '{')
+        ++depth;
+      else if (*end == '}') {
+        if (depth == 0)
+          break;
+        --depth;
+      }
+      ++end;
+    }
+    if (depth != 0)
+      throw std::format_error{label};
     return end;
   }
 
-  template <class Context> auto format(const rnd::Uuid &u, Context &ctx) const {
-    std::array<char, 38> text{};
-    text.front() = '{';
-    text.back() = '}';
-    u.write(std::span{text}.subspan<1, 36>(), uppercase);
-    const std::string_view full{text.data(), text.size()};
-    const std::string_view core = braces ? full : full.substr(1, 36);
+  template <class Context>
+  auto emit(std::string_view core, Context &ctx, const char *label) const {
     std::size_t w = width;
     if (dynamic_width) {
       const auto arg = ctx.arg(width_arg);
       std::visit_format_arg(
           [&](auto &&val) {
             using T = std::decay_t<decltype(val)>;
-            if constexpr (std::same_as<T, int> ||
-                          std::same_as<T, unsigned int> ||
-                          std::same_as<T, long long> ||
-                          std::same_as<T, unsigned long long>) {
+            if constexpr (std::integral<T> && !std::same_as<T, bool> &&
+                          !std::same_as<T, char>) {
               if constexpr (std::signed_integral<T>)
                 if (val < 0)
-                  throw std::format_error{"negative dynamic width for Uuid"};
+                  throw std::format_error{label};
               if constexpr (sizeof(T) > sizeof(std::size_t))
                 if (static_cast<std::uint64_t>(val) >
                     static_cast<std::uint64_t>(
                         std::numeric_limits<std::size_t>::max()))
-                  throw std::format_error{"dynamic width overflow"};
+                  throw std::format_error{label};
               w = static_cast<std::size_t>(val);
             } else {
-              throw std::format_error{"non-integral dynamic width for Uuid"};
+              throw std::format_error{label};
             }
           },
           arg);
@@ -501,6 +590,73 @@ template <> struct std::formatter<rnd::Uuid> {
     for (std::size_t i = 0; i < right; ++i)
       *out++ = fill_char;
     return out;
+  }
+};
+
+} // namespace rnd::detail
+
+/// std::format("{}", uuid). Supports optional [fill][<|>|^][width][X][B|N|U],
+/// including dynamic width ({:{}}).
+/// Flags: X (uppercase), B (braces "{...}"), N (compact 32 hex), U (urn:uuid:...).
+template <> struct std::formatter<rnd::Uuid> {
+  rnd::detail::IdFormatSpec spec{};
+  bool uppercase = false;
+  bool braces = false;
+  bool compact = false;
+  bool urn = false;
+
+  constexpr auto parse(std::format_parse_context &ctx) {
+    uppercase = braces = compact = urn = false;
+    auto it = ctx.begin();
+    auto end = rnd::detail::IdFormatSpec::find_end(
+        ctx, "unterminated UUID format specification");
+    auto flags = end;
+    while (flags != it && (flags[-1] == 'X' || flags[-1] == 'B' ||
+                           flags[-1] == 'N' || flags[-1] == 'U')) {
+      const char ch = *--flags;
+      bool &flag = ch == 'X' ? uppercase
+                   : ch == 'B' ? braces
+                   : ch == 'N' ? compact
+                               : urn;
+      if (flag)
+        throw std::format_error{"duplicate UUID format flag"};
+      flag = true;
+    }
+    if ((static_cast<int>(braces) + static_cast<int>(compact) +
+         static_cast<int>(urn)) > 1)
+      throw std::format_error{"conflicting UUID format flags (B/N/U)"};
+    static_cast<void>(spec.parse_alignment_and_width(
+        ctx, it, flags, "invalid UUID format specification"));
+    return end;
+  }
+
+  template <class Context> auto format(const rnd::Uuid &u, Context &ctx) const {
+    if (compact) {
+      std::array<char, 32> text{};
+      const std::string_view digits =
+          uppercase ? "0123456789ABCDEF" : "0123456789abcdef";
+      for (std::size_t i = 0; i < 16; ++i) {
+        text[2 * i] = digits[u.bytes[i] >> 4];
+        text[2 * i + 1] = digits[u.bytes[i] & 0x0Fu];
+      }
+      return spec.emit(std::string_view{text.data(), text.size()}, ctx,
+                       "invalid dynamic width for Uuid");
+    }
+    if (urn) {
+      std::array<char, 45> text{};
+      constexpr std::string_view prefix = "urn:uuid:";
+      std::copy_n(prefix.begin(), prefix.size(), text.begin());
+      u.write(std::span{text}.subspan<9, 36>(), uppercase);
+      return spec.emit(std::string_view{text.data(), text.size()}, ctx,
+                       "invalid dynamic width for Uuid");
+    }
+    std::array<char, 38> text{};
+    text.front() = '{';
+    text.back() = '}';
+    u.write(std::span{text}.subspan<1, 36>(), uppercase);
+    const std::string_view full{text.data(), text.size()};
+    const std::string_view core = braces ? full : full.substr(1, 36);
+    return spec.emit(core, ctx, "invalid dynamic width for Uuid");
   }
 };
 
@@ -736,86 +892,21 @@ private:
 /// std::format("{}", ulid). Supports optional [fill][<|>|^][width][x],
 /// including dynamic width ({:{}}). Flag x prints lowercase Crockford base32.
 template <> struct std::formatter<rnd::Ulid> {
+  rnd::detail::IdFormatSpec spec{};
   bool lowercase = false;
-  bool dynamic_width = false;
-  char fill_char = ' ';
-  char align = 0;
-  std::size_t width = 0;
-  std::size_t width_arg = 0;
 
   constexpr auto parse(std::format_parse_context &ctx) {
-    lowercase = dynamic_width = false;
-    fill_char = ' ';
-    align = 0;
-    width = width_arg = 0;
+    lowercase = false;
     auto it = ctx.begin();
-    int depth = 0;
-    auto end = it;
-    while (end != ctx.end()) {
-      if (*end == '{')
-        ++depth;
-      else if (*end == '}') {
-        if (depth == 0)
-          break;
-        --depth;
-      }
-      ++end;
-    }
-    if (depth != 0)
-      throw std::format_error{"unterminated ULID format specification"};
+    auto end = rnd::detail::IdFormatSpec::find_end(
+        ctx, "unterminated ULID format specification");
     auto flags = end;
     if (flags != it && flags[-1] == 'x') {
       lowercase = true;
       --flags;
     }
-    if (it != flags) {
-      if ((flags - it) >= 2 &&
-          (it[1] == '<' || it[1] == '>' || it[1] == '^')) {
-        if (*it == '{')
-          throw std::format_error{"invalid fill character for Ulid"};
-        fill_char = *it++;
-        align = *it++;
-      } else if (*it == '<' || *it == '>' || *it == '^') {
-        align = *it++;
-      }
-    }
-    if (it != flags) {
-      if (*it == '{') {
-        ++it;
-        if (it != flags && *it >= '0' && *it <= '9') {
-          if (*it == '0' && (it + 1) != flags && it[1] >= '0' && it[1] <= '9')
-            throw std::format_error{"leading zero in ULID width arg-id"};
-          std::size_t id = 0;
-          while (it != flags && *it >= '0' && *it <= '9') {
-            const auto d = static_cast<std::size_t>(*it++ - '0');
-            if (id > (std::numeric_limits<std::size_t>::max() - d) / 10)
-              throw std::format_error{"ULID width arg-id overflow"};
-            id = id * 10 + d;
-          }
-          ctx.check_arg_id(id);
-          width_arg = id;
-        } else {
-          width_arg = ctx.next_arg_id();
-        }
-        if (it == flags || *it != '}')
-          throw std::format_error{"unterminated dynamic width for Ulid"};
-        ++it;
-        dynamic_width = true;
-      } else {
-        if (*it < '1' || *it > '9')
-          throw std::format_error{"invalid ULID format specification"};
-        std::size_t w = 0;
-        while (it != flags && *it >= '0' && *it <= '9') {
-          const auto digit = static_cast<std::size_t>(*it++ - '0');
-          if (w > (std::numeric_limits<std::size_t>::max() - digit) / 10)
-            throw std::format_error{"ULID format width overflow"};
-          w = w * 10 + digit;
-        }
-        width = w;
-      }
-    }
-    if (it != flags)
-      throw std::format_error{"invalid ULID format specification"};
+    static_cast<void>(spec.parse_alignment_and_width(
+        ctx, it, flags, "invalid ULID format specification"));
     return end;
   }
 
@@ -826,44 +917,8 @@ template <> struct std::formatter<rnd::Ulid> {
       for (char &c : text)
         if (c >= 'A' && c <= 'Z')
           c = static_cast<char>(c - 'A' + 'a');
-    const std::string_view core{text.data(), text.size()};
-    std::size_t w = width;
-    if (dynamic_width) {
-      const auto arg = ctx.arg(width_arg);
-      std::visit_format_arg(
-          [&](auto &&val) {
-            using T = std::decay_t<decltype(val)>;
-            if constexpr (std::same_as<T, int> ||
-                          std::same_as<T, unsigned int> ||
-                          std::same_as<T, long long> ||
-                          std::same_as<T, unsigned long long>) {
-              if constexpr (std::signed_integral<T>)
-                if (val < 0)
-                  throw std::format_error{"negative dynamic width for Ulid"};
-              if constexpr (sizeof(T) > sizeof(std::size_t))
-                if (static_cast<std::uint64_t>(val) >
-                    static_cast<std::uint64_t>(
-                        std::numeric_limits<std::size_t>::max()))
-                  throw std::format_error{"dynamic width overflow"};
-              w = static_cast<std::size_t>(val);
-            } else {
-              throw std::format_error{"non-integral dynamic width for Ulid"};
-            }
-          },
-          arg);
-    }
-    auto out = ctx.out();
-    const std::size_t pad = w > core.size() ? w - core.size() : 0;
-    const std::size_t left =
-        align == '>' ? pad : (align == '^' ? pad / 2 : 0);
-    const std::size_t right = pad - left;
-    for (std::size_t i = 0; i < left; ++i)
-      *out++ = fill_char;
-    for (const char c : core)
-      *out++ = c;
-    for (std::size_t i = 0; i < right; ++i)
-      *out++ = fill_char;
-    return out;
+    return spec.emit(std::string_view{text.data(), text.size()}, ctx,
+                     "invalid dynamic width for Ulid");
   }
 };
 

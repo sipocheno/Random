@@ -1256,15 +1256,16 @@ void test_ids() {
     constexpr i64 top = 0xFFFF'FFFF'FFFF;
     CHECK(stamp(sys_time<seconds>{seconds{i64{1} << 40}}) == top);
     CHECK(stamp(sys_time<seconds>{seconds{-5}}) == 0);
-    CHECK(r.ulid(sys_time<milliseconds>{}).starts_with("0000000000"));
-    CHECK(r.ulid(sys_time<seconds>{seconds{-5}}).starts_with("0000000000"));
+    CHECK(r.ulid(sys_time<milliseconds>{}).to_string().starts_with("0000000000"));
+    CHECK(r.ulid(sys_time<seconds>{seconds{-5}}).to_string().starts_with("0000000000"));
     CHECK(r.ulid(sys_time<seconds>{seconds{i64{1} << 40}})
-              .starts_with("7ZZZZZZZZZ"));
+              .to_string().starts_with("7ZZZZZZZZZ"));
     CHECK(r.ulid(sys_time<milliseconds>{milliseconds{32}})
-              .starts_with("0000000010"));
+              .to_string().starts_with("0000000010"));
     const auto a = r.ulid(d2500), b = r.ulid(d2500 + days{1}), now = r.ulid();
-    CHECK(a.size() == 26 && a < b && now < a);
-    CHECK(a.find_first_not_of("0123456789ABCDEFGHJKMNPQRSTVWXYZ") ==
+    const auto a_str = a.to_string();
+    CHECK(a_str.size() == 26 && a < b && now < a);
+    CHECK(a_str.find_first_not_of("0123456789ABCDEFGHJKMNPQRSTVWXYZ") ==
           std::string::npos);
 
     rnd::UuidV7Generator gen;

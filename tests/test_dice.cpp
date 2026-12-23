@@ -171,7 +171,7 @@ static void test_review_8() {
       // not there
       rnd::Reservoir<Flaky> res{3};
       CHECK(flaky_add(res, 9, 1e-300) && res.size() == 0);
-      for (const auto [v, w] :
+      for (const auto &[v, w] :
            {std::pair{1, 1.0}, {2, 1e-100}, {3, 1e-200}, {5, 1e300}})
         (void)res.add(g, Flaky{v}, w);
       CHECK(flaky_values(res) ==
@@ -179,7 +179,7 @@ static void test_review_8() {
     }
     { // when full: a failed replacement keeps the order of the heap
       rnd::Reservoir<Flaky> res{3};
-      for (const auto [v, w] : {std::pair{1, 1e-200}, {2, 1e-100}, {3, 1.0}})
+      for (const auto &[v, w] : {std::pair{1, 1e-200}, {2, 1e-100}, {3, 1.0}})
         (void)res.add(g, Flaky{v}, w);
       CHECK(flaky_add(res, 4, 1e300) &&
             flaky_values(res) == std::set<int>({1, 2, 3}));
@@ -307,7 +307,7 @@ static void test_review_b3() {
     const auto v7 = [&](auto time) {
       return r.uuid_v7(time).timestamp()->time_since_epoch().count();
     };
-    const auto ulid = [&](auto time) { return r.ulid(time).substr(0, 10); };
+    const auto ulid = [&](auto time) { return r.ulid(time).to_string().substr(0, 10); };
     CHECK(v7(sys_time<seconds>{seconds::max()}) == top &&
           ulid(sys_time<seconds>{seconds::max()}) == "7ZZZZZZZZZ");
     CHECK(v7(sys_time<seconds>{seconds::min()}) == 0 &&

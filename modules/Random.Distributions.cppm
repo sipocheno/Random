@@ -12,6 +12,128 @@ import :rng;
 #pragma fp_contract(off)
 #endif
 
+namespace rnd::detail {
+
+// Exact Stirling error term for ln(k!) used by Binomial BTRS.
+inline double stirling_tail(double k) noexcept {
+  const double next = k + 1.0;
+  if (k < 10.0)
+    return log_factorial(k) -
+           (mul(k + 0.5, math::log(next)) - next +
+            mul(0.5, math::log(2.0 * std::numbers::pi)));
+  const double square = mul(next, next);
+  return (1.0 / 12.0 - (1.0 / 360.0 - 1.0 / 1260.0 / square) / square) / next;
+}
+
+// Precomputed Marsaglia-Tsang Gamma(shape, 1) log-space sampler (exact match
+// with Rng::log_gamma_draw()).
+struct CachedLogGamma {
+  double shape = 1.0;
+  double d = 0.0;
+  double c = 0.0;
+  bool boost_needed = false;
+  bool is_huge = false;
+
+  explicit CachedLogGamma(double s) noexcept : shape{s} {
+    if (s > 1e10) {
+      is_huge = true;
+      return;
+    }
+    double eff = s;
+    if (s < 1.0) {
+      boost_needed = true;
+      eff += 1.0;
+    }
+    d = eff - 1.0 / 3.0;
+    c = 1.0 / std::sqrt(mul(9.0, d));
+  }
+
+  template <std::uniform_random_bit_generator G>
+  [[nodiscard]] double draw_huge(G &g) const {
+    const double z = inverse_normal_cdf(open_unit(draw_u64(g)));
+    return shape + mul(std::sqrt(shape), z);
+  }
+
+  template <std::uniform_random_bit_generator G>
+  [[nodiscard]] double draw_log(G &g) const {
+    if (is_huge)
+      return math::log(draw_huge(g));
+    const double boost =
+        boost_needed ? math::log(1.0 - to_unit<double>(draw_u64(g))) / shape
+                     : 0.0;
+    for (;;) {
+      const double x = inverse_normal_cdf(open_unit(draw_u64(g)));
+      double v = 1.0 + mul(c, x);
+      if (v <= 0.0)
+        continue;
+      v = mul(mul(v, v), v);
+      const double u = 1.0 - to_unit<double>(draw_u64(g));
+      if (math::log(u) <
+          mul(0.5 * x, x) + mul(d, 1.0 - v + math::log(v)))
+        return math::log(mul(d, v)) + boost;
+    }
+  }
+};
+
+// Bit-exact 256-level Ziggurat tables computed once using rnd::math (no libm
+// divergence between platforms).
+struct ZigguratTables {
+  std::array<double, 256> kx{}; // x[i]; i=0 is bottom virtual width v/f(r)
+  std::array<double, 257> ky{}; // y[i] = f(x[i]), ky[256] = 1.0
+  std::array<double, 256> kr{}; // kx[i+1] / kx[i] (for i=0..254)
+  double r_tail = 0.0;
+
+  std::array<double, 256> ex{}; // x[i]; i=0 is bottom virtual width v/f(r)
+  std::array<double, 257> ey{}; // y[i] = exp(-x[i]), ey[256] = 1.0
+  std::array<double, 256> er{}; // ex[i+1] / ex[i] (for i=0..254)
+  double e_tail = 0.0;
+
+  ZigguratTables() noexcept {
+    // Canonical Marsaglia-Tsang Ziggurat (N = 256):
+    //   strip 0       = bottom rectangle [0, r] x [0, f(r)] + tail x > r
+    //   strip 1..254  = rectangle [0, x[i]] x [y[i], y[i+1]]
+    //   strip 255     = top cap [0, x[255]] x [y[255], 1]
+    constexpr double r_norm = 3.6541528853610088;
+    constexpr double v_norm = 0.00492867323399;
+    r_tail = r_norm;
+    ky[0] = 0.0;
+    ky[1] = math::exp(mul(-0.5 * r_norm, r_norm));
+    kx[1] = r_norm;
+    kx[0] = v_norm / ky[1];
+    for (std::size_t i = 2; i < 256; ++i) {
+      ky[i] = ky[i - 1] + v_norm / kx[i - 1];
+      kx[i] = std::sqrt(mul(-2.0, math::log(ky[i])));
+    }
+    ky[256] = 1.0;
+    for (std::size_t i = 0; i < 255; ++i)
+      kr[i] = kx[i + 1] / kx[i];
+    kr[255] = 0.0;
+
+    constexpr double r_exp = 7.69711747013104972;
+    constexpr double v_exp = 0.0039496598225815571993;
+    e_tail = r_exp;
+    ey[0] = 0.0;
+    ey[1] = math::exp(-r_exp);
+    ex[1] = r_exp;
+    ex[0] = v_exp / ey[1];
+    for (std::size_t i = 2; i < 256; ++i) {
+      ey[i] = ey[i - 1] + v_exp / ex[i - 1];
+      ex[i] = -math::log(ey[i]);
+    }
+    ey[256] = 1.0;
+    for (std::size_t i = 0; i < 255; ++i)
+      er[i] = ex[i + 1] / ex[i];
+    er[255] = 0.0;
+  }
+};
+
+inline const ZigguratTables &ziggurat_tables() noexcept {
+  static const ZigguratTables tables;
+  return tables;
+}
+
+} // namespace rnd::detail
+
 export namespace rnd::dist {
 
 class Uniform {
@@ -34,6 +156,11 @@ public:
   }
   [[nodiscard]] double lo() const noexcept { return lo_; }
   [[nodiscard]] double hi() const noexcept { return hi_; }
+  [[nodiscard]] double mean() const noexcept { return 0.5 * (lo_ + hi_); }
+  [[nodiscard]] double variance() const noexcept {
+    const double d = hi_ - lo_;
+    return detail::mul(d, d) / 12.0;
+  }
   friend constexpr bool operator==(const Uniform &, const Uniform &) = default;
 
 private:
@@ -62,6 +189,9 @@ public:
   }
   [[nodiscard]] double mean() const noexcept { return mean_; }
   [[nodiscard]] double stddev() const noexcept { return stddev_; }
+  [[nodiscard]] double variance() const noexcept {
+    return detail::mul(stddev_, stddev_);
+  }
   friend constexpr bool operator==(const Normal &, const Normal &) = default;
 
 private:
@@ -88,6 +218,16 @@ public:
     }
   }
   [[nodiscard]] double lambda() const noexcept { return lambda_; }
+  [[nodiscard]] double mean() const noexcept { return 1.0 / lambda_; }
+  [[nodiscard]] double variance() const noexcept {
+    return 1.0 / detail::mul(lambda_, lambda_);
+  }
+  [[nodiscard]] double pdf(double x) const noexcept {
+    return x < 0.0 ? 0.0 : detail::mul(lambda_, math::exp(detail::mul(-lambda_, x)));
+  }
+  [[nodiscard]] double cdf(double x) const noexcept {
+    return x < 0.0 ? 0.0 : -math::expm1(detail::mul(-lambda_, x));
+  }
   friend constexpr bool operator==(const Exponential &,
                                    const Exponential &) = default;
 
@@ -106,19 +246,56 @@ public:
   }
   template <std::uniform_random_bit_generator G>
   [[nodiscard]] std::uint64_t operator()(G &rng) const {
-    if constexpr (detail::is_rnd_rng_v<std::remove_cvref_t<G>>)
-      return *rng.poisson(mean_);
-    else {
-      Rng<detail::RefEngine<G>> w{detail::RefEngine<G>{&rng}};
-      return *w.poisson(mean_);
+    if (mean_ == 0.0)
+      return 0;
+    if (mean_ < 30.0) {
+      std::uint64_t k = 0;
+      for (double p = detail::to_unit<double>(detail::draw_u64(rng));
+           p > limit_;
+           p = detail::mul(p, detail::to_unit<double>(detail::draw_u64(rng))))
+        ++k;
+      return k;
+    }
+    for (;;) {
+      const double u = detail::open_unit(detail::draw_u64(rng)) - 0.5;
+      const double v = detail::open_unit(detail::draw_u64(rng));
+      const double us = 0.5 - std::fabs(u);
+      const double k =
+          std::floor(detail::mul(2.0 * a_ / us + b_, u) + mean_ + 0.43);
+      if (us >= 0.07 && v <= v_r_)
+        return static_cast<std::uint64_t>(k);
+      if (k < 0.0 || (us < 0.013 && v > us))
+        continue;
+      if (math::log(detail::mul(v, inv_alpha_) /
+                    (a_ / detail::mul(us, us) + b_)) <=
+          detail::mul(k, log_mean_) - mean_ - detail::log_factorial(k))
+        return static_cast<std::uint64_t>(k);
     }
   }
   [[nodiscard]] double mean() const noexcept { return mean_; }
-  friend constexpr bool operator==(const Poisson &, const Poisson &) = default;
+  [[nodiscard]] double variance() const noexcept { return mean_; }
+  friend constexpr bool operator==(const Poisson &a,
+                                   const Poisson &b) noexcept {
+    return a.mean_ == b.mean_;
+  }
 
 private:
-  explicit Poisson(double mean) : mean_{mean} {}
-  double mean_;
+  explicit Poisson(double mean) noexcept : mean_{mean} {
+    if (mean == 0.0)
+      return;
+    if (mean < 30.0) {
+      limit_ = math::exp(-mean);
+    } else {
+      b_ = 0.931 + detail::mul(2.53, std::sqrt(mean));
+      a_ = -0.059 + detail::mul(0.02483, b_);
+      inv_alpha_ = 1.1239 + 1.1328 / (b_ - 3.4);
+      v_r_ = 0.9277 - 3.6224 / (b_ - 2.0);
+      log_mean_ = math::log(mean);
+    }
+  }
+  double mean_ = 0.0;
+  double limit_ = 0.0;
+  double b_ = 0.0, a_ = 0.0, inv_alpha_ = 0.0, v_r_ = 0.0, log_mean_ = 0.0;
 };
 
 class Binomial {
@@ -132,22 +309,102 @@ public:
   }
   template <std::uniform_random_bit_generator G>
   [[nodiscard]] std::uint64_t operator()(G &rng) const {
-    if constexpr (detail::is_rnd_rng_v<std::remove_cvref_t<G>>)
-      return *rng.binomial(trials_, p_);
-    else {
-      Rng<detail::RefEngine<G>> w{detail::RefEngine<G>{&rng}};
-      return *w.binomial(trials_, p_);
+    if (q_ == 0.0 || trials_ == 0)
+      return flipped_ ? trials_ : 0;
+    const double n = static_cast<double>(trials_);
+    std::uint64_t k = 0;
+    if (small_mean_) {
+      for (;;) {
+        double u = detail::to_unit<double>(detail::draw_u64(rng));
+        double mass = first_;
+        bool found = false;
+        for (std::uint64_t i = 0; i <= std::min<std::uint64_t>(trials_, 200);
+             ++i) {
+          if (u < mass) {
+            k = i;
+            found = true;
+            break;
+          }
+          u -= mass;
+          mass = detail::mul(
+              mass, detail::mul(odds_, static_cast<double>(trials_ - i)) /
+                        static_cast<double>(i + 1));
+        }
+        if (found)
+          break;
+      }
+    } else {
+      using detail::mul;
+      for (;;) {
+        const double u = detail::open_unit(detail::draw_u64(rng)) - 0.5;
+        const double v = detail::open_unit(detail::draw_u64(rng));
+        const double us = 0.5 - std::fabs(u);
+        const double kf = std::floor(mul(2.0 * a_ / us + b_, u) + c_);
+        if (!(kf >= 0.0 && kf <= n))
+          continue;
+        if (us >= 0.07 && v <= v_r_) {
+          k = static_cast<std::uint64_t>(kf);
+          break;
+        }
+        const double bound =
+            mode_log_term_ +
+            mul(n + 1.0, math::log((n - mode_ + 1.0) / (n - kf + 1.0))) +
+            mul(kf + 0.5, math::log(mul(odds_, n - kf + 1.0) / (kf + 1.0))) +
+            tail_sum_ - detail::stirling_tail(kf) -
+            detail::stirling_tail(n - kf);
+        if (math::log(mul(v, alpha_) / (a_ / mul(us, us) + b_)) <= bound) {
+          k = static_cast<std::uint64_t>(kf);
+          break;
+        }
+      }
     }
+    return flipped_ ? trials_ - k : k;
   }
   [[nodiscard]] std::uint64_t trials() const noexcept { return trials_; }
   [[nodiscard]] double p() const noexcept { return p_; }
-  friend constexpr bool operator==(const Binomial &,
-                                   const Binomial &) = default;
+  [[nodiscard]] double mean() const noexcept {
+    return detail::mul(static_cast<double>(trials_), p_);
+  }
+  [[nodiscard]] double variance() const noexcept {
+    return detail::mul(detail::mul(static_cast<double>(trials_), p_), 1.0 - p_);
+  }
+  friend constexpr bool operator==(const Binomial &a,
+                                   const Binomial &b) noexcept {
+    return a.trials_ == b.trials_ && a.p_ == b.p_;
+  }
 
 private:
-  Binomial(std::uint64_t trials, double p) : trials_{trials}, p_{p} {}
-  std::uint64_t trials_;
-  double p_;
+  Binomial(std::uint64_t trials, double p) noexcept
+      : trials_{trials}, p_{p}, flipped_{p > 0.5}, q_{p > 0.5 ? 1.0 - p : p} {
+    if (q_ == 0.0 || trials == 0)
+      return;
+    using detail::mul;
+    const double n = static_cast<double>(trials);
+    odds_ = q_ / (1.0 - q_);
+    small_mean_ = mul(n, q_) < 15.0;
+    if (small_mean_) {
+      first_ = math::exp(mul(n, math::log1p(-q_)));
+    } else {
+      const double deviation = std::sqrt(mul(mul(n, q_), 1.0 - q_));
+      b_ = 1.15 + mul(2.53, deviation);
+      a_ = -0.0873 + mul(0.0248, b_) + mul(0.01, q_);
+      c_ = mul(n, q_) + 0.5;
+      v_r_ = 0.92 - 4.2 / b_;
+      alpha_ = mul(2.83 + 5.1 / b_, deviation);
+      mode_ = std::floor(mul(n + 1.0, q_));
+      mode_log_term_ = mul(
+          mode_ + 0.5, math::log((mode_ + 1.0) / mul(odds_, n - mode_ + 1.0)));
+      tail_sum_ = detail::stirling_tail(mode_) +
+                  detail::stirling_tail(n - mode_);
+    }
+  }
+  std::uint64_t trials_ = 0;
+  double p_ = 0.0;
+  bool flipped_ = false;
+  bool small_mean_ = true;
+  double q_ = 0.0, odds_ = 0.0, first_ = 0.0;
+  double b_ = 0.0, a_ = 0.0, c_ = 0.0, v_r_ = 0.0, alpha_ = 0.0;
+  double mode_ = 0.0, mode_log_term_ = 0.0, tail_sum_ = 0.0;
 };
 
 class Gamma {
@@ -161,20 +418,27 @@ public:
   }
   template <std::uniform_random_bit_generator G>
   [[nodiscard]] double operator()(G &rng) const {
-    if constexpr (detail::is_rnd_rng_v<std::remove_cvref_t<G>>)
-      return *rng.gamma(shape_, scale_);
-    else {
-      Rng<detail::RefEngine<G>> w{detail::RefEngine<G>{&rng}};
-      return *w.gamma(shape_, scale_);
-    }
+    if (cached_.is_huge)
+      return detail::mul(cached_.draw_huge(rng), scale_);
+    return detail::mul(math::exp(cached_.draw_log(rng)), scale_);
   }
   [[nodiscard]] double shape() const noexcept { return shape_; }
   [[nodiscard]] double scale() const noexcept { return scale_; }
-  friend constexpr bool operator==(const Gamma &, const Gamma &) = default;
+  [[nodiscard]] double mean() const noexcept {
+    return detail::mul(shape_, scale_);
+  }
+  [[nodiscard]] double variance() const noexcept {
+    return detail::mul(detail::mul(shape_, scale_), scale_);
+  }
+  friend constexpr bool operator==(const Gamma &a, const Gamma &b) noexcept {
+    return a.shape_ == b.shape_ && a.scale_ == b.scale_;
+  }
 
 private:
-  Gamma(double shape, double scale) : shape_{shape}, scale_{scale} {}
+  Gamma(double shape, double scale) noexcept
+      : shape_{shape}, scale_{scale}, cached_{shape} {}
   double shape_, scale_;
+  detail::CachedLogGamma cached_;
 };
 
 class Weibull {
@@ -277,6 +541,11 @@ public:
   }
   [[nodiscard]] double a() const noexcept { return a_; }
   [[nodiscard]] double b() const noexcept { return b_; }
+  [[nodiscard]] double mean() const noexcept { return a_ / (a_ + b_); }
+  [[nodiscard]] double variance() const noexcept {
+    const double s = a_ + b_;
+    return detail::mul(a_, b_) / detail::mul(detail::mul(s, s), s + 1.0);
+  }
   friend constexpr bool operator==(const Beta &, const Beta &) = default;
 
 private:
@@ -294,20 +563,30 @@ public:
   }
   template <std::uniform_random_bit_generator G>
   [[nodiscard]] std::uint64_t operator()(G &rng) const {
-    if constexpr (detail::is_rnd_rng_v<std::remove_cvref_t<G>>)
-      return *rng.geometric(p_);
-    else {
-      Rng<detail::RefEngine<G>> w{detail::RefEngine<G>{&rng}};
-      return *w.geometric(p_);
-    }
+    if (p_ == 1.0)
+      return 0;
+    const double v = std::floor(
+        math::log(1.0 - detail::to_unit<double>(detail::draw_u64(rng))) *
+        inv_log1p_neg_p_);
+    if (v >= 0x1p64)
+      return std::numeric_limits<std::uint64_t>::max();
+    return static_cast<std::uint64_t>(v);
   }
   [[nodiscard]] double p() const noexcept { return p_; }
-  friend constexpr bool operator==(const Geometric &,
-                                   const Geometric &) = default;
+  [[nodiscard]] double mean() const noexcept { return (1.0 - p_) / p_; }
+  [[nodiscard]] double variance() const noexcept {
+    return (1.0 - p_) / detail::mul(p_, p_);
+  }
+  friend constexpr bool operator==(const Geometric &a,
+                                   const Geometric &b) noexcept {
+    return a.p_ == b.p_;
+  }
 
 private:
-  explicit Geometric(double p) : p_{p} {}
+  explicit Geometric(double p) noexcept
+      : p_{p}, inv_log1p_neg_p_{p == 1.0 ? 0.0 : 1.0 / math::log1p(-p)} {}
   double p_;
+  double inv_log1p_neg_p_;
 };
 
 class Bernoulli {
@@ -327,6 +606,10 @@ public:
     return detail::to_unit<double>(detail::draw_u64(rng)) < p_;
   }
   [[nodiscard]] double p() const noexcept { return p_; }
+  [[nodiscard]] double mean() const noexcept { return p_; }
+  [[nodiscard]] double variance() const noexcept {
+    return detail::mul(p_, 1.0 - p_);
+  }
   friend constexpr bool operator==(const Bernoulli &,
                                    const Bernoulli &) = default;
 
@@ -457,21 +740,44 @@ public:
   }
   template <std::uniform_random_bit_generator G>
   [[nodiscard]] std::uint64_t operator()(G &rng) const {
-    if constexpr (detail::is_rnd_rng_v<std::remove_cvref_t<G>>)
-      return *rng.zipf(n_, exponent_);
-    else {
-      Rng<detail::RefEngine<G>> w{detail::RefEngine<G>{&rng}};
-      return *w.zipf(n_, exponent_);
+    for (;;) {
+      const double u =
+          high_ + detail::mul(detail::open_unit(detail::draw_u64(rng)),
+                              low_ - high_);
+      const double x = inverse(u);
+      const double k = std::clamp(std::floor(x + 0.5), 1.0, last_);
+      if ((detail::is_finite(x) && k - x <= squeeze_) ||
+          u >= integral(k + 0.5) - h(k))
+        return static_cast<std::uint64_t>(k);
     }
   }
   [[nodiscard]] std::uint64_t n() const noexcept { return n_; }
   [[nodiscard]] double exponent() const noexcept { return exponent_; }
-  friend constexpr bool operator==(const Zipf &, const Zipf &) = default;
+  friend constexpr bool operator==(const Zipf &a, const Zipf &b) noexcept {
+    return a.n_ == b.n_ && a.exponent_ == b.exponent_;
+  }
 
 private:
-  Zipf(std::uint64_t n, double exponent) : n_{n}, exponent_{exponent} {}
+  double h(double x) const noexcept {
+    return math::exp(detail::mul(-exponent_, math::log(x)));
+  }
+  double integral(double x) const noexcept {
+    const double lx = math::log(x);
+    return detail::mul(detail::expm1_over(detail::mul(one_minus_exp_, lx)), lx);
+  }
+  double inverse(double x) const noexcept {
+    const double t = std::max(detail::mul(x, one_minus_exp_), -1.0);
+    return math::exp(detail::mul(detail::log1p_over(t), x));
+  }
+  Zipf(std::uint64_t n, double exponent) noexcept
+      : n_{n}, exponent_{exponent}, last_{static_cast<double>(n)},
+        one_minus_exp_{1.0 - exponent} {
+    low_ = integral(1.5) - 1.0;
+    high_ = integral(last_ + 0.5);
+    squeeze_ = 2.0 - inverse(integral(2.5) - h(2.0));
+  }
   std::uint64_t n_;
-  double exponent_;
+  double exponent_, last_, one_minus_exp_, low_, high_, squeeze_;
 };
 
 class Laplace {
@@ -555,28 +861,35 @@ public:
   }
   template <std::uniform_random_bit_generator G>
   [[nodiscard]] double operator()(G &rng) const {
-    if constexpr (detail::is_rnd_rng_v<std::remove_cvref_t<G>>)
-      return *rng.triangular(lo_, mode_, hi_);
-    else {
-      Rng<detail::RefEngine<G>> w{detail::RefEngine<G>{&rng}};
-      return *w.triangular(lo_, mode_, hi_);
-    }
+    if (lo_ == hi_)
+      return lo_;
+    const double u = detail::to_unit<double>(detail::draw_u64(rng));
+    const double result =
+        u < rise_
+            ? lo_ + detail::mul(width_, std::sqrt(detail::mul(u, rise_)))
+            : hi_ - detail::mul(width_, std::sqrt(detail::mul(1.0 - u, fall_)));
+    return std::clamp(result, lo_, hi_);
   }
   [[nodiscard]] double lo() const noexcept { return lo_; }
   [[nodiscard]] double mode() const noexcept { return mode_; }
   [[nodiscard]] double hi() const noexcept { return hi_; }
-  friend constexpr bool operator==(const Triangular &,
-                                   const Triangular &) = default;
+  [[nodiscard]] double mean() const noexcept { return (lo_ + mode_ + hi_) / 3.0; }
+  friend constexpr bool operator==(const Triangular &a,
+                                   const Triangular &b) noexcept {
+    return a.lo_ == b.lo_ && a.mode_ == b.mode_ && a.hi_ == b.hi_;
+  }
 
 private:
-  Triangular(double lo, double mode, double hi)
-      : lo_{lo}, mode_{mode}, hi_{hi} {}
-  double lo_, mode_, hi_;
+  Triangular(double lo, double mode, double hi) noexcept
+      : lo_{lo}, mode_{mode}, hi_{hi}, width_{hi - lo},
+        rise_{lo == hi ? 0.0 : (mode - lo) / (hi - lo)},
+        fall_{lo == hi ? 0.0 : (hi - mode) / (hi - lo)} {}
+  double lo_, mode_, hi_, width_, rise_, fall_;
 };
 
 /// Normal distribution truncated to [lo, hi] (allows -inf / +inf for
 /// one-sided truncation). Uses Robert (1995) shifted-exponential / uniform
-/// rejection for fast acceptance across all bounds and far tails.
+/// rejection with precomputed bounds and overflow-safe standardization.
 class TruncatedNormal {
 public:
   using result_type = double;
@@ -590,88 +903,102 @@ public:
   }
   template <std::uniform_random_bit_generator G>
   [[nodiscard]] double operator()(G &rng) const {
-    if constexpr (detail::is_rnd_rng_v<std::remove_cvref_t<G>>)
-      return sample(rng);
-    else {
-      Rng<detail::RefEngine<G>> w{detail::RefEngine<G>{&rng}};
-      return sample(w);
-    }
+    if (lo_ == hi_)
+      return lo_;
+    if (stddev_ == 0.0)
+      return std::clamp(mean_, lo_, hi_);
+    if (a_ == std::numeric_limits<double>::infinity())
+      return lo_;
+    if (b_ == -std::numeric_limits<double>::infinity())
+      return hi_;
+    if (a_ == b_)
+      return lo_;
+    const double z =
+        b_ < 0.0 ? -sample_positive_or_central(rng, -b_, -a_, inv_alpha_)
+                 : sample_positive_or_central(rng, a_, b_, inv_alpha_);
+    return std::clamp(mean_ + detail::mul(stddev_, z), lo_, hi_);
   }
   [[nodiscard]] double mean() const noexcept { return mean_; }
   [[nodiscard]] double stddev() const noexcept { return stddev_; }
   [[nodiscard]] double lo() const noexcept { return lo_; }
   [[nodiscard]] double hi() const noexcept { return hi_; }
-  friend constexpr bool operator==(const TruncatedNormal &,
-                                   const TruncatedNormal &) = default;
-
-private:
-  TruncatedNormal(double mean, double stddev, double lo, double hi)
-      : mean_{mean}, stddev_{stddev}, lo_{lo}, hi_{hi} {}
-
-  template <std::uniform_random_bit_generator E>
-  double sample(Rng<E> &rng) const {
-    if (lo_ == hi_)
-      return lo_;
-    if (stddev_ == 0.0)
-      return std::clamp(mean_, lo_, hi_);
-    const double a = (lo_ - mean_) / stddev_;
-    const double b = (hi_ - mean_) / stddev_;
-    if (a == std::numeric_limits<double>::infinity())
-      return lo_;
-    if (b == -std::numeric_limits<double>::infinity())
-      return hi_;
-    if (a == b)
-      return lo_;
-    const double z = b < 0.0 ? -sample_positive_or_central(rng, -b, -a)
-                             : sample_positive_or_central(rng, a, b);
-    return std::clamp(mean_ + detail::mul(stddev_, z), lo_, hi_);
+  friend constexpr bool operator==(const TruncatedNormal &x,
+                                   const TruncatedNormal &y) noexcept {
+    return x.mean_ == y.mean_ && x.stddev_ == y.stddev_ && x.lo_ == y.lo_ &&
+           x.hi_ == y.hi_;
   }
 
-  template <std::uniform_random_bit_generator E>
-  static double sample_positive_or_central(Rng<E> &rng, double a, double b) {
+private:
+  static double standardize(double bound, double mean, double stddev) noexcept {
+    const double diff = bound - mean;
+    if (!detail::is_finite(diff) && detail::is_finite(bound))
+      return bound / stddev - mean / stddev;
+    return diff / stddev;
+  }
+
+  TruncatedNormal(double mean, double stddev, double lo, double hi) noexcept
+      : mean_{mean}, stddev_{stddev}, lo_{lo}, hi_{hi} {
+    if (lo == hi || stddev == 0.0)
+      return;
+    a_ = standardize(lo, mean, stddev);
+    b_ = standardize(hi, mean, stddev);
+    const double eff_a = b_ < 0.0 ? -b_ : a_;
+    if (eff_a > 0.0) {
+      alpha_ = eff_a > 1e8 ? eff_a
+                           : 0.5 * (eff_a +
+                                    std::sqrt(detail::mul(eff_a, eff_a) + 4.0));
+      inv_alpha_ = 1.0 / alpha_;
+    }
+  }
+
+  template <std::uniform_random_bit_generator G>
+  static double sample_positive_or_central(G &rng, double a, double b,
+                                           double inv_alpha) {
     constexpr double sqrt_2pi = 2.5066282746310002416;
     if (a <= 0.0) {
       if (b - a >= sqrt_2pi) {
         for (;;) {
-          const double z = rng.normal();
+          const double z =
+              detail::inverse_normal_cdf(detail::open_unit(detail::draw_u64(rng)));
           if (z >= a && z <= b)
             return z;
         }
       }
       for (;;) {
-        const double z = a + detail::mul(b - a, rng.template unit<double>());
-        if (rng.template unit<double>() < math::exp(detail::mul(-0.5 * z, z)))
+        const double z =
+            a + detail::mul(b - a, detail::to_unit<double>(detail::draw_u64(rng)));
+        if (detail::to_unit<double>(detail::draw_u64(rng)) <
+            math::exp(detail::mul(-0.5 * z, z)))
           return z;
       }
     }
-    const double alpha =
-        a > 1e8 ? a : 0.5 * (a + std::sqrt(detail::mul(a, a) + 4.0));
-    if (b - a <= 1.0 / alpha) {
+    if (b - a <= inv_alpha) {
       for (;;) {
-        const double z = a + detail::mul(b - a, rng.template unit<double>());
+        const double z =
+            a + detail::mul(b - a, detail::to_unit<double>(detail::draw_u64(rng)));
         if (z == a)
           return a;
-        if (rng.template unit<double>() <
+        if (detail::to_unit<double>(detail::draw_u64(rng)) <
             math::exp(detail::mul(-0.5 * (z - a), z + a)))
           return z;
       }
     }
-    const double inv_alpha = 1.0 / alpha;
     for (;;) {
-      const double e =
-          detail::mul(0.0 - math::log(1.0 - rng.template unit<double>()),
-                      inv_alpha);
+      const double e = detail::mul(
+          0.0 - math::log(1.0 - detail::to_unit<double>(detail::draw_u64(rng))),
+          inv_alpha);
       const double z = a + e;
       if (z > b)
         continue;
       const double diff = e - inv_alpha;
-      if (rng.template unit<double>() <
+      if (detail::to_unit<double>(detail::draw_u64(rng)) <
           math::exp(detail::mul(-0.5 * diff, diff)))
         return z;
     }
   }
 
   double mean_, stddev_, lo_, hi_;
+  double a_ = 0.0, b_ = 0.0, alpha_ = 0.0, inv_alpha_ = 0.0;
 };
 
 /// Log-uniform (reciprocal) distribution on [lo, hi] with 0 < lo <= hi.
@@ -689,18 +1016,20 @@ public:
     if (lo_ == hi_)
       return lo_;
     const double u = detail::to_unit<double>(detail::draw_u64(rng));
-    const double llo = math::log(lo_);
-    const double lhi = math::log(hi_);
-    return std::clamp(math::exp(llo + detail::mul(u, lhi - llo)), lo_, hi_);
+    return std::clamp(math::exp(log_lo_ + detail::mul(u, log_span_)), lo_, hi_);
   }
   [[nodiscard]] double lo() const noexcept { return lo_; }
   [[nodiscard]] double hi() const noexcept { return hi_; }
-  friend constexpr bool operator==(const LogUniform &,
-                                   const LogUniform &) = default;
+  friend constexpr bool operator==(const LogUniform &a,
+                                   const LogUniform &b) noexcept {
+    return a.lo_ == b.lo_ && a.hi_ == b.hi_;
+  }
 
 private:
-  LogUniform(double lo, double hi) : lo_{lo}, hi_{hi} {}
-  double lo_, hi_;
+  LogUniform(double lo, double hi) noexcept
+      : lo_{lo}, hi_{hi}, log_lo_{math::log(lo)},
+        log_span_{math::log(hi) - math::log(lo)} {}
+  double lo_, hi_, log_lo_, log_span_;
 };
 
 /// Von Mises (circular normal) distribution on [-pi, pi) with mean direction
@@ -733,7 +1062,6 @@ public:
       return wrap(detail::mul(two_pi, u) - pi);
     }
     if (kappa_ < 1e-6) {
-      // Direct rejection avoids catastrophic cancellation in Best-Fisher rho.
       for (;;) {
         const double u1 = detail::to_unit<double>(detail::draw_u64(rng));
         const double theta = detail::mul(two_pi, u1) - pi;
@@ -743,41 +1071,15 @@ public:
       }
     }
     if (kappa_ > 1e12) {
-      // Tight concentration: normal approximation avoids kappa^2 overflow.
-      const double inv_sqrt_k = 1.0 / std::sqrt(kappa_);
-      double z = 0.0;
-      if constexpr (detail::is_rnd_rng_v<std::remove_cvref_t<G>>)
-        z = rng.normal();
-      else {
-        Rng<detail::RefEngine<G>> w{detail::RefEngine<G>{&rng}};
-        z = w.normal();
-      }
-      return wrap(mu_ + detail::mul(z, inv_sqrt_k));
+      const double z =
+          detail::inverse_normal_cdf(detail::open_unit(detail::draw_u64(rng)));
+      return wrap(mu_ + detail::mul(z, inv_sqrt_k_));
     }
-    double rho = 0.0, delta = 0.0;
-    if (kappa_ > 1e8) {
-      const double tau = 1.0 + detail::mul(2.0, kappa_);
-      delta = (std::sqrt(detail::mul(2.0, tau)) - 1.0) /
-              detail::mul(2.0, kappa_);
-      rho = 1.0 - delta;
-    } else {
-      const double tau =
-          1.0 + std::sqrt(1.0 + detail::mul(4.0, detail::mul(kappa_, kappa_)));
-      rho = (tau - std::sqrt(detail::mul(2.0, tau))) /
-            detail::mul(2.0, kappa_);
-      delta = 1.0 - rho;
-    }
-    // Cancellation-free: r - 1 = (1 - rho)^2 / (2 * rho),
-    // and r - f = (r^2 - 1) / (r + z) = r_minus_1 * (2 + r_minus_1) / (r + z).
-    const double r_minus_1 =
-        detail::mul(delta, delta) / detail::mul(2.0, rho);
-    const double r = 1.0 + r_minus_1;
-    const double r2_minus_1 = detail::mul(r_minus_1, 2.0 + r_minus_1);
     for (;;) {
       const double u1 = detail::to_unit<double>(detail::draw_u64(rng));
       const double z = math::cos(detail::mul(pi, u1));
-      const double f = (1.0 + detail::mul(r, z)) / (r + z);
-      const double c = detail::mul(kappa_, r2_minus_1 / (r + z));
+      const double f = (1.0 + detail::mul(r_, z)) / (r_ + z);
+      const double c = detail::mul(kappa_, r2_minus_1_ / (r_ + z));
       const double u2 = detail::open_unit(detail::draw_u64(rng));
       if (detail::mul(c, 2.0 - c) - u2 > 0.0 ||
           math::log(c / u2) + 1.0 - c >= 0.0) {
@@ -789,8 +1091,10 @@ public:
   }
   [[nodiscard]] double mu() const noexcept { return mu_; }
   [[nodiscard]] double kappa() const noexcept { return kappa_; }
-  friend constexpr bool operator==(const VonMises &,
-                                   const VonMises &) = default;
+  friend constexpr bool operator==(const VonMises &a,
+                                   const VonMises &b) noexcept {
+    return a.mu_ == b.mu_ && a.kappa_ == b.kappa_;
+  }
 
 private:
   static double normalize_angle(double a) noexcept {
@@ -803,9 +1107,31 @@ private:
       r += two_pi;
     return r;
   }
-  VonMises(double mu, double kappa)
-      : mu_{normalize_angle(mu)}, kappa_{kappa} {}
+  VonMises(double mu, double kappa) noexcept
+      : mu_{normalize_angle(mu)}, kappa_{kappa} {
+    if (kappa > 1e12) {
+      inv_sqrt_k_ = 1.0 / std::sqrt(kappa);
+    } else if (kappa >= 1e-6) {
+      double rho = 0.0, delta = 0.0;
+      if (kappa > 1e8) {
+        const double tau = 1.0 + detail::mul(2.0, kappa);
+        delta = (std::sqrt(detail::mul(2.0, tau)) - 1.0) /
+                detail::mul(2.0, kappa);
+        rho = 1.0 - delta;
+      } else {
+        const double tau =
+            1.0 + std::sqrt(1.0 + detail::mul(4.0, detail::mul(kappa, kappa)));
+        rho = (tau - std::sqrt(detail::mul(2.0, tau))) /
+              detail::mul(2.0, kappa);
+        delta = 1.0 - rho;
+      }
+      const double r_minus_1 = detail::mul(delta, delta) / detail::mul(2.0, rho);
+      r_ = 1.0 + r_minus_1;
+      r2_minus_1_ = detail::mul(r_minus_1, 2.0 + r_minus_1);
+    }
+  }
   double mu_, kappa_;
+  double inv_sqrt_k_ = 0.0, r_ = 0.0, r2_minus_1_ = 0.0;
 };
 
 /// Weighted mixture of distributions sharing the same result type.
@@ -955,6 +1281,14 @@ private:
 class Categorical {
 public:
   using result_type = std::size_t;
+  template <std::ranges::input_range W>
+    requires std::convertible_to<std::ranges::range_reference_t<W>, double>
+  [[nodiscard]] static std::expected<Categorical, Error> make(W &&weights) {
+    auto table = AliasTable::make(std::forward<W>(weights));
+    if (!table)
+      return std::unexpected{table.error()};
+    return Categorical{*std::move(table)};
+  }
   [[nodiscard]] static std::expected<Categorical, Error>
   make(std::span<const double> weights) {
     auto table = AliasTable::make(weights);
@@ -972,6 +1306,7 @@ public:
   }
   [[nodiscard]] std::size_t size() const noexcept { return table_.size(); }
   [[nodiscard]] bool empty() const noexcept { return table_.empty(); }
+  friend bool operator==(const Categorical &, const Categorical &) = default;
 
 private:
   explicit Categorical(AliasTable table) noexcept : table_{std::move(table)} {}
@@ -993,6 +1328,8 @@ public:
   }
   template <std::uniform_random_bit_generator G>
   [[nodiscard]] std::vector<double> operator()(G &rng) const {
+    if (alpha_.empty())
+      throw std::logic_error{"rnd::dist::Dirichlet is empty (moved-from)"};
     if constexpr (detail::is_rnd_rng_v<std::remove_cvref_t<G>>)
       return *rng.dirichlet(alpha_);
     else {
@@ -1000,6 +1337,8 @@ public:
       return *w.dirichlet(alpha_);
     }
   }
+  [[nodiscard]] std::size_t size() const noexcept { return alpha_.size(); }
+  [[nodiscard]] bool empty() const noexcept { return alpha_.empty(); }
   [[nodiscard]] std::span<const double> alpha() const noexcept {
     return alpha_;
   }
@@ -1030,16 +1369,20 @@ public:
     if (covariance.size() != n * n)
       return std::unexpected{Error::size_mismatch};
     const auto fail = [] { return std::unexpected{Error::out_of_range}; };
-    for (std::size_t i = 0; i < n; ++i)
-      if (!detail::is_finite(mean[i]) || !(covariance[i * n + i] >= 0.0))
+    std::vector<double> diag_sqrt(n);
+    for (std::size_t i = 0; i < n; ++i) {
+      if (!detail::is_finite(mean[i]) || !(covariance[i * n + i] >= 0.0) ||
+          !detail::is_finite(covariance[i * n + i]))
         return fail();
-    const auto scale = [&](std::size_t i, std::size_t j) {
-      return detail::mul(std::sqrt(covariance[i * n + i]),
-                         std::sqrt(covariance[j * n + j]));
+      diag_sqrt[i] = std::sqrt(covariance[i * n + i]);
+    }
+    const auto scale = [&](std::size_t i, std::size_t j) noexcept {
+      return detail::mul(diag_sqrt[i], diag_sqrt[j]);
     };
     for (std::size_t i = 0; i < n; ++i)
-      for (std::size_t j = 0; j < n; ++j)
+      for (std::size_t j = i + 1; j < n; ++j)
         if (!detail::is_finite(covariance[i * n + j]) ||
+            !detail::is_finite(covariance[j * n + i]) ||
             !(std::abs(covariance[i * n + j] - covariance[j * n + i]) <=
               detail::mul(1e-12, scale(i, j))))
           return fail();
@@ -1241,6 +1584,18 @@ public:
     return quantile(detail::to_unit<double>(detail::draw_u64(rng)));
   }
 
+  friend bool operator==(const Empirical &a, const Empirical &b) noexcept {
+    if (a.segments_.size() != b.segments_.size())
+      return false;
+    for (std::size_t i = 0; i < a.segments_.size(); ++i)
+      if (a.segments_[i].lo != b.segments_[i].lo ||
+          a.segments_[i].hi != b.segments_[i].hi ||
+          a.segments_[i].cumulative != b.segments_[i].cumulative ||
+          a.segments_[i].left != b.segments_[i].left)
+        return false;
+    return true;
+  }
+
 private:
   struct Segment {
     double lo, hi, cumulative, left;
@@ -1255,5 +1610,269 @@ private:
       : segments_{std::move(segments)} {}
   std::vector<Segment> segments_;
 };
+
+// -------------------------------------------------- Ziggurat & production --
+
+/// Fast Ziggurat normal distribution (256 levels, bit-exact rnd::math, no
+/// libm dependency). Faster than AS241 inversion for high-throughput loops.
+class FastNormal {
+public:
+  using result_type = double;
+  [[nodiscard]] static std::expected<FastNormal, Error>
+  make(double mean = 0.0, double stddev = 1.0) {
+    if (!(stddev >= 0.0 && detail::is_finite(stddev) &&
+          detail::is_finite(mean)))
+      return std::unexpected{Error::out_of_range};
+    return FastNormal{mean, stddev};
+  }
+  template <std::uniform_random_bit_generator G>
+  [[nodiscard]] double operator()(G &rng) const {
+    if (stddev_ == 0.0)
+      return mean_;
+    const auto &t = detail::ziggurat_tables();
+    for (;;) {
+      const std::uint64_t bits = detail::draw_u64(rng);
+      const std::size_t i = static_cast<std::size_t>(bits & 255u);
+      const bool neg = ((bits >> 8) & 1u) != 0;
+      const double u = static_cast<double>(bits >> 11) * 0x1p-53; // [0, 1)
+      const double x = detail::mul(u, t.kx[i]);
+      if (u < t.kr[i])
+        return mean_ + detail::mul(stddev_, neg ? -x : x);
+      if (i == 0) {
+        double tx = 0.0, ty = 0.0;
+        do {
+          tx = math::log(detail::open_unit(detail::draw_u64(rng))) / t.r_tail;
+          ty = math::log(detail::open_unit(detail::draw_u64(rng)));
+        } while (detail::mul(-2.0, ty) < detail::mul(tx, tx));
+        const double z = t.r_tail - tx;
+        return mean_ + detail::mul(stddev_, neg ? -z : z);
+      }
+      const double v = detail::to_unit<double>(detail::draw_u64(rng));
+      const double y = t.ky[i] + detail::mul(v, t.ky[i + 1] - t.ky[i]);
+      if (y < math::exp(detail::mul(-0.5 * x, x)))
+        return mean_ + detail::mul(stddev_, neg ? -x : x);
+    }
+  }
+  [[nodiscard]] double mean() const noexcept { return mean_; }
+  [[nodiscard]] double stddev() const noexcept { return stddev_; }
+  [[nodiscard]] double variance() const noexcept {
+    return detail::mul(stddev_, stddev_);
+  }
+  friend constexpr bool operator==(const FastNormal &,
+                                   const FastNormal &) = default;
+
+private:
+  FastNormal(double mean, double stddev) noexcept
+      : mean_{mean}, stddev_{stddev} {}
+  double mean_, stddev_;
+};
+
+/// Fast Ziggurat exponential distribution (256 levels, bit-exact rnd::math).
+class FastExponential {
+public:
+  using result_type = double;
+  [[nodiscard]] static std::expected<FastExponential, Error>
+  make(double lambda = 1.0) {
+    if (!detail::positive(lambda))
+      return std::unexpected{Error::out_of_range};
+    return FastExponential{lambda};
+  }
+  template <std::uniform_random_bit_generator G>
+  [[nodiscard]] double operator()(G &rng) const {
+    const auto &t = detail::ziggurat_tables();
+    for (;;) {
+      const std::uint64_t bits = detail::draw_u64(rng);
+      const std::size_t i = static_cast<std::size_t>(bits & 255u);
+      const double u = static_cast<double>(bits >> 11) * 0x1p-53;
+      const double x = detail::mul(u, t.ex[i]);
+      if (u < t.er[i])
+        return x * inv_lambda_;
+      if (i == 0) {
+        const double z =
+            t.e_tail - math::log(detail::open_unit(detail::draw_u64(rng)));
+        return z * inv_lambda_;
+      }
+      const double v = detail::to_unit<double>(detail::draw_u64(rng));
+      const double y = t.ey[i] + detail::mul(v, t.ey[i + 1] - t.ey[i]);
+      if (y < math::exp(-x))
+        return x * inv_lambda_;
+    }
+  }
+  [[nodiscard]] double lambda() const noexcept { return lambda_; }
+  [[nodiscard]] double mean() const noexcept { return inv_lambda_; }
+  [[nodiscard]] double variance() const noexcept {
+    return detail::mul(inv_lambda_, inv_lambda_);
+  }
+  friend constexpr bool operator==(const FastExponential &a,
+                                   const FastExponential &b) noexcept {
+    return a.lambda_ == b.lambda_;
+  }
+
+private:
+  explicit FastExponential(double lambda) noexcept
+      : lambda_{lambda}, inv_lambda_{1.0 / lambda} {}
+  double lambda_, inv_lambda_;
+};
+
+/// Alias for UniformInt matching scientific naming conventions.
+template <integer_type T = std::int64_t> using DiscreteUniform = UniformInt<T>;
+
+/// Inverse Gaussian (Wald) distribution with mean `mu > 0` and shape
+/// `lambda > 0` (Michael, Schucany & Haas, 1976).
+class InverseGaussian {
+public:
+  using result_type = double;
+  [[nodiscard]] static std::expected<InverseGaussian, Error>
+  make(double mu, double lambda) {
+    if (!detail::positive(mu) || !detail::positive(lambda))
+      return std::unexpected{Error::out_of_range};
+    return InverseGaussian{mu, lambda};
+  }
+  template <std::uniform_random_bit_generator G>
+  [[nodiscard]] double operator()(G &rng) const {
+    const double z =
+        detail::inverse_normal_cdf(detail::open_unit(detail::draw_u64(rng)));
+    const double y = detail::mul(z, z);
+    const double mu_y = detail::mul(mu_, y);
+    const double disc =
+        std::sqrt(detail::mul(4.0 * mu_, lambda_) * y + detail::mul(mu_y, mu_y));
+    const double x = mu_ + detail::mul(mu_ / (2.0 * lambda_), mu_y - disc);
+    const double u = detail::to_unit<double>(detail::draw_u64(rng));
+    return u <= mu_ / (mu_ + x) ? x : detail::mul(mu_, mu_) / x;
+  }
+  [[nodiscard]] double mean() const noexcept { return mu_; }
+  [[nodiscard]] double lambda() const noexcept { return lambda_; }
+  [[nodiscard]] double variance() const noexcept {
+    return detail::mul(detail::mul(mu_, mu_), mu_) / lambda_;
+  }
+  friend constexpr bool operator==(const InverseGaussian &,
+                                   const InverseGaussian &) = default;
+
+private:
+  InverseGaussian(double mu, double lambda) noexcept
+      : mu_{mu}, lambda_{lambda} {}
+  double mu_, lambda_;
+};
+
+/// Generalized Pareto distribution (location `mu`, scale `sigma > 0`, shape
+/// `xi`). Used in extreme-value theory and tail risk modeling.
+class GeneralizedPareto {
+public:
+  using result_type = double;
+  [[nodiscard]] static std::expected<GeneralizedPareto, Error>
+  make(double mu, double sigma, double xi) {
+    if (!detail::is_finite(mu) || !detail::positive(sigma) ||
+        !detail::is_finite(xi))
+      return std::unexpected{Error::out_of_range};
+    return GeneralizedPareto{mu, sigma, xi};
+  }
+  template <std::uniform_random_bit_generator G>
+  [[nodiscard]] double operator()(G &rng) const {
+    const double u = detail::open_unit(detail::draw_u64(rng));
+    if (xi_ == 0.0)
+      return mu_ - detail::mul(sigma_, math::log(u));
+    return mu_ + detail::mul(sigma_ / xi_, math::expm1(detail::mul(-xi_, math::log(u))));
+  }
+  [[nodiscard]] double mu() const noexcept { return mu_; }
+  [[nodiscard]] double sigma() const noexcept { return sigma_; }
+  [[nodiscard]] double xi() const noexcept { return xi_; }
+  friend constexpr bool operator==(const GeneralizedPareto &,
+                                   const GeneralizedPareto &) = default;
+
+private:
+  GeneralizedPareto(double mu, double sigma, double xi) noexcept
+      : mu_{mu}, sigma_{sigma}, xi_{xi} {}
+  double mu_, sigma_, xi_;
+};
+
+/// Beta-Binomial compound distribution: draws p ~ Beta(alpha, beta), then
+/// k ~ Binomial(trials, p).
+class BetaBinomial {
+public:
+  using result_type = std::uint64_t;
+  [[nodiscard]] static std::expected<BetaBinomial, Error>
+  make(std::uint64_t trials, double alpha, double beta) {
+    if (trials > 1'000'000'000 || !detail::valid_shape(alpha) ||
+        !detail::valid_shape(beta))
+      return std::unexpected{Error::out_of_range};
+    return BetaBinomial{trials, alpha, beta};
+  }
+  template <std::uniform_random_bit_generator G>
+  [[nodiscard]] std::uint64_t operator()(G &rng) const {
+    const double x = ga_.draw_log(rng);
+    const double y = gb_.draw_log(rng);
+    const double p = 1.0 / (1.0 + math::exp(y - x));
+    return Binomial::make(trials_, std::clamp(p, 0.0, 1.0)).value()(rng);
+  }
+  [[nodiscard]] std::uint64_t trials() const noexcept { return trials_; }
+  [[nodiscard]] double alpha() const noexcept { return alpha_; }
+  [[nodiscard]] double beta() const noexcept { return beta_; }
+  [[nodiscard]] double mean() const noexcept {
+    return detail::mul(static_cast<double>(trials_), alpha_ / (alpha_ + beta_));
+  }
+  friend constexpr bool operator==(const BetaBinomial &a,
+                                   const BetaBinomial &b) noexcept {
+    return a.trials_ == b.trials_ && a.alpha_ == b.alpha_ && a.beta_ == b.beta_;
+  }
+
+private:
+  BetaBinomial(std::uint64_t trials, double alpha, double beta) noexcept
+      : trials_{trials}, alpha_{alpha}, beta_{beta}, ga_{alpha}, gb_{beta} {}
+  std::uint64_t trials_;
+  double alpha_, beta_;
+  detail::CachedLogGamma ga_, gb_;
+};
+
+/// PERT (modified Beta) distribution on [lo, hi] with most-likely value `mode`
+/// and shape parameter `lambda` (default 4.0). Widely used in risk & project
+/// estimation.
+class Pert {
+public:
+  using result_type = double;
+  [[nodiscard]] static std::expected<Pert, Error>
+  make(double lo, double mode, double hi, double lambda = 4.0) {
+    if (!(lo <= mode && mode <= hi && detail::is_finite(hi - lo)) ||
+        !detail::positive(lambda))
+      return std::unexpected{Error::out_of_range};
+    return Pert{lo, mode, hi, lambda};
+  }
+  template <std::uniform_random_bit_generator G>
+  [[nodiscard]] double operator()(G &rng) const {
+    if (lo_ == hi_)
+      return lo_;
+    const double x = ga_.draw_log(rng);
+    const double y = gb_.draw_log(rng);
+    const double u = 1.0 / (1.0 + math::exp(y - x));
+    return std::clamp(lo_ + detail::mul(u, hi_ - lo_), lo_, hi_);
+  }
+  [[nodiscard]] double lo() const noexcept { return lo_; }
+  [[nodiscard]] double mode() const noexcept { return mode_; }
+  [[nodiscard]] double hi() const noexcept { return hi_; }
+  [[nodiscard]] double lambda() const noexcept { return lambda_; }
+  [[nodiscard]] double mean() const noexcept {
+    return (lo_ + detail::mul(lambda_, mode_) + hi_) / (lambda_ + 2.0);
+  }
+  friend constexpr bool operator==(const Pert &a, const Pert &b) noexcept {
+    return a.lo_ == b.lo_ && a.mode_ == b.mode_ && a.hi_ == b.hi_ &&
+           a.lambda_ == b.lambda_;
+  }
+
+private:
+  Pert(double lo, double mode, double hi, double lambda) noexcept
+      : lo_{lo}, mode_{mode}, hi_{hi}, lambda_{lambda},
+        ga_{lo == hi ? 1.0 : 1.0 + detail::mul(lambda, (mode - lo) / (hi - lo))},
+        gb_{lo == hi ? 1.0 : 1.0 + detail::mul(lambda, (hi - mode) / (hi - lo))} {}
+  double lo_, mode_, hi_, lambda_;
+  detail::CachedLogGamma ga_, gb_;
+};
+
+/// Antithetic variate pair generator: returns {f(u), f(1 - u)} for u in (0, 1)
+/// to reduce variance in Monte Carlo simulations.
+template <class MapFn>
+[[nodiscard]] inline auto antithetic_pair(std::uniform_random_bit_generator auto &rng,
+                                          const MapFn &map) {
+  const double u = detail::open_unit(detail::draw_u64(rng));
+  return std::pair{map(u), map(1.0 - u)};
+}
 
 } // namespace rnd::dist

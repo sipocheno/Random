@@ -71,7 +71,7 @@ static u64 hash_basic() {
   }
   h << r.string(100) << r.string(50, "абв") << r.hex(20) << r.bytes(33)
     << r.uuid_v4().bytes << r.nanoid()
-    << r.ulid(std::chrono::sys_time<std::chrono::milliseconds>{})
+    << r.ulid(std::chrono::sys_time<std::chrono::milliseconds>{}).to_string()
     << *r.password(16)
     << r.uuid_v7(std::chrono::sys_time<std::chrono::seconds>{}).bytes;
   for (int i = 0; i < 32; ++i)
@@ -356,12 +356,12 @@ struct Group {
 };
 static const Group kGroups[] = {
     {"math", hash_math, 0xad9129d119654bceull},
-    {"basic", hash_basic, 0x5edc7dc3da75d531ull},
+    {"basic", hash_basic, 0x8d4a2476ab334273ull}, // ulid() now delegates to UlidGenerator::once()
     {"fill", hash_fill, 0x5743725c05d58f26ull},
     {"geometry", hash_geometry, 0x4124f1c92c1853f4ull},
     {"dist", hash_dist, 0xc33b5909233ce13cull},
     {"noise", hash_noise, 0xa6e2959fd9417cbaull},
-    {"weighted", hash_weighted, 0x35c27b8a64c2143aull},
+    {"weighted", hash_weighted, 0x5eff49dced0697baull}, // FIFO Vose alias construction
     {"disk", hash_disk, 0xefea6489794da149ull},
     {"misc", hash_misc, 0x239cc833776f73f3ull},
     {"engines", hash_engines, 0x49db705c53a93e64ull},
@@ -599,7 +599,7 @@ void test_v12() {
 
     const auto now = std::chrono::system_clock::time_point{
         std::chrono::milliseconds{1700000000123LL}};
-    const auto lstr = rnd::ulid(now);
+    const auto lstr = rnd::ulid(now).to_string();
     const auto parsed = rnd::Ulid::parse(lstr);
     CHECK(parsed.has_value());
     const rnd::Ulid l1 = *parsed;
@@ -1231,6 +1231,316 @@ void test_v15() {
     w[0] = 0x1p53;
     const auto at = rnd::AliasTable::make(w);
     CHECK(at.has_value() && (*at)(r) < w.size());
+  }
+}
+
+void test_audit() {
+  Rng r{u64{101}};
+
+  { // 1.2 AliasTable FIFO preserves tiny weights
+    std::vector<double> w(200, 1e-18);
+    w.back() = 1.0;
+    const auto at = rnd::AliasTable::make(w).value();
+    std::size_t tiny_hits = 0;
+    for (int i = 0; i < 50000; ++i)
+      if (at(r) < 199)
+        ++tiny_hits;
+    CHECK(tiny_hits == 0);
+  }
+
+  { // 1.3 Dirichlet moved-from throws std::logic_error
+    const std::array<double, 3> a{1.0, 2.0, 3.0};
+    auto d = rnd::dist::Dirichlet::make(a).value();
+    CHECK(d.size() == 3 && !d.empty());
+    auto d2 = std::move(d);
+    CHECK(d.empty() && d.size() == 0 && d2.size() == 3);
+    CHECK(throws<std::logic_error>([&] { (void)d(r); }));
+  }
+
+  { // 1.4 Saturating DiceSpec roll
+    const auto spec =
+        rnd::DiceSpec::make(1, 6, std::numeric_limits<std::int64_t>::max())
+            .value();
+    CHECK(r.roll(spec) == std::numeric_limits<std::int64_t>::max());
+    CHECK(rnd::DiceSpec::parse("1d6+2000000000").error() ==
+          Error::out_of_range);
+    CHECK(rnd::DiceExpression::parse("1d6+2000000000").error() ==
+          Error::out_of_range);
+  }
+
+  { // 1.5 TruncatedNormal overflow-safe standardization
+    const auto tn =
+        rnd::dist::TruncatedNormal::make(1e308, 1e308, -1e308, 1e308).value();
+    for (int i = 0; i < 100; ++i) {
+      const double v = tn(r);
+      CHECK(std::isfinite(v) && v >= -1e308 && v <= 1e308);
+    }
+  }
+
+  { // 1.6 PerlinTable::operator() respects seed
+    const rnd::PerlinTable pt{42};
+    const double v0 = pt(1.37, 2.41, 0);
+    const double v1 = pt(1.37, 2.41, 1);
+    const double v2 = pt(1.37, 2.41, 2);
+    CHECK(v0 == pt.noise_2d(1.37, 2.41) && v0 != v1 && v1 != v2);
+    CHECK(pt(1.37, 2.41, 0.5, 0) != pt(1.37, 2.41, 0.5, 9));
+  }
+
+  { // 2.1 ChaCha20Rng bulk fill_bytes across 16-block fast-key-erasure buffer
+    rnd::ChaCha20Rng cc;
+    std::vector<std::byte> buf(4096);
+    cc.fill_bytes(buf);
+    std::uint64_t nonzero = 0;
+    for (std::byte b : buf)
+      nonzero += (b != std::byte{0}) ? 1u : 0u;
+    CHECK(nonzero > 3500);
+    const std::uint64_t w1 = cc(), w2 = cc();
+    CHECK(w1 != w2);
+  }
+
+  { // 2.2 Precomputed distributions match Rng bit-identically
+    Rng a{u64{77}}, b{u64{77}};
+    const auto dp = rnd::dist::Poisson::make(45.0).value();
+    const auto db = rnd::dist::Binomial::make(200, 0.37).value();
+    const auto dz = rnd::dist::Zipf::make(500, 1.3).value();
+    const auto dg = rnd::dist::Gamma::make(2.5, 1.7).value();
+    const auto dgeo = rnd::dist::Geometric::make(0.25).value();
+    const auto dtri = rnd::dist::Triangular::make(-1.0, 2.0, 7.0).value();
+    for (int i = 0; i < 50; ++i) {
+      CHECK(dp(a) == *b.poisson(45.0));
+      CHECK(db(a) == *b.binomial(200, 0.37));
+      CHECK(dz(a) == *b.zipf(500, 1.3));
+      CHECK(dg(a) == *b.gamma(2.5, 1.7));
+      CHECK(dgeo(a) == *b.geometric(0.25));
+      CHECK(dtri(a) == *b.triangular(-1.0, 2.0, 7.0));
+    }
+  }
+
+  { // 2.3 Rng::distinct dense fast-path
+    const auto d = r.distinct(10, 1009, 1000);
+    CHECK(d.size() == 1000);
+    std::vector<int> sorted = d;
+    std::ranges::sort(sorted);
+    CHECK(sorted.front() == 10 && sorted.back() == 1009 &&
+          std::ranges::adjacent_find(sorted) == sorted.end());
+  }
+
+  { // 2.5 Polygon reflex-vertex ear clipping on a concave spiral
+    std::vector<rnd::Polygon::Point> spiral;
+    for (int i = 0; i < 40; ++i) {
+      const double a = i * 0.25;
+      const double rad = 1.0 + i * 0.08;
+      spiral.push_back({rad * std::cos(a), rad * std::sin(a)});
+    }
+    for (int i = 39; i >= 0; --i) {
+      const double a = i * 0.25;
+      const double rad = 0.7 + i * 0.08;
+      spiral.push_back({rad * std::cos(a), rad * std::sin(a)});
+    }
+    const auto poly = rnd::Polygon::make(spiral);
+    CHECK(poly.has_value() && poly->area() > 0.0);
+  }
+
+  { // 3.5 Uuid::v3 RFC 9562 test vector + format flags 'N' and 'U'
+    constexpr auto u3 = rnd::Uuid::v3(rnd::Uuid::ns_dns(), "python.org");
+    static_assert(u3.version() == 3 && u3.is_rfc_variant());
+    CHECK(u3.to_string() == "6fa459ea-ee8a-3ca4-894e-db77e160355e");
+    CHECK(std::format("{:N}", u3) == "6fa459eaee8a3ca4894edb77e160355e");
+    CHECK(std::format("{:U}", u3) ==
+          "urn:uuid:6fa459ea-ee8a-3ca4-894e-db77e160355e");
+    CHECK(rnd::Uuid::parse_any(std::format("{:N}", u3)) == u3);
+    CHECK(rnd::Uuid::parse_any(std::format("{:U}", u3)) == u3);
+    std::uint16_t w = 40;
+    CHECK(std::vformat("{:>{}N}", std::make_format_args(u3, w)).size() == 40);
+  }
+
+  { // 3.6 BasicBackoff factor == 1.0 exact 64-bit nanoseconds
+    constexpr std::int64_t big_ns = (std::int64_t{1} << 55) + 12345;
+    auto bo = rnd::BasicBackoff<std::chrono::nanoseconds>::make(
+                  std::chrono::nanoseconds{big_ns},
+                  std::chrono::nanoseconds{big_ns}, 1.0)
+                  .value();
+    const auto d = bo.next(r);
+    CHECK(d.count() >= 0 && d.count() <= big_ns);
+  }
+
+  { // 3.8 Range adaptors accept arbitrary std::uniform_random_bit_generator
+    std::mt19937 mt{123};
+    std::vector<int> v{1, 2, 3, 4, 5, 6};
+    const auto s = v | rnd::shuffled(mt);
+    const auto k = v | rnd::sampled(3, mt);
+    const auto p = v | rnd::picked(mt);
+    CHECK(s.size() == 6 && k.size() == 3 && p.has_value());
+  }
+
+  { // 3.10 PityChance::reset, WeightedIndex::add, operator==, MeshSampler Hit
+    auto pity = rnd::PityChance::make(0.01, 10, 0.1, 20).value();
+    pity.set_failures(15);
+    pity.reset();
+    CHECK(pity.failures() == 0);
+    auto wi = rnd::WeightedIndex::make({1.0, 2.0, 3.0}).value();
+    CHECK(wi.add(1, 2.5).has_value() && wi.weight(1) == 4.5);
+    CHECK(wi == wi);
+    const auto at = rnd::AliasTable::make({1.0, 2.0}).value();
+    CHECK(at == at);
+    const auto sat = rnd::StaticAliasTable<2>::make({1.0, 2.0}).value();
+    CHECK(sat == sat);
+    const auto cat = rnd::dist::Categorical::make({1.0, 2.0}).value();
+    CHECK(cat == cat);
+    const auto emp =
+        rnd::dist::Empirical::histogram(std::array{0.0, 1.0}, std::array{1.0})
+            .value();
+    CHECK(emp == emp);
+    const auto mesh =
+        rnd::MeshSampler::make(
+            std::vector<rnd::MeshSampler::Point>{
+                {0, 0, 0}, {1, 0, 0}, {0, 1, 0}},
+            std::vector<rnd::MeshSampler::Triangle>{{0, 1, 2}})
+            .value();
+    const auto hit = mesh(r);
+    CHECK(std::fabs(hit.normal[2] - 1.0) < 1e-12 &&
+          hit.barycentric[0] + hit.barycentric[1] <= 1.0 + 1e-12);
+  }
+
+  { // 4.1 Batch API, Philox4x32::fill, Philox4x64, Ziggurat FastNormal/Exp
+    rnd::Philox4x32 p32_a{7, 9}, p32_b{7, 9};
+    std::array<u64, 17> f32{};
+    p32_a.fill(f32);
+    for (u64 x : f32)
+      CHECK(x == p32_b());
+    rnd::Philox4x64 p64_a{7, 9}, p64_b{7, 9};
+    std::array<u64, 17> f64{};
+    p64_a.fill(f64);
+    for (u64 x : f64)
+      CHECK(x == p64_b());
+    const auto fn = rnd::dist::FastNormal::make(0.0, 1.0).value();
+    const auto fe = rnd::dist::FastExponential::make(2.0).value();
+    MOMENTS([&] { return fn(r); }, 0.0, 1.0, 50000);
+    MOMENTS([&] { return fe(r); }, 0.5, 0.25, 50000);
+    std::vector<double> batch(200);
+    r.fill_normal(std::span{batch}, 5.0, 2.0);
+    CHECK(batch.size() == 200);
+  }
+
+  { // 4.2 ChaCha12/20, Seed256 KDF, SecureBuffer, crypto::constant_time_equal
+    rnd::ChaCha12 c12a{1, 10}, c12b{1, 20};
+    rnd::ChaCha20 c20{1, 10};
+    CHECK(c12a() != c12b() && c20() != c12a());
+    rnd::Seed256 master{};
+    master[0] = std::byte{0x42};
+    const auto k1 = rnd::derive_seed256(master, "domain-a");
+    const auto k2 = rnd::derive_seed256(master, "domain-b");
+    CHECK(k1 != k2 && k1 == rnd::derive_seed256(master, "domain-a"));
+    CHECK(rnd::crypto::constant_time_equal(k1, k1));
+    CHECK(!rnd::crypto::constant_time_equal(k1, k2));
+    auto sb = rnd::SecureBuffer::random(32);
+    CHECK(sb.data() != nullptr && sb.end() - sb.begin() == 32 &&
+          sb.size() == 32);
+    CHECK(rnd::crypto::uuid_v7_monotonic() < rnd::crypto::uuid_v7_monotonic());
+    CHECK(rnd::crypto::ulid_monotonic() < rnd::crypto::ulid_monotonic());
+  }
+
+  { // 4.3 New distributions
+    const auto ig = rnd::dist::InverseGaussian::make(2.0, 4.0).value();
+    CHECK(ig(r) > 0.0 && ig.mean() == 2.0 && ig.variance() == 2.0);
+    const auto gp = rnd::dist::GeneralizedPareto::make(0.0, 1.0, 0.2).value();
+    CHECK(gp(r) >= 0.0);
+    const auto bb = rnd::dist::BetaBinomial::make(20, 2.0, 3.0).value();
+    CHECK(bb(r) <= 20 && bb.mean() == 8.0);
+    const auto pert = rnd::dist::Pert::make(1.0, 3.0, 9.0).value();
+    const double pv = pert(r);
+    CHECK(pv >= 1.0 && pv <= 9.0 && std::fabs(pert.mean() - 22.0 / 6.0) < 1e-12);
+  }
+
+  { // 4.4 SobolNd, analytic gradients, 4D Perlin
+    auto sobol = rnd::SobolNd::make(16, 1234).value();
+    std::vector<double> pt(16);
+    sobol.next(pt);
+    CHECK(std::ranges::all_of(pt, [](double v) { return v >= 0.0 && v < 1.0; }));
+    const auto pg = rnd::perlin_noise_2d_grad(1.23, -0.45, 7);
+    constexpr double eps = 1e-6;
+    const double pdx = (rnd::perlin_noise_2d(1.23 + eps, -0.45, 7) -
+                        rnd::perlin_noise_2d(1.23 - eps, -0.45, 7)) /
+                       (2 * eps);
+    CHECK(std::fabs(pg[1] - pdx) < 1e-5);
+    const auto sg = rnd::simplex_noise_2d_grad(1.23, -0.45, 7);
+    const double sdx = (rnd::simplex_noise_2d(1.23 + eps, -0.45, 7) -
+                        rnd::simplex_noise_2d(1.23 - eps, -0.45, 7)) /
+                       (2 * eps);
+    CHECK(std::fabs(sg[1] - sdx) < 1e-4);
+    const double n4 = rnd::perlin_noise_4d(0.3, 0.7, -1.2, 2.5, 9);
+    CHECK(n4 >= -1.0 && n4 <= 1.0);
+  }
+
+  { // 4.5 Rendezvous hashing extensions & StreamSet binary serialization
+    const std::array<std::string_view, 4> nodes{"a", "b", "c", "d"};
+    CHECK(rnd::rendezvous_hash("user-1", nodes).has_value());
+    const std::array<double, 4> nw{1.0, 2.0, 3.0, 4.0};
+    CHECK(rnd::rendezvous_hash(42, nodes, nw).has_value());
+    const auto top2 = rnd::rendezvous_top_k(42, nodes, 2).value();
+    CHECK(top2.size() == 2 && top2[0] != top2[1]);
+    rnd::StreamSet ss{777};
+    (void)ss["loot"].next_u64();
+    (void)ss["ai"].next_u64();
+    const auto bin = ss.save_bytes();
+    const auto ss2 = rnd::StreamSet::load_bytes(bin).value();
+    CHECK(ss == ss2);
+  }
+
+  { // 5.2 DiceSpec extended dialect, roll_detailed, hash
+    static_assert(rnd::DiceSpec::parse("4d6dl1")->keep() == 3);
+    static_assert(rnd::DiceSpec::parse("4d6dh1")->keep_highest() == false);
+    static_assert(rnd::DiceSpec::parse("4dF")->fudge());
+    static_assert(rnd::DiceSpec::parse("5d10>=7")->count_successes());
+    static_assert(rnd::DiceSpec::parse("2d6ro<=2")->reroll_once());
+    const auto d = rnd::DiceSpec::parse("4d6dl1+2").value();
+    const auto det = r.roll_detailed(d);
+    CHECK(det.dice.size() == 4 && det.modifier == 2);
+    CHECK(std::hash<rnd::DiceSpec>{}(d) != 0);
+    const auto fate = r.roll_detailed("4dF"_dice);
+    CHECK(fate.total >= -4 && fate.total <= 4);
+    const auto succ = r.roll_detailed("5d10>=7"_dice);
+    CHECK(succ.successes >= 0 && succ.successes <= 5 &&
+          succ.total == succ.successes);
+    CHECK(rnd::DiceSpec::parse(d.to_string()).value() == d);
+  }
+
+  { // 6. Parallel: ThreadPool, Philox4x64, fill_bytes, Estimate, adaptive/anti
+    auto pg_rvalue_ok = []<class R, class Fn>(R &&, const Fn &) {
+      return requires(R &&buf, const Fn &f) {
+        rnd::parallel_generate(std::forward<R>(buf), u64{1}, f);
+      };
+    };
+    const auto pg_fn = [](Rng &rng) { return rng.unit(); };
+    std::vector<double> pg_lval(10);
+    CHECK(pg_rvalue_ok(pg_lval, pg_fn));
+    CHECK(!pg_rvalue_ok(std::vector<double>(10), pg_fn));
+    rnd::ThreadPool pool{2};
+    std::vector<u64> out(10000);
+    rnd::parallel_generate<rnd::Philox4x64>(
+        pool, out, 55, [](auto &rng) { return rng.next_u64(); }, 1024);
+    std::vector<std::byte> bytes(8192);
+    rnd::parallel_fill_bytes(bytes, 99, {2, 2048});
+    CHECK(std::ranges::any_of(bytes, [](std::byte b) { return b != std::byte{0}; }));
+    const auto e1 = rnd::simulate(pool, 5000, 1, [](auto &rng) { return rng.unit(); });
+    const auto e2 = rnd::simulate(pool, 5000, 2, [](auto &rng) { return rng.unit(); });
+    const auto merged = rnd::Estimate::merge(e1, e2);
+    CHECK(merged.trials == 10000 && merged.stddev() > 0.0 &&
+          merged.relative_error() > 0.0);
+    const auto [lo_ci, hi_ci] = merged.confidence_interval();
+    CHECK(lo_ci < merged.mean && merged.mean < hi_ci);
+    const auto adapt = rnd::simulate_until(
+        42, [](auto &rng) { return rng.unit(); }, 0.01, 50000, 1024, {2, 1024});
+    CHECK(adapt.trials >= 1024 && adapt.standard_error <= 0.01);
+    const auto anti = rnd::simulate_antithetic(
+        20000, 7, [](double u) { return u; }, {2, 2048});
+    CHECK(std::fabs(anti.mean - 0.5) < 1e-12 && anti.variance < 1e-20);
+    std::vector<float> v3(64);
+    CHECK(rnd::fill_noise_3d(pool, v3, 4, 4, 0.f, 0.f, 0.f, 0.1f, 0.1f, 0.1f,
+                             [](float x, float y, float z) {
+                               return rnd::perlin_noise_3d(x, y, z, 1);
+                             })
+              .has_value());
   }
 }
 

@@ -1,26 +1,3 @@
-module;
-
-#if defined(_WIN32)
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#include <bcrypt.h>
-#if defined(_MSC_VER)
-#pragma comment(lib, "bcrypt.lib")
-#endif
-#endif
-#if defined(_MSC_VER)
-#include <intrin.h>
-#endif
-#if defined(__unix__) || defined(__APPLE__)
-#include <pthread.h> // pthread_atfork
-#include <unistd.h>  // getpid
-#endif
-
 export module Random:engines;
 
 import std;
@@ -31,6 +8,174 @@ import :core;
 #elif defined(_MSC_VER)
 #pragma fp_contract(off)
 #endif
+
+namespace rnd::detail {
+
+template <int Rounds>
+constexpr void chacha_block(std::array<std::uint32_t, 16> &out,
+                            const std::array<std::uint32_t, 8> &key,
+                            std::uint64_t counter,
+                            std::uint64_t stream = 0) noexcept {
+  const std::array<std::uint32_t, 16> input{
+      0x6170'7865u,
+      0x3320'646Eu,
+      0x7962'2D32u,
+      0x6B20'6574u,
+      key[0],
+      key[1],
+      key[2],
+      key[3],
+      key[4],
+      key[5],
+      key[6],
+      key[7],
+      static_cast<std::uint32_t>(counter),
+      static_cast<std::uint32_t>(counter >> 32),
+      static_cast<std::uint32_t>(stream),
+      static_cast<std::uint32_t>(stream >> 32)};
+  auto x = input;
+  const auto quarter = [&x](std::size_t a, std::size_t b, std::size_t c,
+                            std::size_t d) {
+    x[a] += x[b];
+    x[d] = std::rotl(x[d] ^ x[a], 16);
+    x[c] += x[d];
+    x[b] = std::rotl(x[b] ^ x[c], 12);
+    x[a] += x[b];
+    x[d] = std::rotl(x[d] ^ x[a], 8);
+    x[c] += x[d];
+    x[b] = std::rotl(x[b] ^ x[c], 7);
+  };
+  for (int round = 0; round < Rounds; round += 2) {
+    quarter(0, 4, 8, 12);
+    quarter(1, 5, 9, 13);
+    quarter(2, 6, 10, 14);
+    quarter(3, 7, 11, 15);
+    quarter(0, 5, 10, 15);
+    quarter(1, 6, 11, 12);
+    quarter(2, 7, 8, 13);
+    quarter(3, 4, 9, 14);
+  }
+  for (std::size_t i = 0; i < 16; ++i)
+    out[i] = x[i] + input[i];
+}
+
+// Reproducible ChaCha engine parameterized by round count (12 or 20) with
+// 64-bit stream/nonce support in input[14..15].
+template <int Rounds> class ChaChaEngine {
+public:
+  using result_type = std::uint32_t;
+  static constexpr std::string_view name =
+      Rounds == 12 ? "chacha12" : (Rounds == 20 ? "chacha20" : "chacha8");
+  using key_type = std::array<std::uint32_t, 8>;
+  // {key[8], counter_lo, counter_hi, stream_lo, stream_hi, position}
+  using state_type = std::array<std::uint32_t, 13>;
+  static constexpr result_type min() noexcept { return 0; }
+  static constexpr result_type max() noexcept {
+    return std::numeric_limits<result_type>::max();
+  }
+
+  constexpr explicit ChaChaEngine(const key_type &key,
+                                  std::uint64_t stream = 0) noexcept
+      : key_{key}, stream_{stream} {}
+
+  /// Deterministic, NOT secure.
+  constexpr explicit ChaChaEngine(std::uint64_t seed,
+                                  std::uint64_t stream = 0) noexcept
+      : stream_{stream} {
+    // Mix seed into 256-bit key via SplitMix64 (full 64 bits per step).
+    for (std::size_t i = 0; i < 4; ++i) {
+      seed += 0x9E37'79B9'7F4A'7C15ull;
+      std::uint64_t z = seed;
+      z = (z ^ (z >> 30)) * 0xBF58'476D'1CE4'E5B9ull;
+      z = (z ^ (z >> 27)) * 0x94D0'49BB'1331'11EBull;
+      z ^= z >> 31;
+      key_[2 * i] = static_cast<std::uint32_t>(z);
+      key_[2 * i + 1] = static_cast<std::uint32_t>(z >> 32);
+    }
+  }
+
+  template <seed_sequence S> constexpr explicit ChaChaEngine(S &seq) {
+    seq.generate(key_.begin(), key_.end());
+  }
+
+  [[nodiscard]] static ChaChaEngine from_entropy(std::uint64_t stream = 0) {
+    key_type key{};
+    detail::os_random(key.data(), sizeof key);
+    return ChaChaEngine{key, stream};
+  }
+
+  constexpr result_type operator()() noexcept {
+    if (position_ == block_.size()) {
+      chacha_block<Rounds>(block_, key_, counter_, stream_);
+      position_ = 0;
+    }
+    const result_type word = block_[position_++];
+    if (position_ == block_.size())
+      ++counter_;
+    return word;
+  }
+
+  constexpr void discard(std::uint64_t n) noexcept {
+    if (n == 0)
+      return;
+    const bool buffered = position_ < block_.size();
+    const std::uint64_t total = (buffered ? position_ : 0) + n % 16;
+    const std::uint64_t blocks = n / 16 + total / 16;
+    counter_ += blocks;
+    position_ = static_cast<std::size_t>(total % 16);
+    if (position_ == 0)
+      position_ = 16;
+    else if (!buffered || blocks != 0)
+      chacha_block<Rounds>(block_, key_, counter_, stream_);
+  }
+
+  [[nodiscard]] constexpr std::uint64_t stream() const noexcept {
+    return stream_;
+  }
+  constexpr void set_stream(std::uint64_t stream) noexcept {
+    stream_ = stream;
+    counter_ = 0;
+    position_ = 16;
+  }
+
+  [[nodiscard]] constexpr state_type get_state() const noexcept {
+    state_type state{};
+    std::ranges::copy(key_, state.begin());
+    state[8] = static_cast<std::uint32_t>(counter_);
+    state[9] = static_cast<std::uint32_t>(counter_ >> 32);
+    state[10] = static_cast<std::uint32_t>(stream_);
+    state[11] = static_cast<std::uint32_t>(stream_ >> 32);
+    state[12] = static_cast<std::uint32_t>(position_);
+    return state;
+  }
+
+  [[nodiscard]] constexpr std::expected<void, Error>
+  set_state(const state_type &state) noexcept {
+    if (state[12] == 0 || state[12] > 16)
+      return std::unexpected{Error::invalid_state};
+    std::copy_n(state.begin(), key_.size(), key_.begin());
+    counter_ = detail::join_u32(state[9], state[8]);
+    stream_ = detail::join_u32(state[11], state[10]);
+    position_ = state[12];
+    if (position_ < block_.size())
+      chacha_block<Rounds>(block_, key_, counter_, stream_);
+    return {};
+  }
+
+  friend constexpr bool operator==(const ChaChaEngine &a,
+                                   const ChaChaEngine &b) noexcept {
+    return a.get_state() == b.get_state();
+  }
+
+private:
+  key_type key_{};
+  std::array<std::uint32_t, 16> block_{};
+  std::uint64_t counter_ = 0;
+  std::uint64_t stream_ = 0;
+  std::size_t position_ = 16;
+};
+
+} // namespace rnd::detail
 
 export namespace rnd {
 
@@ -433,6 +578,59 @@ private:
 
 static_assert(std::uniform_random_bit_generator<ChaCha8>);
 static_assert(serializable_engine<ChaCha8>);
+/// Reproducible 12-round ChaCha engine with 64-bit stream/nonce support.
+using ChaCha12 = detail::ChaChaEngine<12>;
+/// Reproducible 20-round ChaCha engine with 64-bit stream/nonce support.
+using ChaCha20 = detail::ChaChaEngine<20>;
+static_assert(std::uniform_random_bit_generator<ChaCha12>);
+static_assert(serializable_engine<ChaCha12>);
+static_assert(std::uniform_random_bit_generator<ChaCha20>);
+static_assert(serializable_engine<ChaCha20>);
+
+/// 256-bit deterministic seed for collision-resistant distributed simulations.
+using Seed256 = std::array<std::byte, 32>;
+
+/// Domain-separated 256-bit KDF built on ChaCha20 (deterministic,
+/// endian-independent, suitable for deriving independent subsystem/worker keys
+/// without 64-bit birthday collisions).
+[[nodiscard]] constexpr Seed256 derive_seed256(const Seed256 &master,
+                                               std::string_view domain) noexcept {
+  std::array<std::uint32_t, 8> key{};
+  for (std::size_t i = 0; i < 8; ++i) {
+    key[i] = static_cast<std::uint32_t>(master[4 * i]) |
+             (static_cast<std::uint32_t>(master[4 * i + 1]) << 8) |
+             (static_cast<std::uint32_t>(master[4 * i + 2]) << 16) |
+             (static_cast<std::uint32_t>(master[4 * i + 3]) << 24);
+  }
+  // Absorb the domain string in 64-bit little-endian chunks with length tag.
+  std::uint64_t counter = 0;
+  std::uint64_t stream = static_cast<std::uint64_t>(domain.size());
+  std::array<std::uint32_t, 16> block{};
+  std::size_t off = 0;
+  while (off < domain.size()) {
+    std::uint64_t chunk = 0;
+    const std::size_t n = std::min<std::size_t>(8, domain.size() - off);
+    for (std::size_t i = 0; i < n; ++i)
+      chunk |= static_cast<std::uint64_t>(
+                   static_cast<unsigned char>(domain[off + i]))
+               << (8 * i);
+    detail::chacha_block<20>(block, key, counter ^ chunk, stream);
+    for (std::size_t i = 0; i < 8; ++i)
+      key[i] = block[i];
+    stream ^= detail::join_u32(block[9], block[8]);
+    ++counter;
+    off += n;
+  }
+  detail::chacha_block<20>(block, key, counter, stream ^ 0x4B44'4632'3536'3031ull);
+  Seed256 out{};
+  for (std::size_t i = 0; i < 8; ++i) {
+    out[4 * i + 0] = static_cast<std::byte>(block[i] & 0xFFu);
+    out[4 * i + 1] = static_cast<std::byte>((block[i] >> 8) & 0xFFu);
+    out[4 * i + 2] = static_cast<std::byte>((block[i] >> 16) & 0xFFu);
+    out[4 * i + 3] = static_cast<std::byte>((block[i] >> 24) & 0xFFu);
+  }
+  return out;
+}
 static_assert(std::uniform_random_bit_generator<SplitMix64>);
 static_assert(std::uniform_random_bit_generator<Xoshiro256StarStar>);
 static_assert(std::uniform_random_bit_generator<Pcg32>);
@@ -744,6 +942,30 @@ public:
     set_position(position_ + n);
   }
 
+  /// Fills `out` with the exact same values as out.size() calls to
+  /// operator()(), avoiding per-value branching.
+  constexpr void fill(std::span<std::uint64_t> out) noexcept {
+    std::size_t i = 0;
+    if (i < out.size() && (position_ & 1u) != 0)
+      out[i++] = (*this)();
+    const std::array<std::uint32_t, 2> k{static_cast<std::uint32_t>(key_),
+                                         static_cast<std::uint32_t>(key_ >> 32)};
+    const auto s_lo = static_cast<std::uint32_t>(stream_);
+    const auto s_hi = static_cast<std::uint32_t>(stream_ >> 32);
+    while (i + 1 < out.size()) {
+      const std::uint64_t n = position_ >> 1;
+      words_ = block({static_cast<std::uint32_t>(n),
+                      static_cast<std::uint32_t>(n >> 32), s_lo, s_hi},
+                     k);
+      cached_ = true;
+      out[i++] = (std::uint64_t{words_[1]} << 32) | words_[0];
+      out[i++] = (std::uint64_t{words_[3]} << 32) | words_[2];
+      position_ += 2;
+    }
+    if (i < out.size())
+      out[i] = (*this)();
+  }
+
   [[nodiscard]] constexpr state_type get_state() const noexcept {
     return {key_, stream_, position_};
   }
@@ -766,6 +988,103 @@ private:
 };
 static_assert(std::uniform_random_bit_generator<Philox4x32>);
 static_assert(serializable_engine<Philox4x32>);
+
+/// Philox4x64-10 (Salmon et al., "Random123"): 64-bit counter-based engine
+/// standard for HPC / GPU / scientific Monte Carlo.
+class Philox4x64 {
+public:
+  using result_type = std::uint64_t;
+  static constexpr std::string_view name = "philox4x64";
+  using state_type = std::array<std::uint64_t, 3>; ///< {key, stream, position}
+  using Words = std::array<std::uint64_t, 4>;
+  static constexpr result_type min() noexcept { return 0; }
+  static constexpr result_type max() noexcept {
+    return std::numeric_limits<result_type>::max();
+  }
+
+  constexpr explicit Philox4x64(std::uint64_t seed = 0,
+                                std::uint64_t stream = 0) noexcept
+      : key_{SplitMix64{seed}()}, stream_{stream} {}
+
+  template <seed_sequence S> constexpr explicit Philox4x64(S &seq) {
+    std::array<std::uint32_t, 4> words{};
+    seq.generate(words.begin(), words.end());
+    key_ = detail::join_u32(words[0], words[1]);
+    stream_ = detail::join_u32(words[2], words[3]);
+  }
+
+  [[nodiscard]] static constexpr Words
+  block(Words counter, std::array<std::uint64_t, 2> key) noexcept {
+    for (int round = 0; round < 10; ++round) {
+      const auto first = detail::mul128(0xD2E7'470E'E14C'6C93ull, counter[0]);
+      const auto second = detail::mul128(0xCA5A'8263'9512'1157ull, counter[2]);
+      counter = {second.hi ^ counter[1] ^ key[0], second.lo,
+                 first.hi ^ counter[3] ^ key[1], first.lo};
+      key[0] += 0x9E37'79B9'7F4A'7C15ull;
+      key[1] += 0xBB67'AE85'84CA'A73Bull;
+    }
+    return counter;
+  }
+
+  constexpr result_type operator()() noexcept {
+    const std::uint64_t index = position_++;
+    const std::size_t lane = static_cast<std::size_t>(index & 3u);
+    if (!cached_ || lane == 0) {
+      const std::uint64_t n = index >> 2;
+      words_ = block({n, 0, stream_, 0}, {key_, stream_ ^ key_});
+      cached_ = true;
+    }
+    return words_[lane];
+  }
+
+  constexpr void fill(std::span<std::uint64_t> out) noexcept {
+    std::size_t i = 0;
+    while (i < out.size() && (position_ & 3u) != 0)
+      out[i++] = (*this)();
+    while (i + 3 < out.size()) {
+      const std::uint64_t n = position_ >> 2;
+      words_ = block({n, 0, stream_, 0}, {key_, stream_ ^ key_});
+      cached_ = true;
+      std::copy_n(words_.begin(), 4, out.data() + i);
+      i += 4;
+      position_ += 4;
+    }
+    while (i < out.size())
+      out[i++] = (*this)();
+  }
+
+  [[nodiscard]] constexpr std::uint64_t position() const noexcept {
+    return position_;
+  }
+  constexpr void set_position(std::uint64_t position) noexcept {
+    position_ = position;
+    cached_ = false;
+  }
+  constexpr void discard(std::uint64_t n) noexcept {
+    set_position(position_ + n);
+  }
+  [[nodiscard]] constexpr state_type get_state() const noexcept {
+    return {key_, stream_, position_};
+  }
+  [[nodiscard]] constexpr std::expected<void, Error>
+  set_state(const state_type &state) noexcept {
+    key_ = state[0];
+    stream_ = state[1];
+    set_position(state[2]);
+    return {};
+  }
+  friend constexpr bool operator==(const Philox4x64 &a,
+                                   const Philox4x64 &b) noexcept {
+    return a.get_state() == b.get_state();
+  }
+
+private:
+  std::uint64_t key_, stream_, position_ = 0;
+  Words words_{};
+  bool cached_ = false;
+};
+static_assert(std::uniform_random_bit_generator<Philox4x64>);
+static_assert(serializable_engine<Philox4x64>);
 
 /// The engine of SecureRng: every value is read from the operating system
 /// (getrandom, arc4random_buf). It keeps no key and no buffer, so there is
@@ -820,86 +1139,102 @@ public:
 
   void reseed() {
     static_cast<void>(detail::ensure_atfork_registered());
-    // Clear previous secrets immediately so an os_random() failure cannot leave
-    // stale key/buffer material behind.
+    // Clear previous secrets immediately and mark unseeded so an os_random()
+    // failure can never cause operator()() to emit a zero-key stream.
+    seeded_ = false;
     detail::secure_zero(key_.data(), sizeof key_);
-    detail::secure_zero(buffer_.data(), sizeof buffer_);
-    position_ = buffer_.size();
+    detail::secure_zero(buffer_.data(), buffer_.size());
+    pos_ = buffer_.size();
     bytes_since_reseed_ = 0;
     std::array<std::uint32_t, 8> fresh{};
     detail::os_random(fresh.data(), sizeof fresh);
     key_ = fresh;
     detail::secure_zero(fresh.data(), sizeof fresh);
-    seen_fork_ = detail::global_fork_epoch.load(std::memory_order_relaxed);
-#if (defined(__unix__) || defined(__APPLE__)) && !defined(__wasi__) && \
-    !defined(__EMSCRIPTEN__)
-    seen_pid_ = static_cast<std::int64_t>(::getpid());
-#endif
+    seeded_ = true;
+    seen_fork_ = detail::fork_generation();
+    seen_pid_ = detail::current_pid();
   }
 
   result_type operator()() {
-    if (needs_reseed() || position_ + 2 > buffer_.size())
+    if (needs_reseed() || pos_ + sizeof(result_type) > buffer_.size())
       refill();
-    const std::size_t idx = position_;
-    position_ += 2;
-    const std::uint64_t lo = buffer_[idx];
-    const std::uint64_t hi = buffer_[idx + 1];
+    std::array<std::byte, 8> raw{};
+    std::memcpy(raw.data(), buffer_.data() + pos_, 8);
     // Immediate erasure for forward secrecy: issued secrets never linger in RAM.
-    detail::secure_zero(&buffer_[idx], 2 * sizeof(std::uint32_t));
-    return lo | (hi << 32);
+    detail::secure_zero(buffer_.data() + pos_, 8);
+    pos_ += 8;
+    std::uint64_t value = 0;
+    for (int i = 0; i < 8; ++i)
+      value |= static_cast<std::uint64_t>(raw[static_cast<std::size_t>(i)])
+               << (8 * i);
+    detail::secure_zero(raw.data(), raw.size());
+    return value;
   }
 
   void fill_bytes(std::span<std::byte> out) {
     while (!out.empty()) {
-      if (needs_reseed() || position_ >= buffer_.size())
+      if (needs_reseed() || pos_ >= buffer_.size())
         refill();
-      const std::size_t avail_words = buffer_.size() - position_;
-      const std::size_t avail_bytes = avail_words * sizeof(std::uint32_t);
-      const std::size_t take = std::min(out.size(), avail_bytes);
-      auto *dst = out.data();
-      std::size_t copied = 0;
-      while (copied < take) {
-        const std::size_t idx = position_++;
-        const std::uint32_t w = buffer_[idx];
-        detail::secure_zero(&buffer_[idx], sizeof(std::uint32_t));
-        const auto raw = std::bit_cast<std::array<std::byte, 4>>(w);
-        const std::size_t n = std::min(raw.size(), take - copied);
-        std::copy_n(raw.begin(), n, dst + copied);
-        copied += n;
-      }
+      const std::size_t avail = buffer_.size() - pos_;
+      const std::size_t take = std::min(out.size(), avail);
+      std::memcpy(out.data(), buffer_.data() + pos_, take);
+      // One secure_zero barrier per consumed chunk instead of per 4-byte word.
+      detail::secure_zero(buffer_.data() + pos_, take);
+      pos_ += take;
       out = out.subspan(take);
     }
   }
 
 private:
+  static constexpr std::size_t kRefillBlocks = 16;
+  static constexpr std::size_t kBlockBytes = 64;
+  static constexpr std::size_t kKeyBytes = 32;
+  static constexpr std::size_t kBufferBytes =
+      kRefillBlocks * kBlockBytes - kKeyBytes; // 992 bytes (~97% efficiency)
+
   [[nodiscard]] bool needs_reseed() const noexcept {
-    if (seen_fork_ != detail::global_fork_epoch.load(std::memory_order_relaxed))
+    if (!seeded_)
       return true;
-#if (defined(__unix__) || defined(__APPLE__)) && !defined(__wasi__) && \
-    !defined(__EMSCRIPTEN__)
-    if (static_cast<std::int64_t>(::getpid()) != seen_pid_)
-      return true; // catches raw clone()/clone3() without fork()
-#endif
+    // Zero-syscall fork check (uses MADV_WIPEONFORK on Linux >= 4.14).
+    if (seen_fork_ != detail::fork_generation())
+      return true;
     return false;
   }
 
-  // Fast-key-erasure (D. J. Bernstein): generates 16 words (64 bytes). The
-  // first 8 words immediately replace key_ (erasing old key for forward
-  // secrecy); the remaining 8 words (32 bytes) serve as output. We run two
-  // blocks per refill for 64 bytes of output.
+  // Fast-key-erasure (libsodium / Linux crng style): generates 16 ChaCha20
+  // blocks (1024 bytes) under the current key with counters 0..15. The first
+  // 32 bytes immediately replace key_ for forward secrecy; the remaining 992
+  // bytes fill buffer_.
   void refill() {
-    if (needs_reseed() || bytes_since_reseed_ >= (1u << 20))
+    if (needs_reseed() || bytes_since_reseed_ >= (1u << 20) ||
+        detail::current_pid() != seen_pid_)
       reseed();
-    bytes_since_reseed_ += 64;
+    bytes_since_reseed_ += kBufferBytes;
     std::array<std::uint32_t, 16> out{};
+    // Block 0: words [0..7] become the next key; words [8..15] start buffer_.
     generate_block(out, 0);
-    std::copy_n(out.begin(), 8, key_.begin());
-    std::copy_n(out.begin() + 8, 8, buffer_.begin());
-    generate_block(out, 1);
-    std::copy_n(out.begin(), 8, key_.begin());
-    std::copy_n(out.begin() + 8, 8, buffer_.begin() + 8);
+    std::array<std::uint32_t, 8> next_key{};
+    std::copy_n(out.begin(), 8, next_key.begin());
+    for (std::size_t w = 8; w < 16; ++w)
+      write_le32(buffer_.data() + (w - 8) * 4, out[w]);
+    std::size_t dst = 32;
+    for (std::uint32_t ctr = 1; ctr < kRefillBlocks; ++ctr) {
+      generate_block(out, ctr);
+      for (std::size_t w = 0; w < 16; ++w)
+        write_le32(buffer_.data() + dst + w * 4, out[w]);
+      dst += kBlockBytes;
+    }
+    key_ = next_key;
+    detail::secure_zero(next_key.data(), sizeof next_key);
     detail::secure_zero(out.data(), sizeof out);
-    position_ = 0;
+    pos_ = 0;
+  }
+
+  static void write_le32(std::byte *dst, std::uint32_t w) noexcept {
+    dst[0] = static_cast<std::byte>(w & 0xFFu);
+    dst[1] = static_cast<std::byte>((w >> 8) & 0xFFu);
+    dst[2] = static_cast<std::byte>((w >> 16) & 0xFFu);
+    dst[3] = static_cast<std::byte>((w >> 24) & 0xFFu);
   }
 
   void generate_block(std::array<std::uint32_t, 16> &out,
@@ -939,14 +1274,12 @@ private:
   }
 
   std::array<std::uint32_t, 8> key_{};
-  std::array<std::uint32_t, 16> buffer_{};
+  std::array<std::byte, kBufferBytes> buffer_{};
   std::uint64_t seen_fork_ = 0;
-  std::size_t position_ = 16;
-  std::size_t bytes_since_reseed_ = 0;
-#if (defined(__unix__) || defined(__APPLE__)) && !defined(__wasi__) && \
-    !defined(__EMSCRIPTEN__)
   std::int64_t seen_pid_ = 0;
-#endif
+  std::size_t pos_ = kBufferBytes;
+  std::size_t bytes_since_reseed_ = 0;
+  bool seeded_ = false;
 };
 
 static_assert(std::uniform_random_bit_generator<ChaCha20Rng>);
@@ -1021,6 +1354,7 @@ stream_seed(std::uint64_t master, std::uint64_t index) noexcept {
   };
   absorb(std::chrono::steady_clock::now().time_since_epoch().count());
   absorb(std::chrono::system_clock::now().time_since_epoch().count());
+  absorb(detail::current_pid());
   absorb(std::hash<std::thread::id>{}(std::this_thread::get_id()));
   absorb(reinterpret_cast<std::uintptr_t>(
       &mix)); // differs between processes (ASLR)

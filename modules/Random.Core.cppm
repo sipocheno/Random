@@ -4,10 +4,18 @@ module;
 
 #if defined(__linux__)
 #include <errno.h>
+#include <sys/mman.h>
 #include <sys/random.h>
 #elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) ||    \
     defined(__NetBSD__)
 #include <stdlib.h>
+#include <sys/mman.h>
+#elif defined(__wasi__) || defined(__EMSCRIPTEN__) || defined(__sun)
+#include <errno.h>
+#include <unistd.h>
+#if defined(__sun)
+#include <sys/random.h>
+#endif
 #elif defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -158,6 +166,18 @@ inline void os_random(void *data, std::size_t size) {
     out += chunk;
     size -= chunk;
   }
+#elif defined(__wasi__) || defined(__EMSCRIPTEN__) || defined(__sun)
+  auto *out = static_cast<unsigned char *>(data);
+  while (size != 0) {
+    const std::size_t chunk = size < 256 ? size : 256;
+    if (::getentropy(out, chunk) != 0) {
+      if (errno == EINTR)
+        continue;
+      throw std::system_error{errno, std::generic_category(), "rnd: getentropy"};
+    }
+    out += chunk;
+    size -= chunk;
+  }
 #else
   (void)data;
   (void)size;
@@ -181,22 +201,66 @@ inline void secure_zero(void *data, std::size_t size) noexcept {
 #endif
 }
 
+// Best-effort OS hardening for secret buffers (never fails on unprivileged
+// environments / containers).
+inline void harden_secret_memory(void *data, std::size_t size) noexcept {
+  if (data == nullptr || size == 0)
+    return;
+#if defined(_WIN32)
+  static_cast<void>(::VirtualLock(data, size));
+#elif (defined(__unix__) || defined(__APPLE__)) && !defined(__wasi__) &&         \
+    !defined(__EMSCRIPTEN__)
+  static_cast<void>(::mlock(data, size));
+#if defined(__linux__)
+  const long ps = ::sysconf(_SC_PAGESIZE);
+  if (ps > 0) {
+    const auto page = static_cast<std::uintptr_t>(ps);
+    const auto start = reinterpret_cast<std::uintptr_t>(data) & ~(page - 1);
+    const auto end =
+        (reinterpret_cast<std::uintptr_t>(data) + size + page - 1) & ~(page - 1);
+    const auto len = end - start;
+#if defined(MADV_DONTDUMP)
+    static_cast<void>(
+        ::madvise(reinterpret_cast<void *>(start), len, MADV_DONTDUMP));
+#endif
+#if defined(MADV_WIPEONFORK)
+    static_cast<void>(
+        ::madvise(reinterpret_cast<void *>(start), len, MADV_WIPEONFORK));
+#endif
+  }
+#endif
+#endif
+}
+
+inline void unharden_secret_memory(void *data, std::size_t size) noexcept {
+  if (data == nullptr || size == 0)
+    return;
+#if defined(_WIN32)
+  static_cast<void>(::VirtualUnlock(data, size));
+#elif (defined(__unix__) || defined(__APPLE__)) && !defined(__wasi__) &&         \
+    !defined(__EMSCRIPTEN__)
+  static_cast<void>(::munlock(data, size));
+#endif
+}
+
 // Process-wide fork counter. Plain atomic static (never thread_local) so the
 // pthread_atfork child handler is async-signal-safe even in shared libraries.
 inline std::atomic<u64> global_fork_epoch{0};
 
-// Async-signal-safe spinlock for shared seed state (safe to reset inside a
-// pthread_atfork child handler, unlike std::mutex::unlock()).
+// Async-signal-safe lock for shared seed state. Uses C++20 atomic wait/notify
+// after spinning briefly, and exposes unlock_after_fork() for strict
+// async-signal safety in pthread_atfork child handlers.
 class ForkSafeLock {
 public:
   void lock() noexcept {
     unsigned spins = 0;
     while (flag_.test_and_set(std::memory_order_acquire)) {
-      while (flag_.test(std::memory_order_relaxed)) {
-        if (++spins >= 64) {
-          spins = 0;
-          std::this_thread::yield();
-        } else {
+      if (++spins >= 64) {
+        flag_.wait(true, std::memory_order_relaxed);
+      } else {
+        while (flag_.test(std::memory_order_relaxed)) {
+          if (++spins >= 64)
+            break;
 #if defined(_MSC_VER)
 #if defined(_M_X64) || defined(_M_IX86)
           _mm_pause();
@@ -214,7 +278,14 @@ public:
       }
     }
   }
-  void unlock() noexcept { flag_.clear(std::memory_order_release); }
+  void unlock() noexcept {
+    flag_.clear(std::memory_order_release);
+    flag_.notify_one();
+  }
+  // Async-signal-safe unlock for pthread_atfork child handlers (no futex call).
+  void unlock_after_fork() noexcept {
+    flag_.clear(std::memory_order_release);
+  }
 
 private:
   std::atomic_flag flag_{};
@@ -225,6 +296,46 @@ inline ForkSafeLock &shared_seed_mutex() noexcept {
   return mutex;
 }
 
+[[nodiscard]] inline std::int64_t current_pid() noexcept {
+#if (defined(__unix__) || defined(__APPLE__)) && !defined(__wasi__) &&         \
+    !defined(__EMSCRIPTEN__)
+  return static_cast<std::int64_t>(::getpid());
+#elif defined(_WIN32)
+  return static_cast<std::int64_t>(::GetCurrentProcessId());
+#else
+  return 0;
+#endif
+}
+
+#if defined(__linux__) && defined(MADV_WIPEONFORK)
+// Zero-syscall fork()/clone()/clone3() detector backed by MADV_WIPEONFORK.
+// Normal path is a single relaxed atomic load from L1 cache.
+inline std::atomic<u64> *wipe_on_fork_sentinel() noexcept {
+  static std::atomic<u64> *const page = []() noexcept -> std::atomic<u64> * {
+    const long ps = ::sysconf(_SC_PAGESIZE);
+    if (ps <= 0)
+      return nullptr;
+    const auto len = static_cast<std::size_t>(ps);
+    void *mem = ::mmap(nullptr, len, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mem == MAP_FAILED)
+      return nullptr;
+    if (::madvise(mem, len, MADV_WIPEONFORK) != 0) {
+      ::munmap(mem, len);
+      return nullptr;
+    }
+    auto *atom = static_cast<std::atomic<u64> *>(mem);
+    atom->store(1, std::memory_order_release);
+    return atom;
+  }();
+  return page;
+}
+
+inline constexpr bool has_wipe_on_fork = true;
+#else
+inline constexpr bool has_wipe_on_fork = false;
+#endif
+
 [[nodiscard]] inline bool ensure_atfork_registered() noexcept {
 #if (defined(__unix__) || defined(__APPLE__)) && !defined(__wasi__) && \
     !defined(__EMSCRIPTEN__)
@@ -232,7 +343,7 @@ inline ForkSafeLock &shared_seed_mutex() noexcept {
       ::pthread_atfork([] { shared_seed_mutex().lock(); },
                        [] { shared_seed_mutex().unlock(); },
                        [] {
-                         shared_seed_mutex().unlock();
+                         shared_seed_mutex().unlock_after_fork();
                          global_fork_epoch.fetch_add(1,
                                                      std::memory_order_relaxed);
                        }) == 0;
@@ -240,6 +351,36 @@ inline ForkSafeLock &shared_seed_mutex() noexcept {
 #else
   return true;
 #endif
+}
+
+// Returns a monotonically increasing fork generation counter. Uses
+// MADV_WIPEONFORK on Linux (>= 4.14) to catch raw clone()/clone3() with zero
+// syscalls on the hot path.
+[[nodiscard]] inline u64 fork_generation() noexcept {
+  static_cast<void>(ensure_atfork_registered());
+#if defined(__linux__) && defined(MADV_WIPEONFORK)
+  if (auto *sentinel = wipe_on_fork_sentinel();
+      sentinel != nullptr &&
+      sentinel->load(std::memory_order_relaxed) == 0) {
+    shared_seed_mutex().lock();
+    if (sentinel->load(std::memory_order_relaxed) == 0) {
+      global_fork_epoch.fetch_add(1, std::memory_order_release);
+      sentinel->store(1, std::memory_order_release);
+    }
+    shared_seed_mutex().unlock();
+  }
+#endif
+  return global_fork_epoch.load(std::memory_order_acquire);
+}
+
+// Saturating signed 64-bit addition (avoids signed integer overflow UB).
+[[nodiscard]] constexpr std::int64_t
+saturating_add(std::int64_t a, std::int64_t b) noexcept {
+  if (b > 0 && a > std::numeric_limits<std::int64_t>::max() - b)
+    return std::numeric_limits<std::int64_t>::max();
+  if (b < 0 && a < std::numeric_limits<std::int64_t>::min() - b)
+    return std::numeric_limits<std::int64_t>::min();
+  return a + b;
 }
 
 // Standard IEEE 802.3 CRC-32 checksum (for serialized state integrity checks).
@@ -1011,9 +1152,9 @@ clamped_milliseconds(std::chrono::sys_time<Duration> time) noexcept {
   if constexpr (std::floating_point<Rep>) {
     if (!(count > Rep{0}))
       return 0; // before 1970 or NaN
-    const long double ms = static_cast<long double>(count) *
-                           static_cast<long double>(Ratio::num) /
-                           static_cast<long double>(Ratio::den);
+    const long double scale = static_cast<long double>(Ratio::num) /
+                              static_cast<long double>(Ratio::den);
+    const long double ms = static_cast<long double>(count) * scale;
     return ms >= static_cast<long double>(max_ms)
                ? max_ms
                : static_cast<std::uint64_t>(ms);
@@ -1094,7 +1235,7 @@ summarize_weights(W &&weights) {
     return std::unexpected{Error::empty_range};
   if (max_w == 0.0)
     return std::unexpected{Error::zero_total_weight};
-  if (!std::isfinite(total)) {
+  if (!detail::is_finite(total)) {
     double scaled_total = 0.0;
     for (auto &&w : weights)
       scaled_total += static_cast<double>(w) / max_w;

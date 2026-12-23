@@ -103,6 +103,100 @@ public:
     requires std::equality_comparable<Engine>
   = default;
 
+  /// Compact binary serialization: "RNS2" + master(8) + count(4) +
+  /// [name_len(4) + name + rng.save_bytes()]... + crc32(4).
+  [[nodiscard]] std::vector<std::byte> save_bytes() const
+    requires(detail::word_serializable<Engine> && !rng_type::is_secure)
+  {
+    std::vector<std::byte> out;
+    const auto push_u32 = [&](std::uint32_t v) {
+      for (int i = 0; i < 4; ++i)
+        out.push_back(static_cast<std::byte>((v >> (8 * i)) & 0xFFu));
+    };
+    const auto push_u64 = [&](std::uint64_t v) {
+      for (int i = 0; i < 8; ++i)
+        out.push_back(static_cast<std::byte>((v >> (8 * i)) & 0xFFu));
+    };
+    out.push_back(std::byte{'R'});
+    out.push_back(std::byte{'N'});
+    out.push_back(std::byte{'S'});
+    out.push_back(std::byte{'2'});
+    push_u64(master_);
+    push_u32(static_cast<std::uint32_t>(streams_.size()));
+    for (const auto &[name, rng] : streams_) {
+      push_u32(static_cast<std::uint32_t>(name.size()));
+      for (const char ch : name)
+        out.push_back(static_cast<std::byte>(ch));
+      const auto state = rng.save_bytes();
+      out.insert(out.end(), state.begin(), state.end());
+    }
+    const std::string_view view{reinterpret_cast<const char *>(out.data()),
+                                out.size()};
+    push_u32(detail::crc32(view));
+    return out;
+  }
+
+  /// Restores save_bytes(). Verifies magic, CRC-32, bounds, and engine tag.
+  [[nodiscard]] static std::expected<BasicStreamSet, Error>
+  load_bytes(std::span<const std::byte> data,
+             std::size_t max_streams = 1'000'000)
+    requires(detail::word_serializable<Engine> && !rng_type::is_secure)
+  {
+    const auto fail = [] { return std::unexpected{Error::parse_error}; };
+    if (data.size() < 20)
+      return fail();
+    if (data[0] != std::byte{'R'} || data[1] != std::byte{'N'} ||
+        data[2] != std::byte{'S'} || data[3] != std::byte{'2'})
+      return fail();
+    const auto read_u32 = [&](std::size_t off) noexcept -> std::uint32_t {
+      std::uint32_t v = 0;
+      for (int i = 0; i < 4; ++i)
+        v |= static_cast<std::uint32_t>(data[off + static_cast<std::size_t>(i)])
+             << (8 * i);
+      return v;
+    };
+    const auto read_u64 = [&](std::size_t off) noexcept -> std::uint64_t {
+      std::uint64_t v = 0;
+      for (int i = 0; i < 8; ++i)
+        v |= static_cast<std::uint64_t>(data[off + static_cast<std::size_t>(i)])
+             << (8 * i);
+      return v;
+    };
+    const std::string_view payload{reinterpret_cast<const char *>(data.data()),
+                                   data.size() - 4};
+    if (read_u32(data.size() - 4) != detail::crc32(payload))
+      return std::unexpected{Error::invalid_state};
+    const std::uint64_t master = read_u64(4);
+    const std::uint32_t count = read_u32(12);
+    if (count > max_streams)
+      return std::unexpected{Error::out_of_range};
+    const std::size_t state_size = rng_type{std::uint64_t{0}}.save_bytes().size();
+    BasicStreamSet set{master};
+    std::size_t off = 16;
+    const std::size_t end = data.size() - 4;
+    for (std::uint32_t i = 0; i < count; ++i) {
+      if (end - off < 4)
+        return fail();
+      const std::uint32_t name_len = read_u32(off);
+      off += 4;
+      if (end - off < state_size || name_len > end - off - state_size)
+        return fail();
+      std::string name(reinterpret_cast<const char *>(data.data() + off),
+                       name_len);
+      off += name_len;
+      rng_type rng{std::uint64_t{0}};
+      if (const auto loaded = rng.load_bytes(data.subspan(off, state_size));
+          !loaded)
+        return std::unexpected{loaded.error()};
+      off += state_size;
+      if (!set.streams_.emplace(std::move(name), std::move(rng)).second)
+        return fail();
+    }
+    if (off != end)
+      return fail();
+    return set;
+  }
+
   /// Text form: "rnd2:<master>", then ";<name length>:<name><state>" per
   /// stream, then ":<crc32>".
   [[nodiscard]] std::string save() const
@@ -301,7 +395,7 @@ public:
           if (c < '0' || c > '9')
             return std::unexpected{Error::parse_error};
           value = value * 10 + (c - '0');
-          if (value > 1'000'000'000)
+          if (value > DiceSpec::max_modifier)
             return std::unexpected{Error::out_of_range};
         }
         out.constant_ += sign * value;
@@ -329,7 +423,7 @@ public:
     if (out.empty() && rem == 0) {
       out += '0';
     } else {
-      constexpr std::int64_t chunk_max = 1'000'000'000;
+      constexpr std::int64_t chunk_max = DiceSpec::max_modifier;
       while (rem != 0) {
         const std::int64_t part =
             rem > chunk_max ? chunk_max : (rem < -chunk_max ? -chunk_max : rem);
@@ -346,15 +440,14 @@ public:
   template <std::uniform_random_bit_generator Engine>
   [[nodiscard]] std::int64_t roll(Rng<Engine> &rng) const {
     std::int64_t total = constant_;
-    for (const auto &[spec, sign] : dice_) { // saturates, like Rng::dice()
-      const std::int64_t delta = sign * rng.roll(spec);
-      if (delta > 0 && total > std::numeric_limits<std::int64_t>::max() - delta)
-        total = std::numeric_limits<std::int64_t>::max();
-      else if (delta < 0 &&
-               total < std::numeric_limits<std::int64_t>::min() - delta)
-        total = std::numeric_limits<std::int64_t>::min();
-      else
-        total += delta;
+    for (const auto &[spec, sign] : dice_) {
+      const std::int64_t raw = rng.roll(spec);
+      const std::int64_t delta =
+          sign < 0 ? (raw == std::numeric_limits<std::int64_t>::min()
+                          ? std::numeric_limits<std::int64_t>::max()
+                          : -raw)
+                   : raw;
+      total = detail::saturating_add(total, delta);
     }
     return total;
   }
@@ -606,32 +699,77 @@ public:
     if (area < 0.0)
       std::ranges::reverse(p);
 
-    // Ear clipping.
+    // Ear clipping using a circular doubly-linked index list and testing only
+    // reflex vertices (turn <= 0) for point-in-triangle checks.
+    std::vector<std::size_t> prev(n), next(n);
+    std::vector<bool> alive(n, true), is_reflex(n, false);
+    std::vector<std::size_t> reflex;
+    reflex.reserve(n);
+    for (std::size_t idx = 0; idx < n; ++idx) {
+      prev[idx] = (idx + n - 1) % n;
+      next[idx] = (idx + 1) % n;
+    }
+    const auto update_reflex = [&](std::size_t idx) {
+      const bool r = turn(p[prev[idx]], p[idx], p[next[idx]]) <= 0.0;
+      if (r && !is_reflex[idx]) {
+        is_reflex[idx] = true;
+        reflex.push_back(idx);
+      } else if (!r) {
+        is_reflex[idx] = false;
+      }
+    };
+    for (std::size_t idx = 0; idx < n; ++idx)
+      update_reflex(idx);
+
     std::vector<std::array<Point, 3>> triangles;
     std::vector<double> areas;
-    std::size_t i = 0, misses = 0;
-    while (p.size() >= 3) {
-      const std::size_t m = p.size();
-      i %= m;
-      const Point a = p[(i + m - 1) % m], b = p[i], c = p[(i + 1) % m];
+    triangles.reserve(n - 2);
+    areas.reserve(n - 2);
+    std::size_t cur = 0, remaining = n, misses = 0;
+    while (remaining >= 3) {
+      const std::size_t pi = prev[cur], ni = next[cur];
+      const Point &a = p[pi], &b = p[cur], &c = p[ni];
       const double twice = turn(a, b, c);
       bool clip = twice == 0.0; // a straight vertex: drop it
       if (twice > 0.0) {
-        clip = std::ranges::none_of(p, [&](const Point &q) {
-          return q != a && q != b && q != c && turn(a, b, q) >= 0.0 &&
-                 turn(b, c, q) >= 0.0 && turn(c, a, q) >= 0.0;
-        });
+        clip = true;
+        for (std::size_t ri = 0; ri < reflex.size();) {
+          const std::size_t q_idx = reflex[ri];
+          if (!alive[q_idx] || !is_reflex[q_idx]) {
+            reflex[ri] = reflex.back();
+            reflex.pop_back();
+            continue;
+          }
+          if (q_idx != pi && q_idx != cur && q_idx != ni) {
+            const Point &q = p[q_idx];
+            if (q != a && q != b && q != c && turn(a, b, q) >= 0.0 &&
+                turn(b, c, q) >= 0.0 && turn(c, a, q) >= 0.0) {
+              clip = false;
+              break;
+            }
+          }
+          ++ri;
+        }
         if (clip) {
           triangles.push_back({a, b, c});
           areas.push_back(0.5 * twice);
         }
       }
       if (clip) {
-        p.erase(p.begin() + static_cast<std::ptrdiff_t>(i));
+        alive[cur] = false;
+        is_reflex[cur] = false;
+        next[pi] = ni;
+        prev[ni] = pi;
+        --remaining;
+        if (remaining >= 3) {
+          update_reflex(pi);
+          update_reflex(ni);
+        }
+        cur = ni;
         misses = 0;
       } else {
-        ++i;
-        if (++misses > m)
+        cur = ni;
+        if (++misses > remaining)
           return fail(); // rounding made the polygon degenerate
       }
     }
@@ -921,6 +1059,7 @@ public:
   void set_failures(std::uint32_t n) noexcept {
     failures_ = std::min(n, hard_);
   }
+  void reset() noexcept { failures_ = 0; }
 
 private:
   PityChance(double base, std::uint32_t soft_start, double step,
@@ -952,6 +1091,66 @@ rendezvous_hash(std::uint64_t key,
     }
   }
   return best;
+}
+
+/// String-key overload of rendezvous_hash().
+[[nodiscard]] constexpr std::expected<std::size_t, Error>
+rendezvous_hash(std::string_view key,
+                std::span<const std::string_view> nodes) noexcept {
+  return rendezvous_hash(seed_from(key), nodes);
+}
+
+/// Weighted rendezvous hashing (higher weight gets proportionally more keys).
+[[nodiscard]] inline std::expected<std::size_t, Error>
+rendezvous_hash(std::uint64_t key, std::span<const std::string_view> nodes,
+                std::span<const double> weights) noexcept {
+  if (nodes.empty())
+    return std::unexpected{Error::empty_range};
+  if (nodes.size() != weights.size())
+    return std::unexpected{Error::size_mismatch};
+  std::size_t best = 0;
+  bool found = false;
+  double best_score = -std::numeric_limits<double>::infinity();
+  for (std::size_t i = 0; i < nodes.size(); ++i) {
+    if (!detail::valid_weight(weights[i]))
+      return std::unexpected{Error::invalid_weight};
+    if (weights[i] == 0.0)
+      continue;
+    const double u = detail::open_unit(stream_seed(key, seed_from(nodes[i])));
+    const double score = weights[i] / (0.0 - math::log(u));
+    if (!found || score > best_score) {
+      found = true;
+      best_score = score;
+      best = i;
+    }
+  }
+  if (!found)
+    return std::unexpected{Error::zero_total_weight};
+  return best;
+}
+
+/// Returns up to `k` distinct node indices with the highest rendezvous scores
+/// (for choosing K replicas without replacement).
+[[nodiscard]] inline std::expected<std::vector<std::size_t>, Error>
+rendezvous_top_k(std::uint64_t key, std::span<const std::string_view> nodes,
+                 std::size_t k) {
+  if (nodes.empty())
+    return std::unexpected{Error::empty_range};
+  const std::size_t take = std::min(k, nodes.size());
+  std::vector<std::pair<std::uint64_t, std::size_t>> scored;
+  scored.reserve(nodes.size());
+  for (std::size_t i = 0; i < nodes.size(); ++i)
+    scored.emplace_back(stream_seed(key, seed_from(nodes[i])), i);
+  std::ranges::partial_sort(scored, scored.begin() + static_cast<std::ptrdiff_t>(take),
+                            [](const auto &a, const auto &b) {
+                              return a.first != b.first ? a.first > b.first
+                                                        : a.second < b.second;
+                            });
+  std::vector<std::size_t> out;
+  out.reserve(take);
+  for (std::size_t i = 0; i < take; ++i)
+    out.push_back(scored[i].second);
+  return out;
 }
 
 /// Consistent hashing (Lamping & Veach, "jump hash"): the bucket of `key` among
@@ -1168,6 +1367,8 @@ private:
       : base_{base}, cap_{cap}, last_delay_{base}, factor_{factor},
         max_attempts_{max_attempts} {}
   [[nodiscard]] Rep current_limit() const noexcept {
+    if (attempts_ == 0 || factor_ == 1.0)
+      return base_.count();
     const auto cap = cap_.count();
     if constexpr (std::integral<Rep>) {
       if (factor_ == 2.0) {
@@ -1206,6 +1407,8 @@ public:
   struct Hit {
     Point position;
     std::size_t triangle;
+    std::array<double, 2> barycentric{}; ///< (u, v); w = 1 - u - v
+    Point normal{};                      ///< unit face normal
   };
 
   /// Error::out_of_range for a bad index, a non-finite vertex or zero total
@@ -1214,8 +1417,10 @@ public:
   make(std::span<const Point> vertices, std::span<const Triangle> triangles) {
     const auto fail = [] { return std::unexpected{Error::out_of_range}; };
     std::vector<std::array<Point, 3>> corners;
+    std::vector<Point> normals;
     std::vector<double> areas;
     corners.reserve(triangles.size());
+    normals.reserve(triangles.size());
     areas.reserve(triangles.size());
     for (const Triangle &t : triangles) {
       std::array<Point, 3> c{};
@@ -1232,13 +1437,16 @@ public:
         u[i] = c[1][i] - c[0][i];
         v[i] = c[2][i] - c[0][i];
       }
+      Point cross{};
       double square = 0.0;
       for (std::size_t i = 0; i < 3; ++i) {
         const std::size_t j = (i + 1) % 3, k = (i + 2) % 3;
-        const double n = detail::mul(u[j], v[k]) - detail::mul(u[k], v[j]);
-        square += detail::mul(n, n);
+        cross[i] = detail::mul(u[j], v[k]) - detail::mul(u[k], v[j]);
+        square += detail::mul(cross[i], cross[i]);
       }
-      double area = 0.5 * std::sqrt(square);
+      double len = std::sqrt(square);
+      double area = 0.5 * len;
+      Point unit_normal{};
       if (square < 1e-200) { // tiny: the squares lose precision or underflow,
                              // so scale first
         double scale = 0.0;
@@ -1246,18 +1454,26 @@ public:
           scale = std::max({scale, std::abs(u[i]), std::abs(v[i])});
         area = 0.0;
         if (scale > 0.0) {
+          Point cs{};
           double square_scaled = 0.0;
           for (std::size_t i = 0; i < 3; ++i) {
             const std::size_t j = (i + 1) % 3, k = (i + 2) % 3;
-            const double n = detail::mul(u[j] / scale, v[k] / scale) -
-                             detail::mul(u[k] / scale, v[j] / scale);
-            square_scaled += detail::mul(n, n);
+            cs[i] = detail::mul(u[j] / scale, v[k] / scale) -
+                    detail::mul(u[k] / scale, v[j] / scale);
+            square_scaled += detail::mul(cs[i], cs[i]);
           }
-          area = detail::mul(0.5 * std::sqrt(square_scaled),
-                             detail::mul(scale, scale));
+          const double len_scaled = std::sqrt(square_scaled);
+          area = detail::mul(0.5 * len_scaled, detail::mul(scale, scale));
+          if (len_scaled > 0.0)
+            for (std::size_t i = 0; i < 3; ++i)
+              unit_normal[i] = cs[i] / len_scaled;
         }
+      } else if (len > 0.0) {
+        for (std::size_t i = 0; i < 3; ++i)
+          unit_normal[i] = cross[i] / len;
       }
       corners.push_back(c);
+      normals.push_back(unit_normal);
       areas.push_back(area);
     }
     auto table = AliasTable::make(areas);
@@ -1266,7 +1482,8 @@ public:
       total_area += a;
     if (!table || !(total_area > 0.0) || !detail::is_finite(total_area))
       return fail();
-    return MeshSampler{std::move(corners), *std::move(table), total_area};
+    return MeshSampler{std::move(corners), std::move(normals), *std::move(table),
+                       total_area};
   }
 
   using result_type = Hit;
@@ -1286,7 +1503,7 @@ public:
       u = 1.0 - u;
       v = 1.0 - v;
     }
-    Hit hit{{}, tri};
+    Hit hit{{}, tri, {u, v}, normals_[tri]};
     for (std::size_t i = 0; i < 3; ++i)
       hit.position[i] = c[0][i] + detail::mul(u, c[1][i] - c[0][i]) +
                         detail::mul(v, c[2][i] - c[0][i]);
@@ -1294,10 +1511,12 @@ public:
   }
 
 private:
-  MeshSampler(std::vector<std::array<Point, 3>> corners, AliasTable table,
-              double area)
-      : corners_{std::move(corners)}, table_{std::move(table)}, area_{area} {}
+  MeshSampler(std::vector<std::array<Point, 3>> corners,
+              std::vector<Point> normals, AliasTable table, double area)
+      : corners_{std::move(corners)}, normals_{std::move(normals)},
+        table_{std::move(table)}, area_{area} {}
   std::vector<std::array<Point, 3>> corners_;
+  std::vector<Point> normals_;
   AliasTable table_;
   double area_ = 0.0;
 };

@@ -328,9 +328,13 @@ public:
   DistinctStream(G *owner, std::uint64_t bound, std::size_t reserve_hint)
       : rng_{owner}, last_{bound == 0 ? 0 : bound - 1},
         done_{owner == nullptr || bound == 0} {
-    if (!done_)
+    if (!done_) {
+      // Sparse Fisher-Yates holds at most min(i, bound - 1 - i) <= bound / 2
+      // displaced slots at any point.
+      const std::uint64_t cap = std::max<std::uint64_t>(1, bound / 2);
       displaced_.reserve(static_cast<std::size_t>(
-          std::min<std::uint64_t>(reserve_hint, bound)));
+          std::min<std::uint64_t>(reserve_hint, cap)));
+    }
   }
 
   /// Distinct values from [0, last]; unlike a size, `last` can describe all
@@ -343,9 +347,12 @@ public:
     stream.rng_ = owner;
     stream.last_ = last;
     stream.done_ = false;
-    const bool hint_too_big = reserve_hint != 0 && reserve_hint - 1 > last;
-    stream.displaced_.reserve(hint_too_big ? static_cast<std::size_t>(last) + 1
-                                           : reserve_hint);
+    const std::uint64_t cap = std::max<std::uint64_t>(
+        1, last == std::numeric_limits<std::uint64_t>::max()
+               ? (std::uint64_t{1} << 63)
+               : (last + 1) / 2);
+    stream.displaced_.reserve(
+        static_cast<std::size_t>(std::min<std::uint64_t>(reserve_hint, cap)));
     return stream;
   }
 

@@ -40,6 +40,7 @@ struct ThreadState {
   std::uint64_t seen_epoch = 0;
   std::uint64_t seen_fork =
       global_fork_epoch.load(std::memory_order_relaxed);
+  std::uint64_t seeded_at_fork = 0;
   std::size_t scopes =
       0; // live ScopedStream objects: they defer process-wide reseeds
   bool user_seeded = false; // a seed chosen by the program survives fork()
@@ -74,8 +75,7 @@ export namespace rnd {
     state.rng.emplace(stream_seed(shared.master, shared.next_stream++));
     state.user_seeded = true;
   }
-  const std::uint64_t fork_now =
-      detail::global_fork_epoch.load(std::memory_order_relaxed);
+  const std::uint64_t fork_now = detail::fork_generation();
   if (state.seen_fork != fork_now && state.scopes == 0) {
     state.seen_fork = fork_now;
     if (!state.user_seeded)
@@ -100,8 +100,8 @@ inline void seed_all_threads(std::uint64_t s) {
     state.rng.emplace(stream_seed(s, 0));
     state.user_seeded = true;
     state.seen_epoch = shared.epoch.fetch_add(1, std::memory_order_release) + 1;
-    state.seen_fork =
-        detail::global_fork_epoch.load(std::memory_order_relaxed);
+    state.seen_fork = detail::fork_generation();
+    state.seeded_at_fork = state.seen_fork;
   } else {
     // Inside a ScopedStream: leave the scope intact and let global() pick up
     // the new epoch once all scopes exit.
@@ -152,7 +152,8 @@ inline void set_thread_rng(const DefaultRng &rng) noexcept {
   // Inside a ScopedStream the previous generator comes back, still to be
   // reseeded.
   if (state.scopes == 0) {
-    state.seen_fork = global_fork_epoch.load(std::memory_order_relaxed);
+    state.seen_fork = fork_generation();
+    state.seeded_at_fork = state.seen_fork;
     state.seen_epoch = shared_seed().epoch.load(std::memory_order_relaxed);
   }
 }
@@ -229,6 +230,29 @@ template <integer_type T> [[nodiscard]] auto integers(T lo, T hi) {
 template <std::floating_point F> [[nodiscard]] auto reals(F lo, F hi) {
   using Stream = RealStream<detail::GlobalSource, F>;
   return GenerateView<Stream>{Stream{&detail::global_source, lo, hi}};
+}
+
+template <integer_type T>
+[[nodiscard]] std::vector<T> integers(T lo, T hi, std::size_t n) {
+  return global().integers(lo, hi, n);
+}
+
+template <std::floating_point F>
+[[nodiscard]] std::vector<F> reals(F lo, F hi, std::size_t n) {
+  return global().reals(lo, hi, n);
+}
+
+template <class D>
+  requires std::invocable<D &, DefaultRng &>
+[[nodiscard]] auto many(D &&distribution, std::size_t n) {
+  return global().many(std::forward<D>(distribution), n);
+}
+
+template <std::ranges::range R, class D>
+  requires std::invocable<D &, DefaultRng &> &&
+           std::ranges::output_range<R, std::invoke_result_t<D &, DefaultRng &>>
+void fill(R &&out, D &&distribution) {
+  global().fill(std::forward<R>(out), std::forward<D>(distribution));
 }
 
 /// for (double x : rnd::normals(0.0, 1.0) | std::views::take(10))
@@ -326,15 +350,17 @@ std::size_t sample_into(R &&in, Out &&out) {
   return global().sample_into(std::forward<R>(in), std::forward<Out>(out));
 }
 
+/// Cryptographically strong password (delegates to rnd::crypto::password(),
+/// backed by the fork-safe ChaCha20Rng CSPRNG rather than global()).
 [[nodiscard]] inline std::expected<std::string, Error>
 password(std::size_t length, std::span<const std::string_view> classes) {
-  return csprng().password(length, classes);
+  return crypto::password(length, classes);
 }
 [[nodiscard]] inline std::expected<std::string, Error> password(
     std::size_t length,
     std::initializer_list<std::string_view> classes = {
         charset::lower, charset::upper, charset::digits, charset::symbols}) {
-  return csprng().password(length, classes);
+  return crypto::password(length, classes);
 }
 [[nodiscard]] inline std::string
 string(std::size_t length, std::string_view chars = charset::alnum) {
@@ -350,25 +376,51 @@ string_into(std::span<char> out, std::string_view chars = charset::alnum) {
 }
 inline void hex_into(std::span<char> out) { global().hex_into(out); }
 [[nodiscard]] inline Uuid uuid_v4() { return global().uuid_v4(); }
-/// Current time, strictly increasing within the calling thread. After fork()
-/// draws fresh entropy so parent and child cannot collide even when global()
-/// was explicitly seeded.
-[[nodiscard]] inline Uuid uuid_v7() {
-  static_cast<void>(detail::ensure_atfork_registered());
+/// Cryptographic monotonic UUID v7 drawn from the fork-safe ChaCha20Rng
+/// CSPRNG. Guarantees parent/child uniqueness after fork().
+namespace crypto {
+[[nodiscard]] inline Uuid uuid_v7_monotonic() {
   static thread_local UuidV7Generator generator;
-  static thread_local std::uint64_t seen_fork =
-      detail::global_fork_epoch.load(std::memory_order_relaxed);
+  static thread_local std::uint64_t seen_fork = detail::fork_generation();
+  const std::uint64_t fork_now = detail::fork_generation();
+  if (seen_fork != fork_now) {
+    seen_fork = fork_now;
+    generator.after_fork();
+  }
+  return generator(csprng());
+}
+
+/// Cryptographic monotonic ULID drawn from the fork-safe ChaCha20Rng CSPRNG.
+/// Guarantees parent/child uniqueness after fork().
+[[nodiscard]] inline Ulid ulid_monotonic() {
+  static thread_local UlidGenerator generator;
+  static thread_local std::uint64_t seen_fork = detail::fork_generation();
+  const std::uint64_t fork_now = detail::fork_generation();
+  if (seen_fork != fork_now) {
+    seen_fork = fork_now;
+    generator.after_fork();
+  }
+  return generator(csprng());
+}
+} // namespace crypto
+
+/// Current time, strictly increasing within the calling thread. After fork()
+/// draws fresh entropy unless the child explicitly re-seeded global().
+/// For cryptographic uniqueness across fork(), use
+/// rnd::crypto::uuid_v7_monotonic().
+[[nodiscard]] inline Uuid uuid_v7() {
+  static thread_local UuidV7Generator generator;
+  static thread_local std::uint64_t seen_fork = detail::fork_generation();
   static thread_local bool forked = false;
-  const std::uint64_t fork_now =
-      detail::global_fork_epoch.load(std::memory_order_relaxed);
+  const std::uint64_t fork_now = detail::fork_generation();
   if (seen_fork != fork_now) {
     seen_fork = fork_now;
     forked = true;
     generator.after_fork();
   }
-  // If any fork has occurred in this process (even before this thread's first
-  // uuid_v7() call), use csprng() to guarantee parent/child uniqueness.
-  if (forked || fork_now != 0)
+  const auto &ts = detail::thread_state();
+  const bool reseeded_this_fork = ts.user_seeded && ts.seeded_at_fork == fork_now;
+  if ((forked || fork_now != 0) && !reseeded_this_fork)
     return generator(csprng());
   return generator(global());
 }
@@ -386,25 +438,26 @@ template <integer_type T> [[nodiscard]] inline T any() {
                                            reserve_hint}};
 }
 template <class Duration>
-[[nodiscard]] inline std::string ulid(std::chrono::sys_time<Duration> time) {
+[[nodiscard]] inline Ulid ulid(std::chrono::sys_time<Duration> time) {
   return global().ulid(time);
 }
+/// Current time, strictly increasing ULID within the calling thread. After
+/// fork() draws fresh entropy unless the child explicitly re-seeded global().
+/// For cryptographic uniqueness across fork(), use
+/// rnd::crypto::ulid_monotonic().
 [[nodiscard]] inline Ulid ulid_monotonic() {
-  static_cast<void>(detail::ensure_atfork_registered());
   static thread_local UlidGenerator generator;
-  static thread_local std::uint64_t seen_fork =
-      detail::global_fork_epoch.load(std::memory_order_relaxed);
+  static thread_local std::uint64_t seen_fork = detail::fork_generation();
   static thread_local bool forked = false;
-  const std::uint64_t fork_now =
-      detail::global_fork_epoch.load(std::memory_order_relaxed);
+  const std::uint64_t fork_now = detail::fork_generation();
   if (seen_fork != fork_now) {
     seen_fork = fork_now;
     forked = true;
     generator.after_fork();
   }
-  // If any fork has occurred in this process (even before this thread's first
-  // uuid_v7() call), use csprng() to guarantee parent/child uniqueness.
-  if (forked || fork_now != 0)
+  const auto &ts = detail::thread_state();
+  const bool reseeded_this_fork = ts.user_seeded && ts.seeded_at_fork == fork_now;
+  if ((forked || fork_now != 0) && !reseeded_this_fork)
     return generator(csprng());
   return generator(global());
 }
@@ -496,7 +549,7 @@ in_triangle(std::array<F, 2> a, std::array<F, 2> b, std::array<F, 2> c) {
 [[nodiscard]] inline std::string nanoid(std::size_t length = 21) {
   return global().nanoid(length);
 }
-[[nodiscard]] inline std::string ulid() { return global().ulid(); }
+[[nodiscard]] inline Ulid ulid() { return global().ulid(); }
 
 [[nodiscard]] inline std::expected<std::uint64_t, Error>
 binomial(std::uint64_t trials, double p) {
@@ -600,7 +653,7 @@ export namespace rnd {
 // --
 
 /// auto s = v | rnd::shuffled;       // a shuffled copy using global()
-/// auto s = v | rnd::shuffled(rng);  // a shuffled copy using rng
+/// auto s = v | rnd::shuffled(rng);  // a shuffled copy using any URBG / Rng
 template <class G>
 struct ShuffledWithFn
     : std::ranges::range_adaptor_closure<ShuffledWithFn<G>> {
@@ -610,7 +663,12 @@ struct ShuffledWithFn
   template <std::ranges::input_range R>
   [[nodiscard]] auto operator()(R &&r) const {
     auto v = std::forward<R>(r) | std::ranges::to<std::vector>();
-    rng->shuffle(v);
+    if constexpr (detail::is_rnd_rng_v<std::remove_cvref_t<G>>) {
+      rng->shuffle(v);
+    } else {
+      Rng<detail::RefEngine<G>> w{detail::RefEngine<G>{rng}};
+      w.shuffle(v);
+    }
     return v;
   }
 };
@@ -622,16 +680,16 @@ struct ShuffledFn : std::ranges::range_adaptor_closure<ShuffledFn> {
     global().shuffle(v);
     return v;
   }
-  template <std::uniform_random_bit_generator E>
-  [[nodiscard]] constexpr ShuffledWithFn<Rng<E>>
-  operator()(Rng<E> &rng) const noexcept {
-    return ShuffledWithFn<Rng<E>>{rng};
+  template <std::uniform_random_bit_generator G>
+  [[nodiscard]] constexpr ShuffledWithFn<G>
+  operator()(G &rng) const noexcept {
+    return ShuffledWithFn<G>{rng};
   }
 };
 inline constexpr ShuffledFn shuffled{};
 
 /// auto s = v | rnd::sampled(3);       // 3 distinct elements using global()
-/// auto s = v | rnd::sampled(3, rng);  // 3 distinct elements using rng
+/// auto s = v | rnd::sampled(3, rng);  // 3 distinct elements using any URBG
 template <class G>
 struct SampledWithFn : std::ranges::range_adaptor_closure<SampledWithFn<G>> {
   std::size_t count;
@@ -641,7 +699,12 @@ struct SampledWithFn : std::ranges::range_adaptor_closure<SampledWithFn<G>> {
 
   template <std::ranges::input_range R>
   [[nodiscard]] auto operator()(R &&r) const {
-    return rng->sample(std::forward<R>(r), count);
+    if constexpr (detail::is_rnd_rng_v<std::remove_cvref_t<G>>) {
+      return rng->sample(std::forward<R>(r), count);
+    } else {
+      Rng<detail::RefEngine<G>> w{detail::RefEngine<G>{rng}};
+      return w.sample(std::forward<R>(r), count);
+    }
   }
 };
 
@@ -657,14 +720,14 @@ struct SampledFn : std::ranges::range_adaptor_closure<SampledFn> {
 [[nodiscard]] constexpr SampledFn sampled(std::size_t count) noexcept {
   return SampledFn{count};
 }
-template <std::uniform_random_bit_generator E>
-[[nodiscard]] constexpr SampledWithFn<Rng<E>>
-sampled(std::size_t count, Rng<E> &rng) noexcept {
-  return SampledWithFn<Rng<E>>{count, rng};
+template <std::uniform_random_bit_generator G>
+[[nodiscard]] constexpr SampledWithFn<G> sampled(std::size_t count,
+                                                 G &rng) noexcept {
+  return SampledWithFn<G>{count, rng};
 }
 
 /// auto x = v | rnd::picked;       // std::expected<value, Error> via global()
-/// auto x = v | rnd::picked(rng);  // std::expected<value, Error> via rng
+/// auto x = v | rnd::picked(rng);  // std::expected<value, Error> via any URBG
 template <class G>
 struct PickedWithFn : std::ranges::range_adaptor_closure<PickedWithFn<G>> {
   G *rng;
@@ -672,7 +735,12 @@ struct PickedWithFn : std::ranges::range_adaptor_closure<PickedWithFn<G>> {
 
   template <std::ranges::input_range R>
   [[nodiscard]] auto operator()(R &&r) const {
-    return rng->choice(std::forward<R>(r));
+    if constexpr (detail::is_rnd_rng_v<std::remove_cvref_t<G>>) {
+      return rng->choice(std::forward<R>(r));
+    } else {
+      Rng<detail::RefEngine<G>> w{detail::RefEngine<G>{rng}};
+      return w.choice(std::forward<R>(r));
+    }
   }
 };
 
@@ -681,10 +749,9 @@ struct PickedFn : std::ranges::range_adaptor_closure<PickedFn> {
   [[nodiscard]] auto operator()(R &&r) const {
     return global().choice(std::forward<R>(r));
   }
-  template <std::uniform_random_bit_generator E>
-  [[nodiscard]] constexpr PickedWithFn<Rng<E>>
-  operator()(Rng<E> &rng) const noexcept {
-    return PickedWithFn<Rng<E>>{rng};
+  template <std::uniform_random_bit_generator G>
+  [[nodiscard]] constexpr PickedWithFn<G> operator()(G &rng) const noexcept {
+    return PickedWithFn<G>{rng};
   }
 };
 inline constexpr PickedFn picked{};

@@ -18,35 +18,37 @@ struct AliasColumn {
 };
 
 // Vose's method. `scaled` holds weights with mean 1; `work` is scratch of the
-// same size, used as two stacks (small from the front, large from the back).
+// same size: [small_head, small_tail) is a FIFO queue of small columns, and
+// [large, n) is the stack of large columns. Because small_tail starts equal to
+// large and both advance together when a column moves from large to small,
+// small_tail == large <= n always holds with zero collision.
 constexpr void build_alias(std::span<double> scaled,
                            std::span<std::size_t> work,
                            std::span<AliasColumn> columns,
                            std::size_t heaviest) noexcept {
   const std::size_t n = scaled.size();
-  std::size_t small = 0, large = n;
+  std::size_t small_head = 0, small_tail = 0, large = n;
   for (std::size_t i = 0; i < n; ++i) {
     columns[i] = {1.0, i};
     if (scaled[i] < 1.0)
-      work[small++] = i;
+      work[small_tail++] = i;
     else
       work[--large] = i;
   }
-  while (small != 0 && large != n) {
-    const std::size_t less = work[--small];
+  while (small_head < small_tail && large < n) {
+    const std::size_t less = work[small_head++];
     const std::size_t more = work[large];
     columns[less] = {scaled[less], more};
     scaled[more] -= 1.0 - scaled[less];
     if (scaled[more] < 1.0) {
       ++large;
-      work[small++] = more;
+      work[small_tail++] = more;
     }
   }
-  // Rounding leftovers keep probability 1, but a zero weight must never be
-  // drawn.
-  for (std::size_t k = 0; k < small; ++k)
-    if (scaled[work[k]] <= 0.0)
-      columns[work[k]] = {0.0, heaviest};
+  // If rounding leaves small columns without a large partner, preserve their
+  // clamped weight instead of leaving the initial probability 1.0.
+  for (std::size_t k = small_head; k < small_tail; ++k)
+    columns[work[k]] = {std::clamp(scaled[work[k]], 0.0, 1.0), heaviest};
 }
 
 template <std::uniform_random_bit_generator G>
@@ -130,6 +132,16 @@ public:
   [[nodiscard]] std::size_t size() const noexcept { return columns_.size(); }
   [[nodiscard]] bool empty() const noexcept { return columns_.empty(); }
 
+  friend bool operator==(const AliasTable &a, const AliasTable &b) noexcept {
+    if (a.columns_.size() != b.columns_.size())
+      return false;
+    for (std::size_t i = 0; i < a.columns_.size(); ++i)
+      if (a.columns_[i].probability != b.columns_[i].probability ||
+          a.columns_[i].alias != b.columns_[i].alias)
+        return false;
+    return true;
+  }
+
   template <std::uniform_random_bit_generator G>
   [[nodiscard]] std::size_t operator()(G &g) const {
     if (columns_.empty())
@@ -192,6 +204,15 @@ public:
   }
 
   [[nodiscard]] static constexpr std::size_t size() noexcept { return N; }
+
+  friend constexpr bool operator==(const StaticAliasTable &a,
+                                   const StaticAliasTable &b) noexcept {
+    for (std::size_t i = 0; i < N; ++i)
+      if (a.columns_[i].probability != b.columns_[i].probability ||
+          a.columns_[i].alias != b.columns_[i].alias)
+        return false;
+    return true;
+  }
 
   template <std::uniform_random_bit_generator G>
   [[nodiscard]] constexpr std::size_t operator()(G &g) const {
@@ -292,7 +313,7 @@ public:
       scale_ = 1.0;
       update(i, w);
     } else {
-      while (!std::isfinite(tree_[1])) {
+      while (!detail::is_finite(tree_[1])) {
         // Rescale the whole tree down by 2^64 (exact for normal numbers).
         scale_ = detail::mul(scale_, 0x1p64);
         for (std::size_t k = 0; k < size_; ++k)
@@ -302,6 +323,27 @@ public:
       }
     }
     return {};
+  }
+
+  /// Incrementally adds `delta` to weight `i` (the resulting weight must remain
+  /// valid: non-negative and finite).
+  [[nodiscard]] std::expected<void, Error> add(std::size_t i,
+                                               double delta) noexcept {
+    if (i >= size_)
+      return std::unexpected{Error::out_of_range};
+    if (!detail::is_finite(delta))
+      return std::unexpected{Error::invalid_weight};
+    const double cur = weight(i);
+    const double next = cur + delta;
+    if (!detail::valid_weight(next))
+      return std::unexpected{Error::invalid_weight};
+    return set(i, next);
+  }
+
+  friend bool operator==(const WeightedIndex &a,
+                         const WeightedIndex &b) noexcept {
+    return a.size_ == b.size_ && a.leaves_ == b.leaves_ &&
+           a.scale_ == b.scale_ && a.tree_ == b.tree_;
   }
 
   /// Error::zero_total_weight when nothing can be drawn.

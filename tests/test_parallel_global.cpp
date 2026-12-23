@@ -272,7 +272,7 @@ void test_global() {
   SAME(rnd::string(9, "ab"), m.string(9, "ab"));
   SAME(rnd::hex(5), m.hex(5));
   SAME(rnd::nanoid(), m.nanoid());
-  SAME(rnd::ulid().substr(10), m.ulid().substr(10));
+  SAME(rnd::ulid().to_string().substr(10), m.ulid().to_string().substr(10));
   SAME(rnd::uuid_v4(), m.uuid_v4());
   SAME(rnd::dice(3, 6), m.dice(3, 6));
   SAME(rnd::dice_approx(50, 6), m.dice_approx(50, 6));
