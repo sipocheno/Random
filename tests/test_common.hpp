@@ -2,7 +2,6 @@
 
 #include <cfenv>
 #include <cstdio>
-#include <math.h> // C header: avoids GCC 16 <bits/specfun.h> vs import std; mangling conflict
 #include <version>
 #if defined(__SSE2__)
 #include <xmmintrin.h> // the FTZ and DAZ flags
@@ -13,6 +12,15 @@
 #endif
 import std;
 import Random;
+
+// Define INFINITY/NAN from import std; without pulling in <cmath>/<math.h>
+// (avoids GCC 16 <bits/specfun.h> vs import std; __normal_iterator mangling conflict).
+#ifndef INFINITY
+#define INFINITY (std::numeric_limits<float>::infinity())
+#endif
+#ifndef NAN
+#define NAN (std::numeric_limits<float>::quiet_NaN())
+#endif
 
 #ifndef TEST_NARROW_REFERENCE
 #define TEST_NARROW_REFERENCE 0

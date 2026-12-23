@@ -471,9 +471,9 @@ void test_v12() {
       close(fd[0]);
       const rnd::Uuid c = rnd::uuid_v7();
       const auto bytes = c.as_bytes();
-      static_cast<void>(write(fd[1], bytes.data(), bytes.size()));
+      const auto wrote = write(fd[1], bytes.data(), bytes.size());
       close(fd[1]);
-      _exit(0);
+      _exit(wrote == static_cast<ssize_t>(bytes.size()) ? 0 : 1);
     }
     close(fd[1]);
     std::array<std::byte, 16> child_bytes{};
@@ -831,9 +831,9 @@ void test_v13() {
     if (pid == 0) {
       close(fd[0]);
       const rnd::Ulid c = rnd::ulid_monotonic();
-      static_cast<void>(write(fd[1], c.bytes.data(), c.bytes.size()));
+      const auto wrote = write(fd[1], c.bytes.data(), c.bytes.size());
       close(fd[1]);
-      _exit(0);
+      _exit(wrote == static_cast<ssize_t>(c.bytes.size()) ? 0 : 1);
     }
     close(fd[1]);
     std::array<std::uint8_t, 16> child_raw{};

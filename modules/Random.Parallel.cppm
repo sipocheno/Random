@@ -173,6 +173,20 @@ chunk_count(std::uint64_t items,
   return items / chunk_size + (items % chunk_size != 0 ? 1 : 0);
 }
 
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4324) // structure padded due to alignas(64)
+#endif
+struct alignas(64) CacheAlignedCounter {
+  std::atomic<std::uint64_t> value{0};
+};
+struct alignas(64) CacheAlignedFlag {
+  std::atomic<bool> value{false};
+};
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+
 // Calls body(chunk) for every chunk, on up to `threads` threads (0: all cores).
 // Uses separate cache lines for `next` and `failed` to avoid false sharing.
 template <class Body>
@@ -187,26 +201,15 @@ void run_chunks(std::uint64_t chunks, unsigned threads, const Body &body) {
       body(chunk);
     return;
   }
-#if defined(_MSC_VER)
-#pragma warning(push)
-#pragma warning(disable : 4324) // structure padded due to alignas(64)
-#endif
-  struct alignas(64) Shared {
-    std::atomic<std::uint64_t> next{0};
-  } next_line;
-  struct alignas(64) FailFlag {
-    std::atomic<bool> failed{false};
-  } fail_line;
-#if defined(_MSC_VER)
-#pragma warning(pop)
-#endif
+  CacheAlignedCounter next_line;
+  CacheAlignedFlag fail_line;
   std::exception_ptr error;
   std::mutex error_mutex;
   const auto work = [&]() noexcept {
     try {
-      while (!fail_line.failed.load(std::memory_order_relaxed)) {
+      while (!fail_line.value.load(std::memory_order_relaxed)) {
         const std::uint64_t chunk =
-            next_line.next.fetch_add(1, std::memory_order_relaxed);
+            next_line.value.fetch_add(1, std::memory_order_relaxed);
         if (chunk >= chunks)
           break;
         body(chunk);
@@ -215,7 +218,7 @@ void run_chunks(std::uint64_t chunks, unsigned threads, const Body &body) {
       const std::scoped_lock lock{error_mutex};
       if (!error)
         error = std::current_exception();
-      fail_line.failed.store(true, std::memory_order_relaxed);
+      fail_line.value.store(true, std::memory_order_relaxed);
     }
   };
   {
@@ -228,7 +231,7 @@ void run_chunks(std::uint64_t chunks, unsigned threads, const Body &body) {
     } catch (const std::system_error &) {
       // The system is out of threads: those already running are enough.
     } catch (...) {
-      fail_line.failed.store(true, std::memory_order_relaxed);
+      fail_line.value.store(true, std::memory_order_relaxed);
       throw;
     }
     work();
