@@ -1,8 +1,8 @@
 #pragma once
 
 #include <cfenv>
-#include <cmath>
 #include <cstdio>
+#include <math.h> // C header: avoids GCC 16 <bits/specfun.h> vs import std; mangling conflict
 #include <version>
 #if defined(__SSE2__)
 #include <xmmintrin.h> // the FTZ and DAZ flags

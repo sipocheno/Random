@@ -296,6 +296,11 @@ inline ForkSafeLock &shared_seed_mutex() noexcept {
   return mutex;
 }
 
+inline ForkSafeLock &wipe_on_fork_mutex() noexcept {
+  static ForkSafeLock mutex;
+  return mutex;
+}
+
 [[nodiscard]] inline std::int64_t current_pid() noexcept {
 #if (defined(__unix__) || defined(__APPLE__)) && !defined(__wasi__) &&         \
     !defined(__EMSCRIPTEN__)
@@ -342,13 +347,20 @@ inline constexpr bool has_wipe_on_fork = false;
 #if (defined(__unix__) || defined(__APPLE__)) && !defined(__wasi__) && \
     !defined(__EMSCRIPTEN__)
   static const bool registered =
-      ::pthread_atfork([] { shared_seed_mutex().lock(); },
-                       [] { shared_seed_mutex().unlock(); },
-                       [] {
-                         shared_seed_mutex().unlock_after_fork();
-                         global_fork_epoch.fetch_add(1,
-                                                     std::memory_order_relaxed);
-                       }) == 0;
+      ::pthread_atfork(
+          [] {
+            shared_seed_mutex().lock();
+            wipe_on_fork_mutex().lock();
+          },
+          [] {
+            wipe_on_fork_mutex().unlock();
+            shared_seed_mutex().unlock();
+          },
+          [] {
+            wipe_on_fork_mutex().unlock_after_fork();
+            shared_seed_mutex().unlock_after_fork();
+            global_fork_epoch.fetch_add(1, std::memory_order_relaxed);
+          }) == 0;
   return registered;
 #else
   return true;
@@ -364,12 +376,12 @@ inline constexpr bool has_wipe_on_fork = false;
   if (auto *sentinel = wipe_on_fork_sentinel();
       sentinel != nullptr &&
       sentinel->load(std::memory_order_relaxed) == 0) {
-    shared_seed_mutex().lock();
+    wipe_on_fork_mutex().lock();
     if (sentinel->load(std::memory_order_relaxed) == 0) {
       global_fork_epoch.fetch_add(1, std::memory_order_release);
       sentinel->store(1, std::memory_order_release);
     }
-    shared_seed_mutex().unlock();
+    wipe_on_fork_mutex().unlock();
   }
 #endif
   return global_fork_epoch.load(std::memory_order_acquire);

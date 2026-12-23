@@ -94,6 +94,10 @@ private:
     (*static_cast<const Body *>(ctx))(chunk);
   }
 
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4324) // structure padded due to alignas(64)
+#endif
   struct Job {
     std::uint64_t chunks = 0;
     void (*fn)(void *, std::uint64_t) = nullptr;
@@ -104,6 +108,9 @@ private:
     std::exception_ptr error;
     std::mutex error_mutex;
   };
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 
   void execute_job(Job &job) noexcept {
     try {
@@ -180,12 +187,19 @@ void run_chunks(std::uint64_t chunks, unsigned threads, const Body &body) {
       body(chunk);
     return;
   }
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4324) // structure padded due to alignas(64)
+#endif
   struct alignas(64) Shared {
     std::atomic<std::uint64_t> next{0};
   } next_line;
   struct alignas(64) FailFlag {
     std::atomic<bool> failed{false};
   } fail_line;
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
   std::exception_ptr error;
   std::mutex error_mutex;
   const auto work = [&]() noexcept {

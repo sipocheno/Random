@@ -92,6 +92,7 @@ export namespace rnd {
 inline void seed_all_threads(std::uint64_t s) {
   auto &state = detail::thread_state(); // constructed before taking the lock
   auto &shared = detail::shared_seed();
+  const std::uint64_t fork_now = detail::fork_generation();
   const std::scoped_lock lock{detail::shared_seed_mutex()};
   shared.master = s;
   if (state.scopes == 0) {
@@ -100,8 +101,8 @@ inline void seed_all_threads(std::uint64_t s) {
     state.rng.emplace(stream_seed(s, 0));
     state.user_seeded = true;
     state.seen_epoch = shared.epoch.fetch_add(1, std::memory_order_release) + 1;
-    state.seen_fork = detail::fork_generation();
-    state.seeded_at_fork = state.seen_fork;
+    state.seen_fork = fork_now;
+    state.seeded_at_fork = fork_now;
   } else {
     // Inside a ScopedStream: leave the scope intact and let global() pick up
     // the new epoch once all scopes exit.
