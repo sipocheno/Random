@@ -219,8 +219,15 @@ public:
     return detail::draw_alias(g, columns_);
   }
 
+#if defined(_MSC_VER)
+  // Work around MSVC C2248 on private defaulted ctor inside imported constexpr
+  // StaticAliasTable::make().
+  constexpr StaticAliasTable() = default;
+private:
+#else
 private:
   constexpr StaticAliasTable() = default;
+#endif
   std::array<detail::AliasColumn, N> columns_{};
 };
 

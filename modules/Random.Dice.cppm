@@ -363,8 +363,15 @@ public:
            a.success_threshold_ == b.success_threshold_;
   }
 
+#if defined(_MSC_VER)
+  // Work around MSVC C2248 on private defaulted ctor inside imported constexpr
+  // DiceSpec::parse() / make().
+  constexpr DiceSpec() = default;
+private:
+#else
 private:
   constexpr DiceSpec() = default;
+#endif
   std::int64_t modifier_ = 0;
   std::int64_t success_threshold_ = 0;
   std::uint32_t count_ = 1;

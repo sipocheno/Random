@@ -1438,8 +1438,12 @@ void test_audit() {
     auto sb = rnd::SecureBuffer::random(32);
     CHECK(sb.data() != nullptr && sb.end() - sb.begin() == 32 &&
           sb.size() == 32);
-    CHECK(rnd::crypto::uuid_v7_monotonic() < rnd::crypto::uuid_v7_monotonic());
-    CHECK(rnd::crypto::ulid_monotonic() < rnd::crypto::ulid_monotonic());
+    const auto u1 = rnd::crypto::uuid_v7_monotonic();
+    const auto u2 = rnd::crypto::uuid_v7_monotonic();
+    CHECK(u1 < u2);
+    const auto l1 = rnd::crypto::ulid_monotonic();
+    const auto l2 = rnd::crypto::ulid_monotonic();
+    CHECK(l1 < l2);
   }
 
   { // 4.3 New distributions
