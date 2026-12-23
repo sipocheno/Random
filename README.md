@@ -1,22 +1,24 @@
 # Random
 
-A single-file C++23 module for everything related to randomness.
+A single-file C++23 module for reproducible, high-quality randomness.
 
 ## Features
 
-- **Engines:** `SplitMix64`, `Xoshiro256StarStar` (default), `Pcg32`, `ChaCha8`, or any standard URBG.
-- **`Rng<Engine>`:** integers, reals, normal and exponential distributions, geometry, choice, shuffle, sampling, weighted choice, bytes, strings, UUID v4/v7, dice notation.
-- **Tools:** `AliasTable`, `WeightedIndex`, `ShuffleBag`, `MarkovChain`.
-- **Noise:** Perlin and simplex (2D/3D), fractal noise.
-- **State:** save and restore with `get_state()` / `set_state()` for the built-in engines.
+- **Engines:** `SplitMix64`, `Xoshiro256StarStar` (default, `+jump` / `long_jump`), `Xoshiro256x4`, `Pcg32`, `Philox4x32`, `ChaCha8`, `SecureEngine`, or any standard URBG.
+- **`Rng<Engine>`:** integers, reals, normal/exponential/gamma/beta/triangular/Poisson/binomial/Zipf/Dirichlet/multinomial/negative-binomial/chi-squared/Student-t/hypergeometric, geometry (`on_circle`, `in_disk`, `on_sphere`, `in_ball`, `in_annulus`, `in_cone`, `in_triangle`, `in_box`, `cosine_hemisphere`, `rotation`, `poisson_disk`, `Polygon`, `MeshSampler`), choice (`choice`, `choice_ref`, `choices`), shuffle (`shuffle`, `partial_shuffle`, `permutation`), sampling (`sample`, `sample_into`, `distinct`, `distinct_indices`, `permuted_index`), weighted selection (`weighted_index`, `weighted_choice`, `weighted_choice_ref`, `weighted_sample`), bytes, strings, passwords (static or dynamic `std::span` policies), UUID v4/v7 (`parse`, `parse_any`, `nil`, `max`, `is_rfc_variant`, `UuidV7Generator`), ULID, NanoID, dice notation (`DiceSpec` with `to_string`/`std::format`, `DiceExpression`, exact `DiceOdds`).
+- **Distributions (`rnd::dist`):** `Uniform`, `UniformInt<T>`, `Bernoulli`, `Normal`, `TruncatedNormal`, `Exponential`, `Gamma`, `Beta`, `Weibull`, `Cauchy`, `LogNormal`, `Laplace`, `Pareto`, `Rayleigh`, `Triangular`, `Poisson`, `Binomial`, `Geometric`, `NegativeBinomial`, `ChiSquared`, `StudentT`, `Zipf`, `MultivariateNormal`, `Empirical`.
+- **Tools:** `AliasTable`, `StaticAliasTable`, `WeightedIndex`, `WeightedTable`, `Reservoir`, `ShuffleBag`, `MarkovChain`, `StreakChance`, `PityChance`, `Backoff` (full and equal jitter), `StreamSet`, `jump_hash`, `assign_bucket`, `parallel_generate`, `simulate`, `ScopedStream`, `hash_at`/`rng_at`, Sobol/Halton/R2 sequences.
+- **Noise:** Perlin (hashing and `PerlinTable`), simplex, value, tileable, cellular (2D/3D), curl, ridged, fractal, warped, parallel `fill_noise_2d`.
+- **Charsets (`rnd::charset`):** `digits`, `lower`, `upper`, `alpha`, `alnum`, `hex_lower`, `hex_upper`, `symbols`, `base64url`, `crockford_base32`, `base58`, `unambiguous`.
+- **State:** `get_state()` / `set_state()` and hex `save()` / `load()` for built-in serializable engines.
 
 ## Requirements
 
-| Component | Version                                           |
-| --------- | ------------------------------------------------- |
-| Compiler  | GCC 15 or Clang 20 with libc++ (MSVC is untested) |
-| CMake     | 4.5 or newer                                      |
-| Generator | Latest ninja is recommended                       |
+| Component | Version                                            |
+| --------- | -------------------------------------------------- |
+| Compiler  | GCC 15+ or Clang 20+ with libc++ (MSVC is untested)|
+| CMake     | 4.5 or newer                                       |
+| Generator | Latest Ninja is recommended                        |
 
 `Rng::fill(mdspan)` exists only if the standard library provides `<mdspan>`.
 
@@ -28,25 +30,40 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-For Clang, add these to the first command:
+For Clang with explicit libc++ modules manifest:
 
 ```sh
--DCMAKE_CXX_COMPILER=clang++ -DCMAKE_CXX_FLAGS=-stdlib=libc++
+cmake -B build -DCMAKE_CXX_COMPILER=clang++ \
+  -DCMAKE_CXX_STDLIB_MODULES_JSON=/opt/homebrew/opt/llvm/lib/c++/libc++.modules.json \
+  -G Ninja
+cmake --build build -j8
+ctest --test-dir build --output-on-failure
 ```
 
-| Option               | Default                  | Meaning                  |
-| -------------------- | ------------------------ | ------------------------ |
-| `RANDOM_BUILD_TESTS` | ON for a top-level build | Build the tests          |
-| `RANDOM_WERROR`      | ON for a top-level build | Treat warnings as errors |
+| Option               | Default                  | Meaning                                           |
+| -------------------- | ------------------------ | ------------------------------------------------- |
+| `RANDOM_BUILD_TESTS` | ON for a top-level build | Build the tests                                   |
+| `RANDOM_WERROR`      | ON for a top-level build | Treat warnings as errors                          |
+| `RANDOM_INSTALL`     | ON for a top-level build | Generate `install()` and `find_package()` exports |
+| `RANDOM_SANITIZERS`  | `""`                     | GCC/Clang sanitizers (e.g. `address,undefined`)   |
 
 ## Use in your project
+
+Via `add_subdirectory`:
 
 ```cmake
 add_subdirectory(external/Random)
 target_link_libraries(my_app PRIVATE rnd::random)
 ```
 
-Your project needs C++23 and `CMAKE_CXX_MODULE_STD ON`.
+Or after `cmake --install build --prefix /path/to/prefix`:
+
+```cmake
+find_package(Random 1.1 CONFIG REQUIRED)
+target_link_libraries(my_app PRIVATE rnd::random)
+```
+
+Your project needs C++23 and `CMAKE_CXX_MODULE_STD ON` (or an equivalent stdlib modules manifest).
 
 ## Quick start
 
@@ -64,17 +81,18 @@ int main() {
     auto some = v | rnd::sampled(3);      // 3 distinct positions
 
     rnd::Rng<> rng{42};                   // reproducible
-    int y = rng[1, 100];
-
     if (auto sum = rng.roll("3d6+2"))     // std::expected
         std::println("{}", *sum);
+
+    auto tn = rnd::dist::TruncatedNormal::make(0.0, 1.0, 2.0, 5.0).value();
+    double tail = rng(tn);
 
     auto saved = rng.get_state();
     if (!rng.set_state(saved))
         return 1;
 
     auto token = rnd::secure().string(32, rnd::charset::base64url);
-    std::println("{} {} {} {} {} {}", d6, x, hit, some.size(), y, token);
+    std::println("{} {} {} {} {} {}", d6, x, hit, some.size(), tail, token);
     std::println("{}", rnd::uuid_v7());
 }
 ```
@@ -85,11 +103,7 @@ Functions that validate their input return `std::expected<T, rnd::Error>`. `rnd:
 
 ## Thread safety
 
-Free functions use a `thread_local` generator. An `Rng` object is not synchronized: use one per thread. For reproducible parallel tasks:
-
-```cpp
-rnd::Rng<> rng{rnd::stream_seed(master, task_id)};
-```
+Free functions use a `thread_local` generator. An `Rng` object is not synchronized: use one per thread. For reproducible parallel tasks use `rnd::ScopedStream{master, task_id}` or `rnd::stream_seed(master, task_id)`.
 
 ## Security
 
@@ -97,4 +111,4 @@ The default generator is **predictable**. For passwords, tokens and keys use `rn
 
 ## Reproducibility
 
-Engine outputs are fixed by their algorithms. Results of higher-level functions may change between versions of this module, and floating-point distributions may differ between math libraries.
+Built-in engines, `rnd::math`, and `detail::mul` (no FMA contraction) produce identical IEEE-754 `float`/`double` bits across compilers and CPUs. Exceptions: `long double`, `SecureRng`, entropy seeds, and `std::` engines' own distributions. Do not build with `-ffast-math`, `/fp:fast`, or `-ffp-contract=fast`.

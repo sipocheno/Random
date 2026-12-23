@@ -1025,6 +1025,12 @@ inline constexpr std::string_view hex_upper = "0123456789ABCDEF";
 inline constexpr std::string_view symbols = "!#$%&()*+,-./:;<=>?@[]^_{|}~";
 inline constexpr std::string_view base64url =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+inline constexpr std::string_view crockford_base32 =
+    "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+inline constexpr std::string_view base58 =
+    "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+inline constexpr std::string_view unambiguous =
+    "23456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz";
 } // namespace charset
 
 } // namespace rnd
@@ -2243,8 +2249,19 @@ struct Uuid {
   std::array<std::uint8_t, 16> bytes{};
 
   [[nodiscard]] static constexpr Uuid nil() noexcept { return {}; }
+  [[nodiscard]] static constexpr Uuid max() noexcept {
+    Uuid u;
+    u.bytes.fill(0xFFu);
+    return u;
+  }
   [[nodiscard]] constexpr bool is_nil() const noexcept {
     return *this == nil();
+  }
+  [[nodiscard]] constexpr bool is_max() const noexcept {
+    return *this == max();
+  }
+  [[nodiscard]] constexpr bool is_rfc_variant() const noexcept {
+    return (bytes[8] & 0xC0u) == 0x80u;
   }
   [[nodiscard]] constexpr unsigned version() const noexcept {
     return bytes[6] >> 4;
@@ -2289,6 +2306,28 @@ struct Uuid {
       pos += 2;
     }
     return u;
+  }
+
+  /// Parses canonical 36-char hyphenated, braced "{...}", or compact 32-hex
+  /// UUID strings (case-insensitive).
+  [[nodiscard]] static constexpr std::expected<Uuid, Error>
+  parse_any(std::string_view text) noexcept {
+    if (text.size() == 36)
+      return parse(text);
+    if (text.size() == 38 && text.front() == '{' && text.back() == '}')
+      return parse(text.substr(1, 36));
+    if (text.size() == 32) {
+      Uuid u;
+      for (std::size_t i = 0; i < 16; ++i) {
+        const int hi = detail::hex_value(text[2 * i]);
+        const int lo = detail::hex_value(text[2 * i + 1]);
+        if (hi < 0 || lo < 0)
+          return std::unexpected{Error::parse_error};
+        u.bytes[i] = static_cast<std::uint8_t>((hi << 4) | lo);
+      }
+      return u;
+    }
+    return std::unexpected{Error::parse_error};
   }
 
   /// Creation time stored in a version 7 UUID; nullopt for other versions.
@@ -2367,6 +2406,16 @@ public:
   void after_fork() noexcept {
     if (started_)
       counter_ = counter_limit - 1; // the next increment borrows a millisecond
+  }
+
+  /// Last millisecond timestamp issued by this generator; nullopt before the
+  /// first draw.
+  [[nodiscard]] std::optional<std::chrono::sys_time<std::chrono::milliseconds>>
+  last_timestamp() const noexcept {
+    if (!started_)
+      return std::nullopt;
+    return std::chrono::sys_time<std::chrono::milliseconds>{
+        std::chrono::milliseconds{static_cast<std::int64_t>(ms_)}};
   }
 
   /// One UUID with no state: all 42 counter bits are random, as nothing follows
@@ -2542,17 +2591,27 @@ public:
     std::vector<double> scaled;
     if constexpr (std::ranges::sized_range<W>)
       scaled.reserve(static_cast<std::size_t>(std::ranges::size(weights)));
-    for (auto &&w : weights)
-      scaled.push_back(static_cast<double>(w));
-    const auto summary = detail::summarize_weights(scaled);
-    if (!summary)
-      return std::unexpected{summary.error()};
+    double total = 0.0;
+    std::size_t heaviest = 0;
+    for (auto &&w : weights) {
+      const auto x = static_cast<double>(w);
+      if (!detail::valid_weight(x))
+        return std::unexpected{Error::invalid_weight};
+      if (scaled.empty() || x > scaled[heaviest])
+        heaviest = scaled.size();
+      total += x;
+      scaled.push_back(x);
+    }
+    if (scaled.empty())
+      return std::unexpected{Error::empty_range};
+    if (!std::isfinite(total))
+      return std::unexpected{Error::invalid_weight};
+    if (total <= 0.0)
+      return std::unexpected{Error::zero_total_weight};
 
     const std::size_t n = scaled.size();
-    const auto heaviest = static_cast<std::size_t>(
-        std::ranges::max_element(scaled) - scaled.begin());
     for (double &x : scaled)
-      x = detail::mul(x / summary->total, static_cast<double>(n));
+      x = detail::mul(x / total, static_cast<double>(n));
     std::vector<std::size_t> work(n);
     std::vector<detail::AliasColumn> columns(n);
     detail::build_alias(scaled, work, columns, heaviest);
@@ -2850,6 +2909,18 @@ public:
     return modifier_;
   }
 
+  /// Canonical dice notation string (round-trips through DiceSpec::parse()).
+  [[nodiscard]] std::string to_string() const {
+    std::string out = std::format("{}d{}", count_, sides_);
+    if (exploding_)
+      out += '!';
+    if (keep_ != 0)
+      out += std::format("{}{}", highest_ ? "kh" : "kl", keep_);
+    if (modifier_ != 0)
+      out += std::format("{:+}", modifier_);
+    return out;
+  }
+
 private:
   constexpr DiceSpec() = default;
   std::int64_t modifier_ = 0;
@@ -2872,6 +2943,15 @@ inline namespace literals {
 } // namespace literals
 
 } // namespace rnd
+
+/// std::format("{}", "4d6kh3+2"_dice)
+template <>
+struct std::formatter<rnd::DiceSpec> : std::formatter<std::string_view> {
+  template <class Context>
+  auto format(const rnd::DiceSpec &spec, Context &ctx) const {
+    return std::formatter<std::string_view>::format(spec.to_string(), ctx);
+  }
+};
 
 namespace rnd::detail {
 
@@ -3384,9 +3464,11 @@ public:
       for (std::size_t i = 0; i < 2 * sizeof(word) && ok; ++i, ++at) {
         const int digit = at < text.size() ? detail::hex_value(text[at]) : -1;
         ok = digit >= 0;
-        if (ok)
-          word = static_cast<std::remove_reference_t<decltype(word)>>(
-              (word << 4) | static_cast<unsigned>(digit));
+        if (ok) {
+          using Word = std::remove_reference_t<decltype(word)>;
+          word = static_cast<Word>((static_cast<std::uint64_t>(word) << 4) |
+                                   static_cast<std::uint64_t>(digit));
+        }
       }
     });
     if (!ok || at != text.size())
@@ -3783,45 +3865,33 @@ public:
   [[nodiscard]] std::expected<std::ranges::range_value_t<I>, Error>
   weighted_choice(I &&items, W &&weights) {
     using V = std::ranges::range_value_t<I>;
-    const auto length = std::ranges::distance(items);
-    if (!fits_u64(length))
-      return std::unexpected{Error::out_of_range};
-    const auto item_count = static_cast<std::uint64_t>(length);
-    const auto at = [&](std::size_t index) {
-      return static_cast<V>(std::ranges::begin(
-          items)[static_cast<std::ranges::range_difference_t<I>>(index)]);
-    };
-    if constexpr (std::ranges::forward_range<W>) {
-      const auto summary = detail::summarize_weights(weights);
-      if (!summary) {
-        // A size mismatch comes before a zero total, as for single-pass
-        // weights.
-        if (summary.error() == Error::empty_range && item_count != 0)
-          return std::unexpected{Error::size_mismatch};
-        if (summary.error() == Error::zero_total_weight &&
-            static_cast<std::uint64_t>(std::ranges::distance(weights)) !=
-                item_count)
-          return std::unexpected{Error::size_mismatch};
-        return std::unexpected{summary.error()};
-      }
-      if (summary->count != item_count)
-        return std::unexpected{Error::size_mismatch};
-      return at(pick_weighted(weights, summary->total));
-    } else {
-      const auto index = WeightedIndex::make(std::forward<W>(weights));
-      if (!index) // no weights for some items: the lengths differ, as in
-                  // weighted_sample()
-        return std::unexpected{index.error() == Error::empty_range &&
-                                       item_count != 0
-                                   ? Error::size_mismatch
-                                   : index.error()};
-      if (index->size() != item_count)
-        return std::unexpected{Error::size_mismatch};
-      const auto drawn = (*index)(*this);
-      if (!drawn)
-        return std::unexpected{drawn.error()};
-      return at(*drawn);
-    }
+    return pick_weighted_item(items, std::forward<W>(weights))
+        .transform([&](std::size_t index) {
+          return static_cast<V>(std::ranges::begin(
+              items)[static_cast<std::ranges::range_difference_t<I>>(index)]);
+        });
+  }
+
+  /// A reference to an element of `items` chosen proportionally to `weights`
+  /// without copying (only for lvalue or borrowed ranges of real lvalues).
+  template <std::ranges::random_access_range I, std::ranges::input_range W>
+    requires std::ranges::sized_range<I> &&
+             std::is_lvalue_reference_v<std::ranges::range_reference_t<I>> &&
+             std::ranges::borrowed_range<I> &&
+             std::convertible_to<std::ranges::range_reference_t<W>, double>
+  [[nodiscard]] std::expected<
+      std::reference_wrapper<
+          std::remove_reference_t<std::ranges::range_reference_t<I>>>,
+      Error>
+  weighted_choice_ref(I &&items, W &&weights) {
+    return pick_weighted_item(items, std::forward<W>(weights))
+        .transform([&](std::size_t index) {
+          return std::reference_wrapper<
+              std::remove_reference_t<std::ranges::range_reference_t<I>>>{
+              std::ranges::begin(
+                  items)[static_cast<std::ranges::range_difference_t<I>>(
+                  index)]};
+        });
   }
 
   // ---- value streams and arrays ----
@@ -4231,11 +4301,9 @@ public:
   /// classes. Error::out_of_range if fewer than 1 in 10^7 random strings would
   /// qualify (the rejection loop would practically never end). For real
   /// secrets: rnd::secure().password(20).
-  [[nodiscard]] std::expected<std::string, Error> password(
-      std::size_t length,
-      std::initializer_list<std::string_view> classes = {
-          charset::lower, charset::upper, charset::digits, charset::symbols}) {
-    if (classes.size() == 0)
+  [[nodiscard]] std::expected<std::string, Error>
+  password(std::size_t length, std::span<const std::string_view> classes) {
+    if (classes.empty())
       return std::unexpected{Error::empty_range};
     if (classes.size() > 8 || length < classes.size())
       return std::unexpected{Error::out_of_range};
@@ -4286,6 +4354,13 @@ public:
     }
   }
 
+  [[nodiscard]] std::expected<std::string, Error> password(
+      std::size_t length,
+      std::initializer_list<std::string_view> classes = {
+          charset::lower, charset::upper, charset::digits, charset::symbols}) {
+    return password(length, std::span{classes.begin(), classes.size()});
+  }
+
   // ---- short identifiers ----
 
   /// NanoID: URL-safe characters, 21 by default. For secrets use rnd::secure().
@@ -4298,7 +4373,7 @@ public:
   /// Times before 1970 or past the 48 bits are clamped, as in uuid_v7().
   template <class Duration>
   [[nodiscard]] std::string ulid(std::chrono::sys_time<Duration> when) {
-    constexpr std::string_view digits = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    constexpr std::string_view digits = charset::crockford_base32;
     std::string out(26, '0');
     const auto put = [&](std::size_t first, std::size_t count,
                          std::uint64_t value) {
@@ -4413,13 +4488,14 @@ public:
     std::vector<double> out;
     if constexpr (std::ranges::sized_range<W>)
       out.reserve(static_cast<std::size_t>(std::ranges::size(alphas)));
-    for (auto &&a : alphas)
-      out.push_back(static_cast<double>(a));
+    for (auto &&a : alphas) {
+      const auto x = static_cast<double>(a);
+      if (!detail::valid_shape(x))
+        return std::unexpected{Error::out_of_range};
+      out.push_back(x);
+    }
     if (out.empty())
       return std::unexpected{Error::empty_range};
-    if (!std::ranges::all_of(out,
-                             [](double a) { return detail::valid_shape(a); }))
-      return std::unexpected{Error::out_of_range};
     // In log space, so that tiny alphas do not turn every share into 0 / 0.
     for (double &v : out)
       v = log_gamma_draw(v);
@@ -4486,15 +4562,24 @@ public:
     std::vector<double> values;
     if constexpr (std::ranges::sized_range<W>)
       values.reserve(static_cast<std::size_t>(std::ranges::size(weights)));
-    for (auto &&w : weights)
-      values.push_back(static_cast<double>(w));
-    const auto summary = detail::summarize_weights(values);
-    if (!summary)
-      return std::unexpected{summary.error()};
+    double total = 0.0;
+    for (auto &&w : weights) {
+      const auto x = static_cast<double>(w);
+      if (!detail::valid_weight(x))
+        return std::unexpected{Error::invalid_weight};
+      total += x;
+      values.push_back(x);
+    }
+    if (values.empty())
+      return std::unexpected{Error::empty_range};
+    if (!std::isfinite(total))
+      return std::unexpected{Error::invalid_weight};
+    if (total <= 0.0)
+      return std::unexpected{Error::zero_total_weight};
     // rest[i] = sum of values[i..]: summing from the back keeps tiny tails
     // exact. Near DBL_MAX this order can overflow where the check above did
     // not: scale down by a power of two, which changes no ratio.
-    if (summary->total > 0x1p900)
+    if (total > 0x1p900)
       for (double &v : values)
         v = detail::mul(v, 0x1p-64);
     std::vector<double> rest(values.size() + 1, 0.0);
@@ -4574,6 +4659,23 @@ public:
              detail::mul(v, pc);
     };
     return {mix(a[0], b[0], c[0]), mix(a[1], b[1], c[1])};
+  }
+
+  /// Uniform point inside an N-dimensional axis-aligned box [lo, hi) per
+  /// axis. Bounds may be given in either order. NaN array if any bound is
+  /// non-finite.
+  template <std::floating_point F = double, std::size_t N>
+  [[nodiscard]] constexpr std::array<F, N> in_box(std::array<F, N> lo,
+                                                  std::array<F, N> hi) {
+    std::array<F, N> out{};
+    for (std::size_t i = 0; i < N; ++i)
+      if (!detail::is_finite(lo[i]) || !detail::is_finite(hi[i])) {
+        out.fill(std::numeric_limits<F>::quiet_NaN());
+        return out;
+      }
+    for (std::size_t i = 0; i < N; ++i)
+      out[i] = real<F>(lo[i], hi[i]);
+    return out;
   }
 
   // ---- directions and rings ----
@@ -4987,6 +5089,42 @@ private:
         detail::bounded(engine_, static_cast<std::uint64_t>(n)));
   }
 
+  /// Shared validation and index selection for weighted_choice and
+  /// weighted_choice_ref.
+  template <std::ranges::random_access_range I, std::ranges::input_range W>
+  [[nodiscard]] std::expected<std::size_t, Error>
+  pick_weighted_item(I &&items, W &&weights) {
+    const auto length = std::ranges::distance(items);
+    if (!fits_u64(length))
+      return std::unexpected{Error::out_of_range};
+    const auto item_count = static_cast<std::uint64_t>(length);
+    if constexpr (std::ranges::forward_range<W>) {
+      const auto summary = detail::summarize_weights(weights);
+      if (!summary) {
+        if (summary.error() == Error::empty_range && item_count != 0)
+          return std::unexpected{Error::size_mismatch};
+        if (summary.error() == Error::zero_total_weight &&
+            static_cast<std::uint64_t>(std::ranges::distance(weights)) !=
+                item_count)
+          return std::unexpected{Error::size_mismatch};
+        return std::unexpected{summary.error()};
+      }
+      if (summary->count != item_count)
+        return std::unexpected{Error::size_mismatch};
+      return pick_weighted(weights, summary->total);
+    } else {
+      const auto index = WeightedIndex::make(std::forward<W>(weights));
+      if (!index)
+        return std::unexpected{index.error() == Error::empty_range &&
+                                       item_count != 0
+                                   ? Error::size_mismatch
+                                   : index.error()};
+      if (index->size() != item_count)
+        return std::unexpected{Error::size_mismatch};
+      return (*index)(*this);
+    }
+  }
+
   /// Picks an index proportionally to the weights using the precomputed total:
   /// draw a point in [0, total) and subtract weights until it falls inside one.
   /// Zero-weight entries are never returned, even if rounding leaves a
@@ -5243,6 +5381,277 @@ public:
 private:
   explicit Geometric(double p) : p_{p} {}
   double p_;
+};
+
+class Bernoulli {
+public:
+  [[nodiscard]] static std::expected<Bernoulli, Error> make(double p = 0.5) {
+    if (!(p >= 0.0 && p <= 1.0))
+      return std::unexpected{Error::out_of_range};
+    return Bernoulli{p};
+  }
+  template <std::uniform_random_bit_generator G>
+  [[nodiscard]] bool operator()(G &rng) const {
+    if (p_ == 0.0)
+      return false;
+    if (p_ == 1.0)
+      return true;
+    return detail::to_unit<double>(detail::draw_u64(rng)) < p_;
+  }
+
+private:
+  explicit Bernoulli(double p) : p_{p} {}
+  double p_;
+};
+
+template <integer_type T> class UniformInt {
+public:
+  [[nodiscard]] static std::expected<UniformInt, Error> make(T lo, T hi) {
+    if (hi < lo)
+      return std::unexpected{Error::out_of_range};
+    return UniformInt{lo, hi};
+  }
+  template <std::uniform_random_bit_generator G>
+  [[nodiscard]] T operator()(G &rng) const {
+    const std::uint64_t span =
+        static_cast<std::uint64_t>(hi_) - static_cast<std::uint64_t>(lo_);
+    const std::uint64_t offset =
+        span == std::numeric_limits<std::uint64_t>::max()
+            ? detail::draw_u64(rng)
+            : detail::bounded(rng, span + 1);
+    return static_cast<T>(static_cast<std::uint64_t>(lo_) + offset);
+  }
+
+private:
+  UniformInt(T lo, T hi) : lo_{lo}, hi_{hi} {}
+  T lo_, hi_;
+};
+
+class NegativeBinomial {
+public:
+  [[nodiscard]] static std::expected<NegativeBinomial, Error> make(double r,
+                                                                   double p) {
+    if (!detail::valid_shape(r) || !(p > 0.0 && p <= 1.0))
+      return std::unexpected{Error::out_of_range};
+    if (p < 1.0 && !detail::positive((1.0 - p) / p))
+      return std::unexpected{Error::out_of_range};
+    return NegativeBinomial{r, p};
+  }
+  template <std::uniform_random_bit_generator E>
+  [[nodiscard]] std::uint64_t operator()(Rng<E> &rng) const {
+    return *rng.negative_binomial(r_, p_);
+  }
+
+private:
+  NegativeBinomial(double r, double p) : r_{r}, p_{p} {}
+  double r_, p_;
+};
+
+class ChiSquared {
+public:
+  [[nodiscard]] static std::expected<ChiSquared, Error> make(double k) {
+    if (!detail::valid_shape(k / 2.0))
+      return std::unexpected{Error::out_of_range};
+    return ChiSquared{k};
+  }
+  template <std::uniform_random_bit_generator E>
+  [[nodiscard]] double operator()(Rng<E> &rng) const {
+    return *rng.chi_squared(k_);
+  }
+
+private:
+  explicit ChiSquared(double k) : k_{k} {}
+  double k_;
+};
+
+class StudentT {
+public:
+  [[nodiscard]] static std::expected<StudentT, Error> make(double nu) {
+    if (!detail::valid_shape(nu / 2.0))
+      return std::unexpected{Error::out_of_range};
+    return StudentT{nu};
+  }
+  template <std::uniform_random_bit_generator E>
+  [[nodiscard]] double operator()(Rng<E> &rng) const {
+    return *rng.student_t(nu_);
+  }
+
+private:
+  explicit StudentT(double nu) : nu_{nu} {}
+  double nu_;
+};
+
+class Zipf {
+public:
+  [[nodiscard]] static std::expected<Zipf, Error> make(std::uint64_t n,
+                                                       double exponent = 1.0) {
+    if (n == 0 || n > (std::uint64_t{1} << 52) ||
+        !(exponent > 0.0 && exponent <= 100.0))
+      return std::unexpected{Error::out_of_range};
+    return Zipf{n, exponent};
+  }
+  template <std::uniform_random_bit_generator E>
+  [[nodiscard]] std::uint64_t operator()(Rng<E> &rng) const {
+    return *rng.zipf(n_, exponent_);
+  }
+
+private:
+  Zipf(std::uint64_t n, double exponent) : n_{n}, exponent_{exponent} {}
+  std::uint64_t n_;
+  double exponent_;
+};
+
+class Laplace {
+public:
+  [[nodiscard]] static std::expected<Laplace, Error> make(double location = 0.0,
+                                                          double scale = 1.0) {
+    if (!detail::is_finite(location) || !detail::positive(scale))
+      return std::unexpected{Error::out_of_range};
+    return Laplace{location, scale};
+  }
+  template <std::uniform_random_bit_generator G>
+  [[nodiscard]] double operator()(G &rng) const {
+    const double u = detail::open_unit(detail::draw_u64(rng)) - 0.5;
+    const double step =
+        detail::mul(scale_, math::log(1.0 - 2.0 * std::fabs(u)));
+    return u < 0.0 ? location_ + step : location_ - step;
+  }
+
+private:
+  Laplace(double location, double scale) : location_{location}, scale_{scale} {}
+  double location_, scale_;
+};
+
+class Pareto {
+public:
+  [[nodiscard]] static std::expected<Pareto, Error> make(double scale = 1.0,
+                                                         double shape = 1.0) {
+    if (!detail::positive(scale) || !detail::positive(shape))
+      return std::unexpected{Error::out_of_range};
+    return Pareto{scale, shape};
+  }
+  template <std::uniform_random_bit_generator G>
+  [[nodiscard]] double operator()(G &rng) const {
+    const double u = 1.0 - detail::to_unit<double>(detail::draw_u64(rng));
+    return detail::mul(scale_, math::exp(-math::log(u) / shape_));
+  }
+
+private:
+  Pareto(double scale, double shape) : scale_{scale}, shape_{shape} {}
+  double scale_, shape_;
+};
+
+class Rayleigh {
+public:
+  [[nodiscard]] static std::expected<Rayleigh, Error> make(double scale = 1.0) {
+    if (!detail::positive(scale))
+      return std::unexpected{Error::out_of_range};
+    return Rayleigh{scale};
+  }
+  template <std::uniform_random_bit_generator G>
+  [[nodiscard]] double operator()(G &rng) const {
+    const double u = 1.0 - detail::to_unit<double>(detail::draw_u64(rng));
+    return detail::mul(scale_, std::sqrt(0.0 - 2.0 * math::log(u)));
+  }
+
+private:
+  explicit Rayleigh(double scale) : scale_{scale} {}
+  double scale_;
+};
+
+class Triangular {
+public:
+  [[nodiscard]] static std::expected<Triangular, Error>
+  make(double lo, double mode, double hi) {
+    if (!(lo <= mode && mode <= hi && detail::is_finite(hi - lo)))
+      return std::unexpected{Error::out_of_range};
+    return Triangular{lo, mode, hi};
+  }
+  template <std::uniform_random_bit_generator E>
+  [[nodiscard]] double operator()(Rng<E> &rng) const {
+    return *rng.triangular(lo_, mode_, hi_);
+  }
+
+private:
+  Triangular(double lo, double mode, double hi)
+      : lo_{lo}, mode_{mode}, hi_{hi} {}
+  double lo_, mode_, hi_;
+};
+
+/// Normal distribution truncated to [lo, hi] (allows -inf / +inf for
+/// one-sided truncation). Uses Robert (1995) shifted-exponential / uniform
+/// rejection for fast acceptance across all bounds and far tails.
+class TruncatedNormal {
+public:
+  [[nodiscard]] static std::expected<TruncatedNormal, Error>
+  make(double mean, double stddev, double lo, double hi) {
+    if (!detail::is_finite(mean) || !detail::positive(stddev) || !(lo <= hi) ||
+        (lo == hi && !detail::is_finite(lo)))
+      return std::unexpected{Error::out_of_range};
+    return TruncatedNormal{mean, stddev, lo, hi};
+  }
+  template <std::uniform_random_bit_generator E>
+  [[nodiscard]] double operator()(Rng<E> &rng) const {
+    if (lo_ == hi_)
+      return lo_;
+    const double a = (lo_ - mean_) / stddev_;
+    const double b = (hi_ - mean_) / stddev_;
+    if (a == std::numeric_limits<double>::infinity())
+      return lo_;
+    if (b == -std::numeric_limits<double>::infinity())
+      return hi_;
+    if (a == b)
+      return lo_;
+    const double z = b < 0.0 ? -sample_positive_or_central(rng, -b, -a)
+                             : sample_positive_or_central(rng, a, b);
+    return std::clamp(mean_ + detail::mul(stddev_, z), lo_, hi_);
+  }
+
+private:
+  TruncatedNormal(double mean, double stddev, double lo, double hi)
+      : mean_{mean}, stddev_{stddev}, lo_{lo}, hi_{hi} {}
+
+  template <std::uniform_random_bit_generator E>
+  static double sample_positive_or_central(Rng<E> &rng, double a, double b) {
+    constexpr double sqrt_2pi = 2.5066282746310002416;
+    if (a <= 0.0) {
+      if (b - a >= sqrt_2pi) {
+        for (;;) {
+          const double z = rng.normal();
+          if (z >= a && z <= b)
+            return z;
+        }
+      }
+      for (;;) {
+        const double z = a + detail::mul(b - a, rng.template unit<double>());
+        if (rng.template unit<double>() <= math::exp(detail::mul(-0.5 * z, z)))
+          return z;
+      }
+    }
+    const double alpha = 0.5 * (a + std::hypot(a, 2.0));
+    if (b - a <= 1.0 / alpha) {
+      for (;;) {
+        const double z = a + detail::mul(b - a, rng.template unit<double>());
+        if (z == a)
+          return a;
+        if (rng.template unit<double>() <=
+            math::exp(detail::mul(-0.5 * (z - a), z + a)))
+          return z;
+      }
+    }
+    for (;;) {
+      const double z =
+          a - math::log(1.0 - rng.template unit<double>()) / alpha;
+      if (z > b)
+        continue;
+      const double diff = z - alpha;
+      if (rng.template unit<double>() <=
+          math::exp(detail::mul(-0.5 * diff, diff)))
+        return z;
+    }
+  }
+
+  double mean_, stddev_, lo_, hi_;
 };
 
 } // namespace rnd::dist
@@ -5526,6 +5935,20 @@ template <std::ranges::random_access_range I, std::ranges::input_range W>
   return global().weighted_choice(std::forward<I>(items),
                                   std::forward<W>(weights));
 }
+template <std::ranges::random_access_range I, std::ranges::input_range W>
+  requires std::ranges::sized_range<I> &&
+           std::is_lvalue_reference_v<std::ranges::range_reference_t<I>> &&
+           std::ranges::borrowed_range<I> &&
+           std::convertible_to<std::ranges::range_reference_t<W>, double>
+[[nodiscard]] auto weighted_choice_ref(I &&items, W &&weights) {
+  return global().weighted_choice_ref(std::forward<I>(items),
+                                      std::forward<W>(weights));
+}
+template <std::floating_point F = double, std::size_t N>
+[[nodiscard]] std::array<F, N> in_box(std::array<F, N> lo,
+                                      std::array<F, N> hi) {
+  return global().in_box<F, N>(lo, hi);
+}
 
 [[nodiscard]] inline std::vector<std::byte> bytes(std::size_t n) {
   return global().bytes(n);
@@ -5545,6 +5968,16 @@ std::size_t sample_into(R &&in, Out &&out) {
   return global().sample_into(std::forward<R>(in), std::forward<Out>(out));
 }
 
+[[nodiscard]] inline std::expected<std::string, Error>
+password(std::size_t length, std::span<const std::string_view> classes) {
+  return global().password(length, classes);
+}
+[[nodiscard]] inline std::expected<std::string, Error> password(
+    std::size_t length,
+    std::initializer_list<std::string_view> classes = {
+        charset::lower, charset::upper, charset::digits, charset::symbols}) {
+  return global().password(length, classes);
+}
 [[nodiscard]] inline std::string
 string(std::size_t length, std::string_view chars = charset::alnum) {
   return global().string(length, chars);
@@ -6075,8 +6508,27 @@ public:
         .first->second;
   }
 
+  [[nodiscard]] bool contains(std::string_view name) const noexcept {
+    return streams_.contains(name);
+  }
+  bool erase(std::string_view name) noexcept {
+    const auto found = streams_.find(name);
+    if (found == streams_.end())
+      return false;
+    streams_.erase(found);
+    return true;
+  }
+
   [[nodiscard]] std::uint64_t master() const noexcept { return master_; }
   [[nodiscard]] std::size_t size() const noexcept { return streams_.size(); }
+  [[nodiscard]] std::vector<std::string> names() const {
+    std::vector<std::string> out;
+    out.reserve(streams_.size());
+    for (const auto &[name, _] : streams_)
+      out.push_back(name);
+    return out;
+  }
+  void clear() noexcept { streams_.clear(); }
 
   /// Text form: "rnd1:<master>" then ";<name length>:<name><state>" per stream.
   [[nodiscard]] std::string save() const {
@@ -6112,7 +6564,7 @@ public:
         if (digits == 1 && length == 0)
           return fail(); // save() writes no leading zeros
         const auto digit = static_cast<std::size_t>(text[digits++] - '0');
-        if (length > (text.size() - digit) / 10)
+        if (digit > text.size() || length > (text.size() - digit) / 10)
           return fail(); // before the multiplication can wrap
         length = length * 10 + digit;
       }
@@ -7025,6 +7477,17 @@ public:
   /// The kept items, in no particular order.
   [[nodiscard]] std::span<const T> items() const noexcept { return items_; }
   [[nodiscard]] std::size_t size() const noexcept { return items_.size(); }
+  [[nodiscard]] std::size_t capacity() const noexcept { return capacity_; }
+  [[nodiscard]] bool empty() const noexcept { return items_.empty(); }
+  void clear() noexcept {
+    heap_.clear();
+    items_.clear();
+  }
+  /// Removes and returns the kept items without copying.
+  [[nodiscard]] std::vector<T> take_items() noexcept {
+    heap_.clear();
+    return std::exchange(items_, {});
+  }
 
 private:
   std::size_t capacity_;
@@ -7167,9 +7630,7 @@ public:
 
   template <std::uniform_random_bit_generator G>
   [[nodiscard]] Duration next(G &g) {
-    auto limit = base_.count();
-    for (std::uint32_t i = 0; i < attempts_ && limit < cap_.count(); ++i)
-      limit = limit > cap_.count() / 2 ? cap_.count() : limit * 2;
+    const auto limit = current_limit();
     if (attempts_ != std::numeric_limits<std::uint32_t>::max())
       ++attempts_;
     const auto drawn =
@@ -7178,11 +7639,33 @@ public:
   }
   [[nodiscard]] Duration next() { return next(global()); }
 
+  /// Equal jitter (AWS): uniform in [limit / 2, limit], preventing near-zero
+  /// retry storms while still spreading clients apart.
+  template <std::uniform_random_bit_generator G>
+  [[nodiscard]] Duration next_equal_jitter(G &g) {
+    const auto limit = current_limit();
+    if (attempts_ != std::numeric_limits<std::uint32_t>::max())
+      ++attempts_;
+    const auto half = limit / 2;
+    const auto span = static_cast<std::uint64_t>(limit - half) + 1;
+    const auto drawn = half + static_cast<Duration::rep>(detail::bounded(g, span));
+    return Duration{drawn};
+  }
+  [[nodiscard]] Duration next_equal_jitter() {
+    return next_equal_jitter(global());
+  }
+
   void reset() noexcept { attempts_ = 0; } ///< call after a success
   [[nodiscard]] std::uint32_t attempts() const noexcept { return attempts_; }
 
 private:
   Backoff(Duration base, Duration cap) noexcept : base_{base}, cap_{cap} {}
+  [[nodiscard]] Duration::rep current_limit() const noexcept {
+    auto limit = base_.count();
+    for (std::uint32_t i = 0; i < attempts_ && limit < cap_.count(); ++i)
+      limit = limit > cap_.count() / 2 ? cap_.count() : limit * 2;
+    return limit;
+  }
   Duration base_, cap_;
   std::uint32_t attempts_ = 0;
 };
@@ -7382,6 +7865,9 @@ public:
   [[nodiscard]] std::size_t remaining() const noexcept {
     return items_.size() - position_;
   }
+  [[nodiscard]] std::size_t size() const noexcept { return items_.size(); }
+  /// Refills the bag so the next deal draws from all items again.
+  void reset() noexcept { position_ = 0; }
 
   /// For save games: restore() on a bag made from the same items continues the
   /// deal.
@@ -7448,6 +7934,7 @@ public:
   }
 
   [[nodiscard]] std::size_t state() const noexcept { return state_; }
+  [[nodiscard]] std::size_t size() const noexcept { return rows_.size(); }
 
   [[nodiscard]] std::expected<void, Error>
   set_state(std::size_t state) noexcept {
