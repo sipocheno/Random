@@ -1164,7 +1164,7 @@ public:
     if (needs_reseed() || pos_ + sizeof(result_type) > buffer_.size())
       refill();
     std::array<std::byte, 8> raw{};
-    std::memcpy(raw.data(), buffer_.data() + pos_, 8);
+    std::copy_n(buffer_.data() + pos_, 8, raw.data());
     // Immediate erasure for forward secrecy: issued secrets never linger in RAM.
     detail::secure_zero(buffer_.data() + pos_, 8);
     pos_ += 8;
@@ -1182,7 +1182,7 @@ public:
         refill();
       const std::size_t avail = buffer_.size() - pos_;
       const std::size_t take = std::min(out.size(), avail);
-      std::memcpy(out.data(), buffer_.data() + pos_, take);
+      std::copy_n(buffer_.data() + pos_, take, out.data());
       // One secure_zero barrier per consumed chunk instead of per 4-byte word.
       detail::secure_zero(buffer_.data() + pos_, take);
       pos_ += take;
