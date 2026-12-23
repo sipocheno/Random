@@ -28,7 +28,10 @@ struct SharedSeed {
   std::atomic<u64> epoch{0}; // 0 means seed_all_threads was never called
 };
 
-inline SharedSeed &shared_seed() noexcept {
+// Non-inline so every caller (and ScopedStream) shares one SharedSeed /
+// thread_local ThreadState inside Random.Global.cppm's object file (avoids
+// MSVC 19.44 splitting inline module thread_local slots across TUs).
+SharedSeed &shared_seed() noexcept {
   static SharedSeed shared;
   return shared;
 }
@@ -46,7 +49,7 @@ struct ThreadState {
   bool user_seeded = false; // a seed chosen by the program survives fork()
 };
 
-inline ThreadState &thread_state() noexcept {
+ThreadState &thread_state() noexcept {
   static_cast<void>(ensure_atfork_registered());
   static thread_local ThreadState state;
   return state;
@@ -65,7 +68,7 @@ export namespace rnd {
 /// use, unless seed_all_threads() was called. A pending process-wide seed is
 /// applied by the next call of global(), so do not keep the reference across
 /// seed_all_threads().
-[[nodiscard]] inline DefaultRng &global() noexcept {
+[[nodiscard]] DefaultRng &global() noexcept {
   auto &state = detail::thread_state();
   auto &shared = detail::shared_seed();
   if (state.scopes == 0 &&
@@ -89,7 +92,7 @@ export namespace rnd {
 /// Reseeds the generators of ALL threads. The caller gets stream 0 (or, if
 /// inside a ScopedStream, the update is deferred until the scope exits); other
 /// threads get subsequent streams in the order of their next use of global().
-inline void seed_all_threads(std::uint64_t s) {
+void seed_all_threads(std::uint64_t s) {
   auto &state = detail::thread_state(); // constructed before taking the lock
   auto &shared = detail::shared_seed();
   const std::uint64_t fork_now = detail::fork_generation();
@@ -118,20 +121,8 @@ inline void seed_all_threads(std::uint64_t s) {
 /// nest.
 class [[nodiscard]] ScopedStream {
 public:
-  ScopedStream(std::uint64_t master, std::uint64_t task_id) noexcept
-      : previous_{detail::thread_state().rng},
-        previous_user_seeded_{detail::thread_state().user_seeded} {
-    auto &state = detail::thread_state();
-    ++state.scopes;
-    state.rng.emplace(stream_seed(master, task_id));
-  }
-  ~ScopedStream() {
-    auto &state = detail::thread_state();
-    state.rng = previous_;
-    state.user_seeded =
-        previous_user_seeded_; // a seed() inside the scope ends with it
-    --state.scopes;
-  }
+  ScopedStream(std::uint64_t master, std::uint64_t task_id) noexcept;
+  ~ScopedStream();
   ScopedStream(const ScopedStream &) = delete;
   ScopedStream &operator=(const ScopedStream &) = delete;
 
@@ -140,13 +131,29 @@ private:
   bool previous_user_seeded_;
 };
 
+ScopedStream::ScopedStream(std::uint64_t master, std::uint64_t task_id) noexcept
+    : previous_{detail::thread_state().rng},
+      previous_user_seeded_{detail::thread_state().user_seeded} {
+  auto &state = detail::thread_state();
+  ++state.scopes;
+  state.rng.emplace(stream_seed(master, task_id));
+}
+
+ScopedStream::~ScopedStream() {
+  auto &state = detail::thread_state();
+  state.rng = previous_;
+  state.user_seeded =
+      previous_user_seeded_; // a seed() inside the scope ends with it
+  --state.scopes;
+}
+
 } // namespace rnd
 
 namespace rnd::detail {
 // Replaces the thread's generator without claiming a stream number first
 // (global() would do that after seed_all_threads and shift the streams of other
 // threads).
-inline void set_thread_rng(const DefaultRng &rng) noexcept {
+void set_thread_rng(const DefaultRng &rng) noexcept {
   auto &state = thread_state();
   state.rng.emplace(rng);
   state.user_seeded = true;
@@ -382,7 +389,7 @@ inline void hex_into(std::span<char> out) { global().hex_into(out); }
 export namespace rnd::crypto {
 /// Cryptographic monotonic UUID v7 drawn from the fork-safe ChaCha20Rng
 /// CSPRNG. Guarantees parent/child uniqueness after fork().
-[[nodiscard]] inline Uuid uuid_v7_monotonic() {
+[[nodiscard]] Uuid uuid_v7_monotonic() {
   static thread_local UuidV7Generator generator;
   static thread_local std::uint64_t seen_fork = detail::fork_generation();
   const std::uint64_t fork_now = detail::fork_generation();
@@ -395,7 +402,7 @@ export namespace rnd::crypto {
 
 /// Cryptographic monotonic ULID drawn from the fork-safe ChaCha20Rng CSPRNG.
 /// Guarantees parent/child uniqueness after fork().
-[[nodiscard]] inline Ulid ulid_monotonic() {
+[[nodiscard]] Ulid ulid_monotonic() {
   static thread_local UlidGenerator generator;
   static thread_local std::uint64_t seen_fork = detail::fork_generation();
   const std::uint64_t fork_now = detail::fork_generation();
@@ -413,7 +420,7 @@ export namespace rnd {
 /// draws fresh entropy unless the child explicitly re-seeded global().
 /// For cryptographic uniqueness across fork(), use
 /// rnd::crypto::uuid_v7_monotonic().
-[[nodiscard]] inline Uuid uuid_v7() {
+[[nodiscard]] Uuid uuid_v7() {
   static thread_local UuidV7Generator generator;
   static thread_local std::uint64_t seen_fork = detail::fork_generation();
   static thread_local bool forked = false;
@@ -450,7 +457,7 @@ template <class Duration>
 /// fork() draws fresh entropy unless the child explicitly re-seeded global().
 /// For cryptographic uniqueness across fork(), use
 /// rnd::crypto::ulid_monotonic().
-[[nodiscard]] inline Ulid ulid_monotonic() {
+[[nodiscard]] Ulid ulid_monotonic() {
   static thread_local UlidGenerator generator;
   static thread_local std::uint64_t seen_fork = detail::fork_generation();
   static thread_local bool forked = false;
