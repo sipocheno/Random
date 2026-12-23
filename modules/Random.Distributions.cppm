@@ -1306,7 +1306,9 @@ public:
   }
   [[nodiscard]] std::size_t size() const noexcept { return table_.size(); }
   [[nodiscard]] bool empty() const noexcept { return table_.empty(); }
-  friend bool operator==(const Categorical &, const Categorical &) = default;
+  friend bool operator==(const Categorical &a, const Categorical &b) noexcept {
+    return a.table_ == b.table_;
+  }
 
 private:
   explicit Categorical(AliasTable table) noexcept : table_{std::move(table)} {}
@@ -1658,8 +1660,10 @@ public:
   [[nodiscard]] double variance() const noexcept {
     return detail::mul(stddev_, stddev_);
   }
-  friend constexpr bool operator==(const FastNormal &,
-                                   const FastNormal &) = default;
+  friend constexpr bool operator==(const FastNormal &a,
+                                   const FastNormal &b) noexcept {
+    return a.mean_ == b.mean_ && a.stddev_ == b.stddev_;
+  }
 
 private:
   FastNormal(double mean, double stddev) noexcept
@@ -1745,8 +1749,10 @@ public:
   [[nodiscard]] double variance() const noexcept {
     return detail::mul(detail::mul(mu_, mu_), mu_) / lambda_;
   }
-  friend constexpr bool operator==(const InverseGaussian &,
-                                   const InverseGaussian &) = default;
+  friend constexpr bool operator==(const InverseGaussian &a,
+                                   const InverseGaussian &b) noexcept {
+    return a.mu_ == b.mu_ && a.lambda_ == b.lambda_;
+  }
 
 private:
   InverseGaussian(double mu, double lambda) noexcept
@@ -1776,8 +1782,10 @@ public:
   [[nodiscard]] double mu() const noexcept { return mu_; }
   [[nodiscard]] double sigma() const noexcept { return sigma_; }
   [[nodiscard]] double xi() const noexcept { return xi_; }
-  friend constexpr bool operator==(const GeneralizedPareto &,
-                                   const GeneralizedPareto &) = default;
+  friend constexpr bool operator==(const GeneralizedPareto &a,
+                                   const GeneralizedPareto &b) noexcept {
+    return a.mu_ == b.mu_ && a.sigma_ == b.sigma_ && a.xi_ == b.xi_;
+  }
 
 private:
   GeneralizedPareto(double mu, double sigma, double xi) noexcept
@@ -1868,9 +1876,8 @@ private:
 
 /// Antithetic variate pair generator: returns {f(u), f(1 - u)} for u in (0, 1)
 /// to reduce variance in Monte Carlo simulations.
-template <class MapFn>
-[[nodiscard]] inline auto antithetic_pair(std::uniform_random_bit_generator auto &rng,
-                                          const MapFn &map) {
+template <std::uniform_random_bit_generator G, class MapFn>
+[[nodiscard]] inline auto antithetic_pair(G &rng, const MapFn &map) {
   const double u = detail::open_unit(detail::draw_u64(rng));
   return std::pair{map(u), map(1.0 - u)};
 }

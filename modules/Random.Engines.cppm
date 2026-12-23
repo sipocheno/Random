@@ -59,8 +59,13 @@ constexpr void chacha_block(std::array<std::uint32_t, 16> &out,
     out[i] = x[i] + input[i];
 }
 
+} // namespace rnd::detail
+
+export namespace rnd::detail {
+
 // Reproducible ChaCha engine parameterized by round count (12 or 20) with
-// 64-bit stream/nonce support in input[14..15].
+// 64-bit stream/nonce support in input[14..15]. Exported in detail so GCC 15
+// does not crash exporting ChaCha12/ChaCha20 aliases from Random.cppm.
 template <int Rounds> class ChaChaEngine {
 public:
   using result_type = std::uint32_t;

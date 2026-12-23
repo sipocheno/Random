@@ -20,38 +20,52 @@ env:
 
 jobs:
   linux-gcc:
-    name: Linux GCC (${{ matrix.label }})
+    name: Linux GCC ${{ matrix.gcc }} (${{ matrix.label }})
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ matrix.sanitizers != '' && 25 || 15 }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - label: release
+          - gcc: 15
+            label: release
             build_type: Release
             sanitizers: ""
             extra_flags: ""
-          - label: debug
+          - gcc: 15
+            label: debug
             build_type: Debug
             sanitizers: ""
             extra_flags: "-D_GLIBCXX_ASSERTIONS"
-          - label: asan-ubsan
+          - gcc: 15
+            label: asan-ubsan
             build_type: RelWithDebInfo
             sanitizers: "address,undefined"
             extra_flags: "-fno-sanitize-recover=all"
-          - label: tsan
+          - gcc: 15
+            label: tsan
             build_type: RelWithDebInfo
             sanitizers: "thread"
             extra_flags: "-fno-sanitize-recover=all"
+          - gcc: 16
+            label: release
+            build_type: Release
+            sanitizers: ""
+            extra_flags: ""
+          - gcc: 16
+            label: debug
+            build_type: Debug
+            sanitizers: ""
+            extra_flags: "-D_GLIBCXX_ASSERTIONS"
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Install GCC 15 and Ninja
+      - name: Install GCC ${{ matrix.gcc }} and Ninja
         run: |
           sudo add-apt-repository -y ppa:ubuntu-toolchain-r/test
           sudo apt-get update
-          sudo apt-get install -y g++-15 ninja-build
+          sudo apt-get install -y "g++-${{ matrix.gcc }}" ninja-build
       - name: Install CMake 4.5+
         uses: jwlawson/actions-setup-cmake@v2
         with:
@@ -63,7 +77,7 @@ jobs:
             CXX_FLAGS+=("${{ matrix.extra_flags }}")
           fi
           cmake -B build -G Ninja \
-            -DCMAKE_CXX_COMPILER=g++-15 \
+            -DCMAKE_CXX_COMPILER="g++-${{ matrix.gcc }}" \
             -DCMAKE_BUILD_TYPE="${{ matrix.build_type }}" \
             -DRANDOM_SANITIZERS="${{ matrix.sanitizers }}" \
             -DCMAKE_CXX_FLAGS="${CXX_FLAGS[*]}"
@@ -74,7 +88,7 @@ jobs:
           ASAN_OPTIONS: "detect_leaks=1:halt_on_error=1:strict_string_checks=1"
         run: |
           if [ "${{ matrix.sanitizers }}" = "thread" ]; then
-            ./build/random_tests parallel noise global v12 v13
+            ./build/random_tests parallel noise global v12 v13 audit
           else
             ctest --test-dir build --output-on-failure
           fi

@@ -70,9 +70,7 @@ public:
     }
     Job job;
     job.chunks = chunks;
-    job.fn = +[](void *ctx, std::uint64_t chunk) {
-      (*static_cast<const Body *>(ctx))(chunk);
-    };
+    job.fn = &ThreadPool::invoke_chunk<Body>;
     job.ctx = const_cast<Body *>(&body);
     {
       const std::scoped_lock lock{mutex_};
@@ -91,6 +89,11 @@ public:
   }
 
 private:
+  template <class Body>
+  static void invoke_chunk(void *ctx, std::uint64_t chunk) {
+    (*static_cast<const Body *>(ctx))(chunk);
+  }
+
   struct Job {
     std::uint64_t chunks = 0;
     void (*fn)(void *, std::uint64_t) = nullptr;

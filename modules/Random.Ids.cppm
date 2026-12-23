@@ -514,8 +514,9 @@ struct IdFormatSpec {
           throw std::format_error{label};
         ++it;
         dynamic_width = true;
-        if constexpr (requires { ctx.check_dynamic_spec_integral(width_arg); })
-          ctx.check_dynamic_spec_integral(width_arg);
+#if defined(__cpp_lib_format) && __cpp_lib_format >= 202311L
+        ctx.check_dynamic_spec_integral(width_arg);
+#endif
       } else {
         if (*it < '1' || *it > '9')
           throw std::format_error{label};
