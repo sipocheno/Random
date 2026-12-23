@@ -3,6 +3,7 @@
 #include <cfenv>
 #include <cmath>
 #include <cstdio>
+#include <version>
 #if defined(__SSE2__)
 #include <xmmintrin.h> // the FTZ and DAZ flags
 #endif

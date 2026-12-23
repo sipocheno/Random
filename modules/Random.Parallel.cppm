@@ -36,7 +36,7 @@ public:
       return;
     workers_.reserve(threads - 1);
     for (unsigned i = 0; i < threads - 1; ++i)
-      workers_.emplace_back([this] { worker_loop(); });
+      workers_.emplace_back(&ThreadPool::worker_loop, this);
   }
 
   ~ThreadPool() {

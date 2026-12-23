@@ -728,6 +728,7 @@ void test_v12() {
     CHECK(copies < 200); // far fewer than 1000
   }
 
+#ifdef __cpp_lib_mdspan
   { // 19. mdspan arbitrary rank / int / distribution callable
     std::vector<int> buf(2 * 3 * 4, 0);
     std::mdspan<int, std::extents<std::size_t, 2, 3, 4>> view(buf.data());
@@ -735,6 +736,7 @@ void test_v12() {
     for (int v : buf)
       CHECK(v >= 1 && v <= 6);
   }
+#endif
 
   { // 20. Free wrappers
     auto di = rnd::distinct_indices(10, 3);
