@@ -93,18 +93,27 @@
 module;
 
 // The operating system's generator for SecureRng: the only OS-specific code.
-#if defined(_WIN32) && !defined(_CRT_RAND_S)
-#define _CRT_RAND_S // rand_s: no extra library to link
-#endif
-
 #include <version> // feature-test macros are not provided by `import std;`
 
 #if defined(__linux__)
 #include <errno.h>
 #include <sys/random.h>
 #elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) ||    \
-    defined(__NetBSD__) || defined(_WIN32)
+    defined(__NetBSD__)
 #include <stdlib.h>
+#elif defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <bcrypt.h>
+#pragma comment(lib, "bcrypt.lib")
+#endif
+#if defined(_MSC_VER)
+#include <intrin.h>
 #endif
 #if defined(__unix__) || defined(__APPLE__)
 #include <pthread.h> // pthread_atfork
@@ -168,6 +177,12 @@ constexpr U128 mul128(u64 a, u64 b) noexcept {
     __extension__ typedef unsigned __int128 u128;
     const u128 p = static_cast<u128>(a) * b;
     return {static_cast<u64>(p >> 64), static_cast<u64>(p)};
+#elif defined(_MSC_VER) && defined(_M_X64)
+    unsigned __int64 hi = 0;
+    const unsigned __int64 lo = _umul128(a, b, &hi);
+    return {static_cast<u64>(hi), static_cast<u64>(lo)};
+#elif defined(_MSC_VER) && defined(_M_ARM64)
+    return {static_cast<u64>(__umulh(a, b)), static_cast<u64>(a * b)};
 #endif
   }
   constexpr u64 mask = 0xFFFF'FFFFull;
@@ -221,18 +236,67 @@ inline void os_random(void *data, std::size_t size) {
   ::arc4random_buf(data, size);
 #elif defined(_WIN32)
   auto *out = static_cast<unsigned char *>(data);
-  for (std::size_t i = 0; i < size; i += 4) {
-    unsigned int word = 0;
-    if (::rand_s(&word) != 0)
-      throw std::runtime_error{"rnd: rand_s failed"};
-    for (std::size_t k = 0; k < 4 && i + k < size; ++k)
-      out[i + k] = static_cast<unsigned char>(word >> (8 * k));
+  constexpr std::size_t max_chunk = 0x4000'0000u; // 1 GiB per call
+  while (size != 0) {
+    const std::size_t chunk = size < max_chunk ? size : max_chunk;
+    const auto status =
+        ::BCryptGenRandom(nullptr, out, static_cast<ULONG>(chunk),
+                          BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+    if (status < 0)
+      throw std::runtime_error{"rnd: BCryptGenRandom failed"};
+    out += chunk;
+    size -= chunk;
   }
 #else
   (void)data;
   (void)size;
   throw std::runtime_error{"rnd: no secure random source for this platform"};
 #endif
+}
+
+// Guaranteed wiping of sensitive memory (keys, CSPRNG buffers).
+inline void secure_zero(void *data, std::size_t size) noexcept {
+  if (size == 0)
+    return;
+#if defined(_WIN32)
+  ::SecureZeroMemory(data, size);
+#else
+  auto *volatile p = static_cast<volatile unsigned char *>(data);
+  for (std::size_t i = 0; i < size; ++i)
+    p[i] = 0;
+#endif
+}
+
+// Process-wide fork counter. Plain atomic static (never thread_local) so the
+// pthread_atfork child handler is async-signal-safe even in shared libraries.
+inline std::atomic<u64> global_fork_epoch{0};
+
+inline std::mutex &shared_seed_mutex() noexcept {
+  static std::mutex mutex;
+  return mutex;
+}
+
+inline void ensure_atfork_registered() noexcept {
+#if defined(__unix__) || defined(__APPLE__)
+  static const int registered = ::pthread_atfork(
+      [] { shared_seed_mutex().lock(); }, [] { shared_seed_mutex().unlock(); },
+      [] {
+        shared_seed_mutex().unlock();
+        global_fork_epoch.fetch_add(1, std::memory_order_relaxed);
+      });
+  static_cast<void>(registered);
+#endif
+}
+
+// Standard IEEE 802.3 CRC-32 checksum (for serialized state integrity checks).
+[[nodiscard]] constexpr u32 crc32(std::string_view data) noexcept {
+  u32 crc = 0xFFFF'FFFFu;
+  for (const char ch : data) {
+    crc ^= static_cast<unsigned char>(ch);
+    for (int bit = 0; bit < 8; ++bit)
+      crc = (crc >> 1) ^ ((crc & 1u) != 0 ? 0xEDB8'8320u : 0u);
+  }
+  return ~crc;
 }
 
 } // namespace rnd::detail
@@ -684,22 +748,35 @@ template <std::floating_point F> constexpr bool is_finite(F v) noexcept {
 // ln(k!) for a non-negative integer k. std::lgamma writes a global on some
 // systems.
 inline double log_factorial(double k) noexcept {
-  if (k < 10.0) {
-    static constexpr std::array<double, 10> exact{0.,
-                                                  0.,
-                                                  0.69314718055994530942,
-                                                  1.79175946922805500081,
-                                                  3.17805383034794561965,
-                                                  4.78749174278204599425,
-                                                  6.57925121201010099506,
-                                                  8.52516136106541430017,
-                                                  10.60460290274525022842,
-                                                  12.80182748008146961121};
+  if (k < 20.0) {
+    static constexpr std::array<double, 20> exact{
+        0.,
+        0.,
+        0.69314718055994530942,
+        1.79175946922805500081,
+        3.17805383034794561965,
+        4.78749174278204599425,
+        6.57925121201010099506,
+        8.52516136106541430017,
+        10.60460290274525022842,
+        12.80182748008146961121,
+        15.10441257307551529523,
+        17.50230784587388583929,
+        19.98721449566188614952,
+        22.55216385312342288557,
+        25.19122118273868150009,
+        27.89927138384089156609,
+        30.67186010608067280376,
+        33.50507345013688888401,
+        36.39544520803305357622,
+        39.33988418719949403622};
     return exact[static_cast<std::size_t>(k)]; // k is a whole number >= 0
   }
+  const double inv = 1.0 / k;
+  const double inv2 = mul(inv, inv);
   return mul(k, math::log(k)) - k +
          mul(0.5, math::log(mul(2.0 * std::numbers::pi, k))) +
-         1.0 / mul(12.0, k) - 1.0 / mul(mul(mul(360.0, k), k), k);
+         mul(inv, 1.0 / 12.0 - mul(inv2, 1.0 / 360.0 - mul(inv2, 1.0 / 1260.0)));
 }
 
 // log1p(x) / x and expm1(x) / x, continuous at 0 (for the Zipf sampler).
@@ -889,6 +966,7 @@ namespace rnd::detail {
 // removed.)
 template <class T>
 concept unsigned_word = std::unsigned_integral<std::remove_cv_t<T>> &&
+                        sizeof(std::remove_cv_t<T>) <= sizeof(std::uint64_t) &&
                         !std::same_as<std::remove_cv_t<T>, bool> &&
                         !std::same_as<std::remove_cv_t<T>, char> &&
                         !std::same_as<std::remove_cv_t<T>, wchar_t> &&
@@ -979,30 +1057,40 @@ template <std::floating_point F>
 }
 
 struct WeightSummary {
-  double total;
+  double total;      // sum of weights divided by scale
+  double scale;      // 1.0 normally, or max_weight if raw sum would overflow
   std::size_t count;
 };
 
 // Validates the weights and sums them in one pass without allocating.
-template <std::ranges::input_range W>
+// If the raw sum overflows to +inf while every weight is finite, rescales by
+// the maximum weight so valid huge weights (e.g. {1e308, 1e308}) still work.
+template <std::ranges::forward_range W>
 [[nodiscard]] std::expected<WeightSummary, Error>
 summarize_weights(W &&weights) {
   double total = 0.0;
+  double max_w = 0.0;
   std::size_t count = 0;
   for (auto &&w : weights) {
     const auto x = static_cast<double>(w);
     if (!valid_weight(x))
       return std::unexpected{Error::invalid_weight};
     total += x;
+    if (x > max_w)
+      max_w = x;
     ++count;
   }
   if (count == 0)
     return std::unexpected{Error::empty_range};
-  if (!std::isfinite(total))
-    return std::unexpected{Error::invalid_weight};
-  if (total <= 0.0)
+  if (max_w == 0.0)
     return std::unexpected{Error::zero_total_weight};
-  return WeightSummary{total, count};
+  if (!std::isfinite(total)) {
+    double scaled_total = 0.0;
+    for (auto &&w : weights)
+      scaled_total += static_cast<double>(w) / max_w;
+    return WeightSummary{scaled_total, max_w, count};
+  }
+  return WeightSummary{total, 1.0, count};
 }
 
 } // namespace rnd::detail
@@ -1534,6 +1622,31 @@ public:
       out[i] = (*this)();
   }
 
+  /// Skips n outputs, matching n calls to operator().
+  constexpr void discard(std::uint64_t n) noexcept {
+    while (n != 0 && used_ != 4) {
+      ++used_;
+      --n;
+    }
+    const std::uint64_t whole = n / 4;
+    if (whole != 0) {
+      std::array<std::uint64_t, 4> sink{};
+      for (std::uint64_t i = 0; i < whole; ++i)
+        blocks(sink.data(), 1);
+    }
+    const std::size_t rem = static_cast<std::size_t>(n % 4);
+    if (rem != 0) {
+      blocks(buffer_.data(), 1);
+      used_ = rem;
+    }
+  }
+
+  /// Advances each lane by 2^128 steps (preserving lane independence).
+  constexpr void jump() noexcept { jump_lanes(false); }
+
+  /// Advances each lane by 2^192 steps (preserving lane independence).
+  constexpr void long_jump() noexcept { jump_lanes(true); }
+
   /// Doubles in [0, 1), the same mapping as Rng::unit().
   constexpr void fill_unit(std::span<double> out) noexcept {
     std::array<std::uint64_t, 256> words{};
@@ -1547,6 +1660,23 @@ public:
   }
 
 private:
+  constexpr void jump_lanes(bool is_long) noexcept {
+    const auto st = get_state();
+    for (std::size_t lane = 0; lane < 4; ++lane) {
+      Xoshiro256StarStar eng{0};
+      static_cast<void>(
+          eng.set_state({st[lane], st[4 + lane], st[8 + lane], st[12 + lane]}));
+      if (is_long)
+        eng.long_jump();
+      else
+        eng.jump();
+      const auto next = eng.get_state();
+      for (std::size_t w = 0; w < 4; ++w)
+        s_[w][lane] = next[w];
+    }
+    used_ = 4;
+    buffer_.fill(0);
+  }
   // The four lanes are the base generator and its three jumps: 2^128 apart.
   constexpr explicit Xoshiro256x4(Xoshiro256StarStar lane) noexcept {
     for (std::size_t i = 0; i < 4; ++i) {
@@ -1757,19 +1887,168 @@ public:
 
 static_assert(std::uniform_random_bit_generator<SecureEngine>);
 
+/// Buffered userspace CSPRNG using 20-round ChaCha20 with fast-key-erasure
+/// (forward secrecy), automatic fork() reseeding via global_fork_epoch, and
+/// guaranteed key zeroization on destruction. Much faster than SecureEngine
+/// for bulk secret generation while remaining safe across forks.
+class ChaCha20Rng {
+public:
+  using result_type = std::uint64_t;
+  using secure_tag = void;
+  static constexpr result_type min() noexcept { return 0; }
+  static constexpr result_type max() noexcept {
+    return std::numeric_limits<result_type>::max();
+  }
+
+  ChaCha20Rng() { reseed(); }
+  ChaCha20Rng(const ChaCha20Rng &) = delete;
+  ChaCha20Rng &operator=(const ChaCha20Rng &) = delete;
+  ChaCha20Rng(ChaCha20Rng &&) = delete;
+  ChaCha20Rng &operator=(ChaCha20Rng &&) = delete;
+
+  ~ChaCha20Rng() noexcept {
+    detail::secure_zero(key_.data(), sizeof key_);
+    detail::secure_zero(buffer_.data(), sizeof buffer_);
+  }
+
+  [[nodiscard]] static ChaCha20Rng from_entropy() { return ChaCha20Rng{}; }
+
+  void reseed() {
+    detail::ensure_atfork_registered();
+    detail::os_random(key_.data(), sizeof key_);
+    seen_fork_ = detail::global_fork_epoch.load(std::memory_order_relaxed);
+    position_ = buffer_.size();
+    detail::secure_zero(buffer_.data(), sizeof buffer_);
+  }
+
+  result_type operator()() {
+    if (seen_fork_ !=
+            detail::global_fork_epoch.load(std::memory_order_relaxed) ||
+        position_ >= buffer_.size())
+      refill();
+    const std::uint64_t lo = buffer_[position_++];
+    const std::uint64_t hi = buffer_[position_++];
+    return lo | (hi << 32);
+  }
+
+  void fill_bytes(std::span<std::byte> out) {
+    while (!out.empty()) {
+      if (seen_fork_ !=
+              detail::global_fork_epoch.load(std::memory_order_relaxed) ||
+          position_ >= buffer_.size())
+        refill();
+      const std::size_t avail_words = buffer_.size() - position_;
+      const std::size_t avail_bytes = avail_words * sizeof(std::uint32_t);
+      const std::size_t take = std::min(out.size(), avail_bytes);
+      auto *dst = out.data();
+      std::size_t copied = 0;
+      while (copied < take) {
+        const std::uint32_t w = buffer_[position_++];
+        const auto raw = std::bit_cast<std::array<std::byte, 4>>(w);
+        const std::size_t n = std::min(raw.size(), take - copied);
+        std::copy_n(raw.begin(), n, dst + copied);
+        copied += n;
+      }
+      out = out.subspan(take);
+    }
+  }
+
+private:
+  // Fast-key-erasure (D. J. Bernstein): generates 16 words (64 bytes). The
+  // first 8 words immediately replace key_ (erasing old key for forward
+  // secrecy); the remaining 8 words (32 bytes) serve as output. We run two
+  // blocks per refill for 64 bytes of output.
+  void refill() {
+    if (seen_fork_ != detail::global_fork_epoch.load(std::memory_order_relaxed))
+      reseed();
+    std::array<std::uint32_t, 16> out{};
+    generate_block(out, 0);
+    std::copy_n(out.begin(), 8, key_.begin());
+    std::copy_n(out.begin() + 8, 8, buffer_.begin());
+    generate_block(out, 1);
+    std::copy_n(out.begin(), 8, key_.begin());
+    std::copy_n(out.begin() + 8, 8, buffer_.begin() + 8);
+    detail::secure_zero(out.data(), sizeof out);
+    position_ = 0;
+  }
+
+  void generate_block(std::array<std::uint32_t, 16> &out,
+                      std::uint32_t counter) const noexcept {
+    const std::array<std::uint32_t, 16> input{
+        0x6170'7865u, 0x3320'646Eu, 0x7962'2D32u, 0x6B20'6574u,
+        key_[0],      key_[1],      key_[2],      key_[3],
+        key_[4],      key_[5],      key_[6],      key_[7],
+        counter,      0u,           0u,           0u};
+    auto x = input;
+    const auto quarter = [&x](std::size_t a, std::size_t b, std::size_t c,
+                              std::size_t d) {
+      x[a] += x[b];
+      x[d] = std::rotl(x[d] ^ x[a], 16);
+      x[c] += x[d];
+      x[b] = std::rotl(x[b] ^ x[c], 12);
+      x[a] += x[b];
+      x[d] = std::rotl(x[d] ^ x[a], 8);
+      x[c] += x[d];
+      x[b] = std::rotl(x[b] ^ x[c], 7);
+    };
+    for (int round = 0; round < 20; round += 2) {
+      quarter(0, 4, 8, 12);
+      quarter(1, 5, 9, 13);
+      quarter(2, 6, 10, 14);
+      quarter(3, 7, 11, 15);
+      quarter(0, 5, 10, 15);
+      quarter(1, 6, 11, 12);
+      quarter(2, 7, 8, 13);
+      quarter(3, 4, 9, 14);
+    }
+    for (std::size_t i = 0; i < 16; ++i)
+      out[i] = x[i] + input[i];
+  }
+
+  std::array<std::uint32_t, 8> key_{};
+  std::array<std::uint32_t, 16> buffer_{};
+  std::uint64_t seen_fork_ = 0;
+  std::size_t position_ = 16;
+};
+
+static_assert(std::uniform_random_bit_generator<ChaCha20Rng>);
+
 using DefaultEngine = Xoshiro256StarStar;
 
 // -------------------------------------------------------------------- seeds --
 
-/// Deterministic seed from a string (FNV-1a + SplitMix64): rng.seed("level-1").
+/// Deterministic seed from a string (64-bit Wyhash-style block mixer,
+/// endian-independent). Stronger avalanche and much faster than FNV-1a.
 [[nodiscard]] constexpr std::uint64_t
 seed_from(std::string_view text) noexcept {
-  std::uint64_t h = 0xCBF2'9CE4'8422'2325ull;
-  for (const char c : text) {
-    h ^= static_cast<unsigned char>(c);
-    h *= 0x0000'0100'0000'01B3ull;
+  const auto read_le = [](const char *p, std::size_t n) constexpr noexcept {
+    std::uint64_t v = 0;
+    for (std::size_t i = 0; i < n; ++i)
+      v |= static_cast<std::uint64_t>(static_cast<unsigned char>(p[i]))
+           << (8 * i);
+    return v;
+  };
+  const auto mum = [](std::uint64_t a, std::uint64_t b) constexpr noexcept {
+    const auto p = detail::mul128(a, b);
+    return p.lo ^ p.hi;
+  };
+  constexpr std::uint64_t s0 = 0xA076'1D64'78BD'642Full;
+  constexpr std::uint64_t s1 = 0xE703'7ED1'A0B4'28DBull;
+  constexpr std::uint64_t s2 = 0x8EBC'6AF0'9C88'C6E3ull;
+  std::uint64_t seed = s0 ^ text.size();
+  const char *p = text.data();
+  std::size_t len = text.size();
+  while (len >= 16) {
+    seed = mum(read_le(p, 8) ^ s1, read_le(p + 8, 8) ^ seed);
+    p += 16;
+    len -= 16;
   }
-  return SplitMix64{h}();
+  if (len >= 8) {
+    seed = mum(read_le(p, 8) ^ s2, read_le(p + len - 8, 8) ^ seed);
+  } else if (len > 0) {
+    seed = mum(read_le(p, len) ^ s2, text.size() ^ seed);
+  }
+  return mum(seed ^ s1, static_cast<std::uint64_t>(text.size()) ^ s2);
 }
 
 /// Seed of an independent stream number `index` derived from `master`. It does
@@ -1878,6 +2157,20 @@ constexpr F gradient_dot(u64 seed, std::int64_t cx, std::int64_t cy,
 
 template <std::floating_point F> constexpr F fade(F t) noexcept {
   return mul(mul(mul(t, t), t), mul(t, mul(t, F{6}) - F{15}) + F{10});
+}
+
+template <std::floating_point F> constexpr F fade_deriv(F t) noexcept {
+  const F t1 = t - F{1};
+  const F sq = mul(t, t1);
+  return mul(F{30}, mul(sq, sq));
+}
+
+template <std::floating_point F>
+constexpr std::array<F, 2> grad2_vec(std::size_t index) noexcept {
+  constexpr F d = std::numbers::sqrt2_v<F> / 2;
+  constexpr std::array<std::array<F, 2>, 8> gradients{
+      {{1, 0}, {-1, 0}, {0, 1}, {0, -1}, {d, d}, {-d, d}, {d, -d}, {-d, -d}}};
+  return gradients[index];
 }
 
 template <std::floating_point F> constexpr F lerp_fast(F a, F b, F t) noexcept {
@@ -2308,10 +2601,23 @@ struct Uuid {
     return u;
   }
 
-  /// Parses canonical 36-char hyphenated, braced "{...}", or compact 32-hex
-  /// UUID strings (case-insensitive).
+  /// Parses canonical 36-char hyphenated, braced "{...}", URN "urn:uuid:...",
+  /// or compact 32-hex UUID strings (case-insensitive).
   [[nodiscard]] static constexpr std::expected<Uuid, Error>
   parse_any(std::string_view text) noexcept {
+    if (text.size() == 45) {
+      // Case-insensitive "urn:uuid:" prefix
+      constexpr std::string_view urn = "urn:uuid:";
+      for (std::size_t i = 0; i < urn.size(); ++i) {
+        const char c = text[i];
+        const char lower = (c >= 'A' && c <= 'Z')
+                               ? static_cast<char>(c - 'A' + 'a')
+                               : c;
+        if (lower != urn[i])
+          return std::unexpected{Error::parse_error};
+      }
+      return parse(text.substr(9, 36));
+    }
     if (text.size() == 36)
       return parse(text);
     if (text.size() == 38 && text.front() == '{' && text.back() == '}')
@@ -2328,6 +2634,31 @@ struct Uuid {
       return u;
     }
     return std::unexpected{Error::parse_error};
+  }
+
+  /// Constructs a UUID from 16 raw bytes.
+  [[nodiscard]] static constexpr Uuid
+  from_bytes(std::span<const std::byte, 16> raw) noexcept {
+    Uuid u;
+    for (std::size_t i = 0; i < 16; ++i)
+      u.bytes[i] = static_cast<std::uint8_t>(raw[i]);
+    return u;
+  }
+
+  /// View of the 16 raw bytes in network byte order.
+  [[nodiscard]] std::span<const std::byte, 16> as_bytes() const noexcept {
+    return std::span<const std::byte, 16>{
+        reinterpret_cast<const std::byte *>(bytes.data()), 16};
+  }
+
+  /// RFC 9562 version 8 (custom) UUID from 16 bytes, setting version 8 and RFC
+  /// variant bits.
+  [[nodiscard]] static constexpr Uuid
+  v8(std::span<const std::byte, 16> raw) noexcept {
+    Uuid u = from_bytes(raw);
+    u.bytes[6] = static_cast<std::uint8_t>((u.bytes[6] & 0x0Fu) | 0x80u);
+    u.bytes[8] = static_cast<std::uint8_t>((u.bytes[8] & 0x3Fu) | 0x80u);
+    return u;
   }
 
   /// Creation time stored in a version 7 UUID; nullopt for other versions.
@@ -2465,30 +2796,54 @@ private:
 
 } // namespace rnd
 
-/// std::format("{}", uuid). The usual fill, alignment and width, then the
-/// optional flags X (uppercase) and B (braces): "{:X}", "{:XB}", "{:*^42X}",
-/// "{:>40B}". A dynamic width ("{:>{}}") is not supported.
-template <>
-struct std::formatter<rnd::Uuid> : std::formatter<std::string_view> {
+/// std::format("{}", uuid). Supports optional [fill][<|>|^][width][X][B].
+/// Flags: X (uppercase), B (braces). String specifiers like precision or '?'
+/// are rejected.
+template <> struct std::formatter<rnd::Uuid> {
   bool uppercase = false;
   bool braces = false;
+  char fill_char = ' ';
+  char align = 0;
+  std::size_t width = 0;
 
   constexpr auto parse(std::format_parse_context &ctx) {
     uppercase = braces = false;
-    const auto end = std::ranges::find(ctx.begin(), ctx.end(), '}');
+    fill_char = ' ';
+    align = 0;
+    width = 0;
+    auto it = ctx.begin();
+    const auto end = std::ranges::find(it, ctx.end(), '}');
     auto flags = end;
-    while (flags != ctx.begin() && (flags[-1] == 'X' || flags[-1] == 'B')) {
+    while (flags != it && (flags[-1] == 'X' || flags[-1] == 'B')) {
       bool &flag = *--flags == 'X' ? uppercase : braces;
       if (flag)
         throw std::format_error{"duplicate UUID format flag"};
       flag = true;
     }
-    // What precedes the flags is an ordinary string specification.
-    const std::string_view options{ctx.begin(), flags};
-    if (options.contains('{'))
-      throw std::format_error{"dynamic width is not supported for Uuid"};
-    std::format_parse_context inner{options};
-    if (std::formatter<std::string_view>::parse(inner) != inner.end())
+    if (it != flags) {
+      if ((flags - it) >= 2 &&
+          (it[1] == '<' || it[1] == '>' || it[1] == '^')) {
+        if (*it == '{')
+          throw std::format_error{"invalid fill character for Uuid"};
+        fill_char = *it++;
+        align = *it++;
+      } else if (*it == '<' || *it == '>' || *it == '^') {
+        align = *it++;
+      }
+    }
+    if (it != flags) {
+      if (*it < '1' || *it > '9')
+        throw std::format_error{"invalid UUID format specification"};
+      std::size_t w = 0;
+      while (it != flags && *it >= '0' && *it <= '9') {
+        const auto digit = static_cast<std::size_t>(*it++ - '0');
+        if (w > (std::numeric_limits<std::size_t>::max() - digit) / 10)
+          throw std::format_error{"UUID format width overflow"};
+        w = w * 10 + digit;
+      }
+      width = w;
+    }
+    if (it != flags)
       throw std::format_error{"invalid UUID format specification"};
     return end;
   }
@@ -2499,8 +2854,19 @@ struct std::formatter<rnd::Uuid> : std::formatter<std::string_view> {
     text.back() = '}';
     u.write(std::span{text}.subspan<1, 36>(), uppercase);
     const std::string_view full{text.data(), text.size()};
-    return std::formatter<std::string_view>::format(
-        braces ? full : full.substr(1, 36), ctx);
+    const std::string_view core = braces ? full : full.substr(1, 36);
+    auto out = ctx.out();
+    const std::size_t pad = width > core.size() ? width - core.size() : 0;
+    const std::size_t left =
+        align == '>' ? pad : (align == '^' ? pad / 2 : 0);
+    const std::size_t right = pad - left;
+    for (std::size_t i = 0; i < left; ++i)
+      *out++ = fill_char;
+    for (const char c : core)
+      *out++ = c;
+    for (std::size_t i = 0; i < right; ++i)
+      *out++ = fill_char;
+    return out;
   }
 };
 
@@ -2510,6 +2876,189 @@ template <> struct std::hash<rnd::Uuid> {
     const auto w = std::bit_cast<std::array<std::uint64_t, 2>>(u.bytes);
     const std::uint64_t h =
         rnd::stream_seed(w[0], w[1]); // every bit reaches every bit
+    if constexpr (sizeof(std::size_t) < sizeof(std::uint64_t))
+      return static_cast<std::size_t>(h ^ (h >> 32));
+    else
+      return static_cast<std::size_t>(h);
+  }
+};
+
+export namespace rnd {
+
+// --------------------------------------------------------------------- ULID --
+
+/// 128-bit Universally Unique Lexicographically Sortable Identifier (ULID):
+/// 48-bit big-endian Unix ms timestamp followed by 80 bits of randomness.
+struct Ulid {
+  std::array<std::uint8_t, 16> bytes{};
+
+  [[nodiscard]] static constexpr Ulid nil() noexcept { return {}; }
+  [[nodiscard]] static constexpr Ulid max() noexcept {
+    Ulid u;
+    u.bytes.fill(0xFFu);
+    return u;
+  }
+  [[nodiscard]] constexpr bool is_nil() const noexcept {
+    return *this == nil();
+  }
+  [[nodiscard]] constexpr bool is_max() const noexcept {
+    return *this == max();
+  }
+
+  [[nodiscard]] constexpr std::chrono::sys_time<std::chrono::milliseconds>
+  timestamp() const noexcept {
+    std::int64_t ms = 0;
+    for (std::size_t i = 0; i < 6; ++i)
+      ms = (ms << 8) | bytes[i];
+    return std::chrono::sys_time<std::chrono::milliseconds>{
+        std::chrono::milliseconds{ms}};
+  }
+
+  /// Writes 26 Crockford base32 characters without allocating.
+  constexpr void write(std::span<char, 26> out) const noexcept {
+    constexpr std::string_view digits = charset::crockford_base32;
+    const auto put = [&](std::size_t first, std::size_t count,
+                         std::uint64_t value) {
+      for (std::size_t i = count; i-- > 0; value >>= 5)
+        out[first + i] = digits[static_cast<std::size_t>(value & 31u)];
+    };
+    std::uint64_t ts = 0;
+    for (std::size_t i = 0; i < 6; ++i)
+      ts = (ts << 8) | bytes[i];
+    std::uint64_t rhi = 0, rlo = 0;
+    for (std::size_t i = 6; i < 11; ++i)
+      rhi = (rhi << 8) | bytes[i];
+    for (std::size_t i = 11; i < 16; ++i)
+      rlo = (rlo << 8) | bytes[i];
+    put(0, 10, ts);
+    put(10, 8, rhi);
+    put(18, 8, rlo);
+  }
+
+  [[nodiscard]] constexpr std::string to_string() const {
+    std::array<char, 26> text{};
+    write(text);
+    return std::string(text.data(), text.size());
+  }
+
+  [[nodiscard]] static constexpr std::expected<Ulid, Error>
+  parse(std::string_view text) noexcept {
+    if (text.size() != 26)
+      return std::unexpected{Error::parse_error};
+    const auto decode = [](char c) constexpr noexcept -> int {
+      if (c >= '0' && c <= '9')
+        return c - '0';
+      if (c >= 'a' && c <= 'z')
+        c = static_cast<char>(c - 'a' + 'A');
+      constexpr std::string_view alphabet = charset::crockford_base32;
+      for (std::size_t i = 10; i < alphabet.size(); ++i)
+        if (alphabet[i] == c)
+          return static_cast<int>(i);
+      return -1;
+    };
+    std::array<std::uint8_t, 26> vals{};
+    for (std::size_t i = 0; i < 26; ++i) {
+      const int v = decode(text[i]);
+      if (v < 0)
+        return std::unexpected{Error::parse_error};
+      vals[i] = static_cast<std::uint8_t>(v);
+    }
+    if (vals[0] > 7) // top 2 bits of 130-bit encoding must be 0
+      return std::unexpected{Error::out_of_range};
+    Ulid u;
+    std::uint64_t ts = 0;
+    for (std::size_t i = 0; i < 10; ++i)
+      ts = (ts << 5) | vals[i];
+    std::uint64_t rhi = 0, rlo = 0;
+    for (std::size_t i = 10; i < 18; ++i)
+      rhi = (rhi << 5) | vals[i];
+    for (std::size_t i = 18; i < 26; ++i)
+      rlo = (rlo << 5) | vals[i];
+    for (std::size_t i = 6; i-- > 0; ts >>= 8)
+      u.bytes[i] = static_cast<std::uint8_t>(ts & 0xFFu);
+    for (std::size_t i = 11; i-- > 6; rhi >>= 8)
+      u.bytes[i] = static_cast<std::uint8_t>(rhi & 0xFFu);
+    for (std::size_t i = 16; i-- > 11; rlo >>= 8)
+      u.bytes[i] = static_cast<std::uint8_t>(rlo & 0xFFu);
+    return u;
+  }
+
+  auto operator<=>(const Ulid &) const = default;
+};
+
+/// Monotonic ULID generator: within the same millisecond, increments the 80-bit
+/// random field by 1 per the ULID specification. Throws std::overflow_error if
+/// the 80-bit random field overflows inside a single millisecond.
+class UlidGenerator {
+public:
+  template <std::uniform_random_bit_generator G,
+            class Duration = std::chrono::system_clock::duration>
+  [[nodiscard]] Ulid operator()(G &g, std::chrono::sys_time<Duration> time =
+                                          std::chrono::system_clock::now()) {
+    const std::uint64_t now_ms = detail::clamped_milliseconds(time);
+    std::uint64_t next_ms = ms_;
+    std::array<std::uint8_t, 10> next_rand = rand_;
+    if (!started_ || now_ms > next_ms) {
+      next_ms = now_ms;
+      const std::uint64_t a = detail::draw_u64(g);
+      const std::uint64_t b = detail::draw_u64(g);
+      for (std::size_t i = 0; i < 8; ++i)
+        next_rand[i] = static_cast<std::uint8_t>(a >> (8 * i));
+      next_rand[8] = static_cast<std::uint8_t>(b);
+      next_rand[9] = static_cast<std::uint8_t>(b >> 8);
+    } else {
+      bool carry = true;
+      for (std::size_t i = 10; i-- > 0 && carry;) {
+        if (next_rand[i] == 0xFFu) {
+          next_rand[i] = 0;
+        } else {
+          ++next_rand[i];
+          carry = false;
+        }
+      }
+      if (carry)
+        throw std::overflow_error{"rnd: UlidGenerator 80-bit random overflow"};
+    }
+    started_ = true;
+    ms_ = next_ms;
+    rand_ = next_rand;
+    Ulid u;
+    for (std::size_t i = 0; i < 6; ++i)
+      u.bytes[i] = static_cast<std::uint8_t>(ms_ >> (8 * (5 - i)));
+    std::ranges::copy(rand_, u.bytes.begin() + 6);
+    return u;
+  }
+
+  [[nodiscard]] std::optional<std::chrono::sys_time<std::chrono::milliseconds>>
+  last_timestamp() const noexcept {
+    if (!started_)
+      return std::nullopt;
+    return std::chrono::sys_time<std::chrono::milliseconds>{
+        std::chrono::milliseconds{static_cast<std::int64_t>(ms_)}};
+  }
+
+private:
+  std::uint64_t ms_ = 0;
+  std::array<std::uint8_t, 10> rand_{};
+  bool started_ = false;
+};
+
+} // namespace rnd
+
+template <>
+struct std::formatter<rnd::Ulid> : std::formatter<std::string_view> {
+  template <class Context> auto format(const rnd::Ulid &u, Context &ctx) const {
+    std::array<char, 26> text{};
+    u.write(text);
+    return std::formatter<std::string_view>::format(
+        std::string_view{text.data(), text.size()}, ctx);
+  }
+};
+
+template <> struct std::hash<rnd::Ulid> {
+  std::size_t operator()(const rnd::Ulid &u) const noexcept {
+    const auto w = std::bit_cast<std::array<std::uint64_t, 2>>(u.bytes);
+    const std::uint64_t h = rnd::stream_seed(w[0], w[1]);
     if constexpr (sizeof(std::size_t) < sizeof(std::uint64_t))
       return static_cast<std::size_t>(h ^ (h >> 32));
     else
@@ -2592,22 +3141,30 @@ public:
     if constexpr (std::ranges::sized_range<W>)
       scaled.reserve(static_cast<std::size_t>(std::ranges::size(weights)));
     double total = 0.0;
+    double max_w = 0.0;
     std::size_t heaviest = 0;
     for (auto &&w : weights) {
       const auto x = static_cast<double>(w);
       if (!detail::valid_weight(x))
         return std::unexpected{Error::invalid_weight};
-      if (scaled.empty() || x > scaled[heaviest])
+      if (scaled.empty() || x > max_w) {
+        max_w = x;
         heaviest = scaled.size();
+      }
       total += x;
       scaled.push_back(x);
     }
     if (scaled.empty())
       return std::unexpected{Error::empty_range};
-    if (!std::isfinite(total))
-      return std::unexpected{Error::invalid_weight};
-    if (total <= 0.0)
+    if (max_w == 0.0)
       return std::unexpected{Error::zero_total_weight};
+    if (!std::isfinite(total)) {
+      total = 0.0;
+      for (double &x : scaled) {
+        x /= max_w;
+        total += x;
+      }
+    }
 
     const std::size_t n = scaled.size();
     for (double &x : scaled)
@@ -2619,9 +3176,12 @@ public:
   }
 
   [[nodiscard]] std::size_t size() const noexcept { return columns_.size(); }
+  [[nodiscard]] bool empty() const noexcept { return columns_.empty(); }
 
   template <std::uniform_random_bit_generator G>
   [[nodiscard]] std::size_t operator()(G &g) const {
+    if (columns_.empty())
+      throw std::logic_error{"rnd: AliasTable is empty (moved-from)"};
     return detail::draw_alias(g, columns_);
   }
 
@@ -2641,23 +3201,38 @@ public:
   [[nodiscard]] static constexpr std::expected<StaticAliasTable, Error>
   make(const std::array<double, N> &weights) {
     double total = 0.0;
+    double max_w = 0.0;
     std::size_t heaviest = 0;
+    bool overflow = false;
     for (std::size_t i = 0; i < N; ++i) {
       // Written without std::isfinite, which is not constexpr everywhere yet.
       if (!(weights[i] >= 0.0 &&
             weights[i] <= std::numeric_limits<double>::max()))
         return std::unexpected{Error::invalid_weight};
       if (weights[i] > std::numeric_limits<double>::max() - total)
-        return std::unexpected{Error::invalid_weight};
-      total += weights[i];
-      if (weights[i] > weights[heaviest])
+        overflow = true;
+      else
+        total += weights[i];
+      if (weights[i] > max_w) {
+        max_w = weights[i];
         heaviest = i;
+      }
     }
-    if (total <= 0.0)
+    if (max_w == 0.0)
       return std::unexpected{Error::zero_total_weight};
     std::array<double, N> scaled{};
-    for (std::size_t i = 0; i < N; ++i)
-      scaled[i] = detail::mul(weights[i] / total, static_cast<double>(N));
+    if (overflow) {
+      total = 0.0;
+      for (std::size_t i = 0; i < N; ++i) {
+        scaled[i] = weights[i] / max_w;
+        total += scaled[i];
+      }
+      for (std::size_t i = 0; i < N; ++i)
+        scaled[i] = detail::mul(scaled[i] / total, static_cast<double>(N));
+    } else {
+      for (std::size_t i = 0; i < N; ++i)
+        scaled[i] = detail::mul(weights[i] / total, static_cast<double>(N));
+    }
     std::array<std::size_t, N> work{};
     StaticAliasTable table;
     detail::build_alias(scaled, work, table.columns_, heaviest);
@@ -2698,15 +3273,23 @@ public:
     }
     if (values.empty())
       return std::unexpected{Error::empty_range};
+    if (values.size() > std::numeric_limits<std::size_t>::max() / 2)
+      return std::unexpected{Error::out_of_range};
     const std::size_t leaves = std::bit_ceil(values.size());
     WeightedIndex out{std::vector<double>(2 * leaves, 0.0), values.size(),
                       leaves};
     for (std::size_t i = 0; i < values.size(); ++i)
       out.tree_[out.leaves_ + i] = values[i];
-    for (std::size_t node = out.leaves_ - 1; node > 0; --node)
-      out.tree_[node] = out.tree_[2 * node] + out.tree_[2 * node + 1];
-    if (!std::isfinite(out.total()))
-      return std::unexpected{Error::invalid_weight};
+    out.rebuild();
+    while (!std::isfinite(out.tree_[1])) {
+      // Valid finite weights whose raw sum overflows double: scale down by a
+      // power of two so every ratio stays exact.
+      out.scale_ = detail::mul(out.scale_, 0x1p64);
+      const double inv = 1.0 / out.scale_;
+      for (std::size_t i = 0; i < values.size(); ++i)
+        out.tree_[out.leaves_ + i] = detail::mul(values[i], inv);
+      out.rebuild();
+    }
     return out; // an all-zero table is allowed: weights may be set later
   }
 
@@ -2721,10 +3304,10 @@ public:
 
   [[nodiscard]] std::size_t size() const noexcept { return size_; }
   [[nodiscard]] double total() const noexcept {
-    return tree_.empty() ? 0.0 : tree_[1];
+    return tree_.empty() ? 0.0 : detail::mul(tree_[1], scale_);
   } // empty: moved from
   [[nodiscard]] double weight(std::size_t i) const noexcept {
-    return i < size_ ? tree_[leaves_ + i] : 0.0;
+    return i < size_ ? detail::mul(tree_[leaves_ + i], scale_) : 0.0;
   }
 
   [[nodiscard]] std::expected<void, Error> set(std::size_t i,
@@ -2733,11 +3316,24 @@ public:
       return std::unexpected{Error::out_of_range};
     if (!detail::valid_weight(w))
       return std::unexpected{Error::invalid_weight};
-    const double old = tree_[leaves_ + i];
-    update(i, w);
-    if (!std::isfinite(total())) {
-      update(i, old);
-      return std::unexpected{Error::invalid_weight};
+    const double scaled_w = detail::mul(w, 1.0 / scale_);
+    update(i, scaled_w);
+    if (tree_[1] == 0.0 && w == 0.0) {
+      scale_ = 1.0;
+    } else if (tree_[1] == 0.0 && w > 0.0 && scale_ > 1.0) {
+      // Previous scale underflowed a tiny positive weight while all others are
+      // zero; reset scale so subnormal weights stay exact.
+      scale_ = 1.0;
+      update(i, w);
+    } else {
+      while (!std::isfinite(tree_[1])) {
+        // Rescale the whole tree down by 2^64 (exact for normal numbers).
+        scale_ = detail::mul(scale_, 0x1p64);
+        for (std::size_t k = 0; k < size_; ++k)
+          tree_[leaves_ + k] = detail::mul(tree_[leaves_ + k], 0x1p-64);
+        tree_[leaves_ + i] = detail::mul(w, 1.0 / scale_);
+        rebuild();
+      }
     }
     return {};
   }
@@ -2745,18 +3341,18 @@ public:
   /// Error::zero_total_weight when nothing can be drawn.
   template <std::uniform_random_bit_generator G>
   [[nodiscard]] std::expected<std::size_t, Error> operator()(G &g) const {
-    if (!(total() > 0.0))
+    if (tree_.empty() || !(tree_[1] > 0.0))
       return std::unexpected{Error::zero_total_weight};
     // Subnormal targets are too coarse; scaling by a power of two is exact.
-    const double scale = total() < 0x1p-900 ? 0x1p900 : 1.0;
+    const double norm = tree_[1] < 0x1p-900 ? 0x1p900 : 1.0;
     double target = detail::mul(detail::to_unit<double>(detail::draw_u64(g)),
-                                detail::mul(total(), scale));
+                                detail::mul(tree_[1], norm));
     std::size_t node = 1;
     while (node < leaves_) {
       node *= 2;
       // Never descend into an empty subtree, whatever rounding does to
       // `target`.
-      const double left = detail::mul(tree_[node], scale);
+      const double left = detail::mul(tree_[node], norm);
       if (target >= left && tree_[node + 1] > 0.0) {
         target -= left;
         ++node;
@@ -2769,6 +3365,10 @@ private:
   WeightedIndex(std::vector<double> tree, std::size_t size,
                 std::size_t leaves) noexcept
       : tree_{std::move(tree)}, size_{size}, leaves_{leaves} {}
+  void rebuild() noexcept {
+    for (std::size_t node = leaves_ - 1; node > 0; --node)
+      tree_[node] = tree_[2 * node] + tree_[2 * node + 1];
+  }
   void update(std::size_t i, double w) noexcept {
     std::size_t node = leaves_ + i;
     tree_[node] = w;
@@ -2778,13 +3378,15 @@ private:
   std::vector<double> tree_;
   std::size_t size_;
   std::size_t leaves_;
+  double scale_ = 1.0;
 };
 
 WeightedIndex::WeightedIndex(const WeightedIndex &) = default;
 // A moved-from index is empty (size 0, total 0), not left with a stale size.
 WeightedIndex::WeightedIndex(WeightedIndex &&other) noexcept
     : tree_{std::move(other.tree_)}, size_{std::exchange(other.size_, 0)},
-      leaves_{std::exchange(other.leaves_, 0)} {
+      leaves_{std::exchange(other.leaves_, 0)},
+      scale_{std::exchange(other.scale_, 1.0)} {
   other.tree_.clear();
 }
 WeightedIndex &WeightedIndex::operator=(const WeightedIndex &) = default;
@@ -2793,6 +3395,7 @@ WeightedIndex &WeightedIndex::operator=(WeightedIndex &&other) noexcept {
     tree_ = std::move(other.tree_);
     size_ = std::exchange(other.size_, 0);
     leaves_ = std::exchange(other.leaves_, 0);
+    scale_ = std::exchange(other.scale_, 1.0);
     other.tree_.clear();
   }
   return *this;
@@ -3436,8 +4039,8 @@ public:
     return engine_.set_state(state);
   }
 
-  /// The state as a hex string, for save files. Not offered for secure
-  /// generators.
+  /// The state as a hex string with a CRC-32 checksum
+  /// ("rnd2:<engine>:<hex>:<crc32>"). Not offered for secure generators.
   [[nodiscard]] std::string save() const
     requires(detail::word_serializable<Engine> && !is_secure)
   {
@@ -3446,16 +4049,33 @@ public:
     for_each_word(state, [&](auto &word) {
       out += std::format("{:0{}x}", word, 2 * sizeof(word));
     });
+    const std::uint32_t sum = detail::crc32(out);
+    out += std::format(":{:08x}", sum);
     return out;
   }
 
-  /// Restores save(). On any error the generator is left unchanged.
+  /// Restores save(). Verifies format and CRC-32 checksum; on any error the
+  /// generator is left unchanged.
   [[nodiscard]] std::expected<void, Error> load(std::string_view text)
     requires(detail::word_serializable<Engine> && !is_secure)
   {
     const std::string prefix = save_prefix();
-    if (!text.starts_with(prefix))
+    if (!text.starts_with(prefix) || text.size() < prefix.size() + 9)
       return std::unexpected{Error::parse_error};
+    const std::string_view payload = text.substr(0, text.size() - 9);
+    const std::string_view trailer = text.substr(text.size() - 9);
+    if (trailer[0] != ':')
+      return std::unexpected{Error::parse_error};
+    std::uint32_t stored_crc = 0;
+    for (std::size_t i = 1; i < 9; ++i) {
+      const int digit = detail::hex_value(trailer[i]);
+      if (digit < 0)
+        return std::unexpected{Error::parse_error};
+      stored_crc = (stored_crc << 4) | static_cast<std::uint32_t>(digit);
+    }
+    if (stored_crc != detail::crc32(payload))
+      return std::unexpected{Error::invalid_state};
+    text = payload;
     text.remove_prefix(prefix.size());
     typename Engine::state_type state{};
     std::size_t at = 0;
@@ -3683,12 +4303,14 @@ public:
         return std::unexpected{Error::empty_range};
       if (!fits_u64(n))
         return std::unexpected{Error::out_of_range};
+      if (n == 1)
+        return static_cast<V>(*std::ranges::begin(r));
       return static_cast<V>(std::ranges::begin(r)[random_offset(n)]);
     } else {
       std::optional<V> picked;
       std::uint64_t seen = 0;
       for (auto &&x : r)
-        if (below(++seen) == 0)
+        if (++seen == 1 || below(seen) == 0)
           picked.emplace(std::forward<decltype(x)>(x));
       if (!picked)
         return std::unexpected{Error::empty_range};
@@ -3727,6 +4349,8 @@ public:
   [[nodiscard]] std::expected<std::vector<std::ranges::range_value_t<R>>, Error>
   choices(R &&r, std::size_t k) {
     using V = std::ranges::range_value_t<R>;
+    if (k == 0)
+      return std::vector<V>{};
     const auto n = std::ranges::distance(r);
     if (n == 0)
       return std::unexpected{Error::empty_range};
@@ -3782,8 +4406,9 @@ public:
     return p;
   }
 
-  /// k elements taken from distinct positions, in random order (single-pass
-  /// reservoir sampling). If k exceeds the size, all elements are returned.
+  /// k elements taken from distinct positions, in random order.
+  /// O(k) via sparse Fisher-Yates for sparse random-access sized ranges,
+  /// otherwise single-pass reservoir sampling.
   template <std::ranges::input_range R>
   [[nodiscard]] std::vector<std::ranges::range_value_t<R>>
   sample(R &&r, std::size_t k) {
@@ -3791,7 +4416,25 @@ public:
     std::vector<V> out;
     if (k == 0)
       return out;
-    if constexpr (std::ranges::sized_range<R>) {
+    if constexpr (std::ranges::random_access_range<R> &&
+                  std::ranges::sized_range<R>) {
+      const auto n = std::ranges::size(r);
+      if (n == 0)
+        return out;
+      const std::size_t take =
+          std::cmp_less(n, k) ? static_cast<std::size_t>(n) : k;
+      if (take < n / 4 && std::cmp_less_equal(n, std::numeric_limits<std::uint64_t>::max())) {
+        DistinctStream<Rng> stream{this, static_cast<std::uint64_t>(n), take};
+        out.reserve(take);
+        const auto first = std::ranges::begin(r);
+        for (std::size_t i = 0; i < take; ++i)
+          out.push_back(static_cast<V>(
+              first[static_cast<std::ranges::range_difference_t<R>>(
+                  *stream.next())]));
+        return out;
+      }
+      out.reserve(take);
+    } else if constexpr (std::ranges::sized_range<R>) {
       const auto n = std::ranges::size(r);
       out.reserve(std::cmp_less(n, k) ? static_cast<std::size_t>(n)
                                       : k); // not truncated on 32 bits
@@ -3849,7 +4492,7 @@ public:
     if constexpr (std::ranges::forward_range<W>) {
       return detail::summarize_weights(weights).transform(
           [&](const detail::WeightSummary &s) {
-            return pick_weighted(weights, s.total);
+            return pick_weighted(weights, s.total, s.scale);
           });
     } else {
       return WeightedIndex::make(std::forward<W>(weights))
@@ -3927,33 +4570,68 @@ public:
   template <std::floating_point F>
   [[nodiscard]] std::vector<F> reals(F lo, F hi, std::size_t n) {
     std::vector<F> out(n);
+    if constexpr (std::same_as<Engine, Xoshiro256x4> &&
+                  std::same_as<F, double>) {
+      if (!std::is_constant_evaluated() && detail::is_finite(lo) &&
+          detail::is_finite(hi)) {
+        if (hi < lo)
+          std::swap(lo, hi);
+        if (lo == hi) {
+          std::ranges::fill(out, lo);
+          return out;
+        }
+        engine_.fill_unit(out);
+        const double width = hi - lo;
+        const bool finite_width = width <= std::numeric_limits<double>::max();
+        for (double &u : out) {
+          const double v = finite_width
+                               ? lo + detail::mul(width, u)
+                               : detail::mul(u, hi) + detail::mul(1.0 - u, lo);
+          u = v >= hi ? detail::step_down(hi, lo) : v;
+        }
+        return out;
+      }
+    }
     std::ranges::generate(out, [&] { return real(lo, hi); });
     return out;
   }
 
 #ifdef __cpp_lib_mdspan // libstdc++ 15 has no <mdspan>
-  /// Fills a 2D mdspan with random numbers from [lo, hi). Values are drawn
-  /// along the contiguous dimension (columns first for layout_left, rows first
-  /// otherwise), so the same seed gives the same memory contents, not the same
-  /// value at [i, j].
+  /// Fills an mdspan of any rank with values from `distribution(rng)`.
+  template <class T, class Extents, class Layout, class Accessor, class D>
+    requires(std::same_as<T, std::remove_cv_t<T>> &&
+             std::is_assignable_v<typename Accessor::reference, T> &&
+             std::invocable<D &, Rng &> &&
+             std::convertible_to<std::invoke_result_t<D &, Rng &>, T>)
+  constexpr void fill(std::mdspan<T, Extents, Layout, Accessor> tensor,
+                      D &&distribution) {
+    fill_mdspan_dim<0>(tensor, std::array<typename Extents::index_type,
+                                          Extents::rank()>{},
+                       [&] { return static_cast<T>(std::invoke(distribution, *this)); });
+  }
+
+  /// Fills an mdspan of any rank with uniform floating-point numbers in
+  /// [lo, hi). Traverses along the contiguous dimension for layout_left.
   template <std::floating_point F, class Extents, class Layout, class Accessor>
-    requires(Extents::rank() == 2 && std::same_as<F, std::remove_cv_t<F>> &&
+    requires(std::same_as<F, std::remove_cv_t<F>> &&
              std::is_assignable_v<typename Accessor::reference, F>)
-  constexpr void fill(std::mdspan<F, Extents, Layout, Accessor> matrix,
+  constexpr void fill(std::mdspan<F, Extents, Layout, Accessor> tensor,
                       std::type_identity_t<F> lo = 0,
                       std::type_identity_t<F> hi = 1) {
-    using index_type = typename Extents::index_type;
-    // The inner loop runs over the contiguous dimension to stay cache-friendly.
-    if constexpr (std::same_as<Layout, std::layout_left>) {
-      for (index_type j = 0; j < matrix.extent(1); ++j)
-        for (index_type i = 0; i < matrix.extent(0); ++i)
-          matrix[std::array{i, j}] =
-              real<F>(lo, hi); // works without P2128 support
-    } else {
-      for (index_type i = 0; i < matrix.extent(0); ++i)
-        for (index_type j = 0; j < matrix.extent(1); ++j)
-          matrix[std::array{i, j}] = real<F>(lo, hi);
-    }
+    fill_mdspan_dim<0>(tensor, std::array<typename Extents::index_type,
+                                          Extents::rank()>{},
+                       [&] { return real<F>(lo, hi); });
+  }
+
+  /// Fills an mdspan of any rank with uniform integers in [lo, hi].
+  template <integer_type T, class Extents, class Layout, class Accessor>
+    requires(std::same_as<T, std::remove_cv_t<T>> &&
+             std::is_assignable_v<typename Accessor::reference, T>)
+  constexpr void fill(std::mdspan<T, Extents, Layout, Accessor> tensor,
+                      std::type_identity_t<T> lo, std::type_identity_t<T> hi) {
+    fill_mdspan_dim<0>(tensor, std::array<typename Extents::index_type,
+                                          Extents::rank()>{},
+                       [&] { return integer<T>(lo, hi); });
   }
 #endif
 
@@ -3998,6 +4676,25 @@ public:
                                            // buffer
         detail::os_random(out.data(), out.size());
         return;
+      }
+    } else if constexpr (std::same_as<Engine, ChaCha20Rng>) {
+      if (!std::is_constant_evaluated()) {
+        engine_.fill_bytes(out);
+        return;
+      }
+    } else if constexpr (std::same_as<Engine, Xoshiro256x4>) {
+      if (!std::is_constant_evaluated()) {
+        std::array<std::uint64_t, 64> words{};
+        while (out.size() >= 8) {
+          const std::size_t n = std::min(out.size() / 8, words.size());
+          engine_.fill(std::span{words}.first(n));
+          for (std::size_t i = 0; i < n; ++i) {
+            const auto raw = std::bit_cast<std::array<std::byte, 8>>(
+                detail::to_little_endian(words[i]));
+            std::copy_n(raw.begin(), 8, out.data() + i * 8);
+          }
+          out = out.subspan(n * 8);
+        }
       }
     }
     while (!out.empty()) {
@@ -4045,7 +4742,13 @@ public:
       return out;
     if (!detail::is_ascii(chars)) {
       if (const auto units = detail::utf8_split(chars)) {
-        out.reserve(length);
+        const std::size_t avg_bytes =
+            std::max<std::size_t>(1, (chars.size() + units->size() - 1) /
+                                         units->size());
+        if (length <= std::numeric_limits<std::size_t>::max() / avg_bytes)
+          out.reserve(length * avg_bytes);
+        else
+          out.reserve(length);
         for (std::size_t i = 0; i < length; ++i)
           out += (*units)[below(units->size())];
         return out;
@@ -4135,7 +4838,8 @@ public:
 
   /// A random duration; the types are unified: rng.duration(1s, 500ms). Integer
   /// reps give [lo, hi] in either order, floating-point reps give [lo, hi) as
-  /// real() does.
+  /// real() does. Saturating conversion prevents signed overflow for extreme
+  /// incommensurate bounds (e.g. hours::max() vs nanoseconds{0}).
   template <class R1, class P1, class R2, class P2>
     requires(
         integer_type<
@@ -4147,7 +4851,38 @@ public:
                                         std::chrono::duration<R2, P2> hi) {
     using D = std::common_type_t<std::chrono::duration<R1, P1>,
                                  std::chrono::duration<R2, P2>>;
-    const D a = lo, b = hi;
+    const auto safe_cast = [](auto src) constexpr noexcept -> D {
+      using Src = decltype(src);
+      using Rep = typename D::rep;
+      if constexpr (std::floating_point<Rep>) {
+        return D{static_cast<Rep>(
+            static_cast<long double>(src.count()) *
+            static_cast<long double>(
+                std::ratio_divide<typename Src::period,
+                                  typename D::period>::num) /
+            static_cast<long double>(
+                std::ratio_divide<typename Src::period,
+                                  typename D::period>::den))};
+      } else {
+        using Ratio =
+            std::ratio_divide<typename Src::period, typename D::period>;
+        const auto c = src.count();
+        if (c == 0)
+          return D{0};
+        const long double scaled =
+            static_cast<long double>(c) *
+            static_cast<long double>(Ratio::num) /
+            static_cast<long double>(Ratio::den);
+        if (scaled >=
+            static_cast<long double>(std::numeric_limits<Rep>::max()))
+          return D::max();
+        if (scaled <=
+            static_cast<long double>(std::numeric_limits<Rep>::min()))
+          return D::min();
+        return std::chrono::duration_cast<D>(src);
+      }
+    };
+    const D a = safe_cast(lo), b = safe_cast(hi);
     if constexpr (integer_type<typename D::rep>)
       return D{integer(a.count(), b.count())};
     else
@@ -4275,22 +5010,30 @@ public:
     if (values.size() != item_count)
       return std::unexpected{Error::size_mismatch};
     // Only now draw: an error leaves the generator untouched.
-    std::vector<std::pair<double, std::size_t>> keys;
+    // O(k) memory max-heap keeps only the k smallest Gumbel keys.
     if (k == 0)
       return std::vector<V>{};
-    keys.reserve(values.size());
-    for (std::size_t i = 0; i < values.size(); ++i)
-      if (values[i] > 0.0)
-        keys.emplace_back(gumbel_key(values[i]), i);
-    const std::size_t take = std::min(k, keys.size());
-    std::ranges::partial_sort(keys,
-                              keys.begin() + static_cast<std::ptrdiff_t>(take));
+    std::vector<std::pair<double, std::size_t>> heap;
+    heap.reserve(std::min(k, values.size()));
+    for (std::size_t i = 0; i < values.size(); ++i) {
+      if (!(values[i] > 0.0))
+        continue;
+      const double key = gumbel_key(values[i]);
+      if (heap.size() < k) {
+        heap.emplace_back(key, i);
+        std::ranges::push_heap(heap);
+      } else if (key < heap.front().first) {
+        std::ranges::pop_heap(heap);
+        heap.back() = {key, i};
+        std::ranges::push_heap(heap);
+      }
+    }
+    std::ranges::sort_heap(heap);
     std::vector<V> out;
-    out.reserve(take);
-    for (std::size_t i = 0; i < take; ++i)
+    out.reserve(heap.size());
+    for (const auto &[_, idx] : heap)
       out.push_back(static_cast<V>(std::ranges::begin(
-          items)[static_cast<std::ranges::range_difference_t<I>>(
-          keys[i].second)]));
+          items)[static_cast<std::ranges::range_difference_t<I>>(idx)]));
     return out;
   }
 
@@ -4397,6 +5140,8 @@ public:
   [[nodiscard]] std::expected<std::uint64_t, Error> poisson(double mean) {
     if (!(mean >= 0.0 && mean <= 1e9))
       return std::unexpected{Error::out_of_range};
+    if (mean == 0.0)
+      return std::uint64_t{0};
     if (mean < 30.0) {
       const double limit = math::exp(-mean);
       std::uint64_t k = 0;
@@ -4563,25 +5308,30 @@ public:
     if constexpr (std::ranges::sized_range<W>)
       values.reserve(static_cast<std::size_t>(std::ranges::size(weights)));
     double total = 0.0;
+    double max_w = 0.0;
     for (auto &&w : weights) {
       const auto x = static_cast<double>(w);
       if (!detail::valid_weight(x))
         return std::unexpected{Error::invalid_weight};
       total += x;
+      if (x > max_w)
+        max_w = x;
       values.push_back(x);
     }
     if (values.empty())
       return std::unexpected{Error::empty_range};
-    if (!std::isfinite(total))
-      return std::unexpected{Error::invalid_weight};
-    if (total <= 0.0)
+    if (max_w == 0.0)
       return std::unexpected{Error::zero_total_weight};
     // rest[i] = sum of values[i..]: summing from the back keeps tiny tails
-    // exact. Near DBL_MAX this order can overflow where the check above did
-    // not: scale down by a power of two, which changes no ratio.
-    if (total > 0x1p900)
+    // exact. Near DBL_MAX scale down by max_w (or power of two) so sums cannot
+    // overflow.
+    if (!std::isfinite(total)) {
+      for (double &v : values)
+        v /= max_w;
+    } else if (total > 0x1p900) {
       for (double &v : values)
         v = detail::mul(v, 0x1p-64);
+    }
     std::vector<double> rest(values.size() + 1, 0.0);
     for (std::size_t i = values.size(); i-- > 0;)
       rest[i] = rest[i + 1] + values[i];
@@ -4640,10 +5390,17 @@ public:
     }
   }
 
-  /// A point inside the triangle abc, uniform by area.
+  /// A point inside the triangle abc, uniform by area. NaN array (without
+  /// drawing) if any vertex coordinate is non-finite.
   template <std::floating_point F = double>
   [[nodiscard]] std::array<F, 2>
   in_triangle(std::array<F, 2> a, std::array<F, 2> b, std::array<F, 2> c) {
+    if (!detail::is_finite(a[0]) || !detail::is_finite(a[1]) ||
+        !detail::is_finite(b[0]) || !detail::is_finite(b[1]) ||
+        !detail::is_finite(c[0]) || !detail::is_finite(c[1])) {
+      const F nan = std::numeric_limits<F>::quiet_NaN();
+      return {nan, nan};
+    }
     F u = unit<F>();
     F v = unit<F>();
     if (u + v > F{1}) { // fold the other half of the parallelogram back
@@ -4762,9 +5519,13 @@ public:
     if (!detail::positive(width) || !detail::positive(height) ||
         !detail::positive(min_distance))
       return std::unexpected{Error::out_of_range};
-    const double cell = min_distance / std::numbers::sqrt2;
-    const double columns_f = std::max(std::ceil(width / cell), 1.0),
-                 rows_f = std::max(std::ceil(height / cell), 1.0);
+    // Work in units of min_distance so radius never overflows for huge
+    // min_distance and squared distances never underflow for tiny min_distance.
+    const double unit_w = width / min_distance;
+    const double unit_h = height / min_distance;
+    constexpr double cell = 1.0 / std::numbers::sqrt2;
+    const double columns_f = std::max(std::ceil(unit_w / cell), 1.0),
+                 rows_f = std::max(std::ceil(unit_h / cell), 1.0);
     if (!(columns_f * rows_f <= 0x1p22))
       return std::unexpected{Error::out_of_range};
     const auto columns = static_cast<std::ptrdiff_t>(columns_f),
@@ -4796,28 +5557,26 @@ public:
           if (index == 0)
             continue;
           const auto &[px, py] = points[index - 1];
-          // In units of min_distance, so that the squares cannot underflow.
-          const double ex = (px - x) / min_distance,
-                       ey = (py - y) / min_distance;
+          const double ex = px - x, ey = py - y;
           if (detail::mul(ex, ex) + detail::mul(ey, ey) < 1.0)
             return false;
         }
       return true;
     };
 
-    const double first_x = real(0.0, width);
-    add(first_x, real(0.0, height));
+    const double first_x = real(0.0, unit_w);
+    add(first_x, real(0.0, unit_h));
     while (!active.empty()) {
       const std::size_t slot = below(active.size());
       const auto [ox, oy] = points[active[slot]];
       bool placed = false;
       for (int attempt = 0; attempt < 30 && !placed; ++attempt) {
-        const double radius =
-            detail::mul(min_distance, std::sqrt(real(1.0, 4.0)));
+        const double radius = std::sqrt(real(1.0, 4.0));
         const auto [dx, dy] = on_circle<double>();
         const double x = ox + detail::mul(radius, dx),
                      y = oy + detail::mul(radius, dy);
-        if (x >= 0.0 && x < width && y >= 0.0 && y < height && is_free(x, y)) {
+        if (x >= 0.0 && x < unit_w && y >= 0.0 && y < unit_h &&
+            is_free(x, y)) {
           add(x, y);
           placed = true;
         }
@@ -4826,6 +5585,12 @@ public:
         active[slot] = active.back();
         active.pop_back();
       }
+    }
+    for (auto &pt : points) {
+      pt[0] = std::min(detail::mul(pt[0], min_distance),
+                       detail::step_down(width, 0.0));
+      pt[1] = std::min(detail::mul(pt[1], min_distance),
+                       detail::step_down(height, 0.0));
     }
     return points;
   }
@@ -4968,13 +5733,35 @@ private:
            math::log(weight);
   }
 
-  // "rnd1:<engine>:" - a save of another engine or format is refused.
+  // "rnd2:<engine>:" - format with CRC-32 checksum; mismatched version/engine
+  // is refused.
   static std::string save_prefix() {
     if constexpr (requires { Engine::name; })
-      return std::format("rnd1:{}:", std::string_view{Engine::name});
+      return std::format("rnd2:{}:", std::string_view{Engine::name});
     else
-      return "rnd1:custom:";
+      return "rnd2:custom:";
   }
+
+#ifdef __cpp_lib_mdspan
+  template <std::size_t Dim, class T, class Extents, class Layout,
+            class Accessor, class Gen>
+  static constexpr void
+  fill_mdspan_dim(std::mdspan<T, Extents, Layout, Accessor> tensor,
+                  std::array<typename Extents::index_type, Extents::rank()> idx,
+                  const Gen &gen) {
+    if constexpr (Dim == Extents::rank()) {
+      tensor[idx] = gen();
+    } else {
+      constexpr std::size_t axis = std::same_as<Layout, std::layout_left>
+                                       ? Extents::rank() - 1 - Dim
+                                       : Dim;
+      for (typename Extents::index_type i = 0; i < tensor.extent(axis); ++i) {
+        idx[axis] = i;
+        fill_mdspan_dim<Dim + 1>(tensor, idx, gen);
+      }
+    }
+  }
+#endif
 
   template <class State, class Fn>
   static constexpr void for_each_word(State &state, Fn fn) {
@@ -5111,7 +5898,7 @@ private:
       }
       if (summary->count != item_count)
         return std::unexpected{Error::size_mismatch};
-      return pick_weighted(weights, summary->total);
+      return pick_weighted(weights, summary->total, summary->scale);
     } else {
       const auto index = WeightedIndex::make(std::forward<W>(weights));
       if (!index)
@@ -5130,13 +5917,16 @@ private:
   /// Zero-weight entries are never returned, even if rounding leaves a
   /// remainder.
   template <std::ranges::forward_range W>
-  [[nodiscard]] std::size_t pick_weighted(W &weights, double total) {
+  [[nodiscard]] std::size_t pick_weighted(W &weights, double total,
+                                          double weight_scale = 1.0) {
     const double scale = total < 0x1p-900 ? 0x1p900 : 1.0; // see WeightedIndex
     double target = detail::mul(unit<double>(), detail::mul(total, scale));
     std::size_t index = 0;
     std::size_t last_positive = 0;
     for (auto &&w : weights) {
-      const auto x = static_cast<double>(w);
+      const auto x =
+          weight_scale == 1.0 ? static_cast<double>(w)
+                              : static_cast<double>(w) / weight_scale;
       if (x > 0.0) {
         const double scaled = detail::mul(x, scale);
         if (target < scaled)
@@ -5160,35 +5950,84 @@ using DefaultRng = Rng<DefaultEngine>;
 /// For passwords, tokens and keys: reads the operating system's generator.
 using SecureRng = Rng<SecureEngine>;
 
-/// A thread-local SecureRng. Drawing from it THROWS if the system cannot
-/// provide random bytes; there is deliberately no weaker fallback (unlike
-/// entropy_seed()).
+/// A thread-local SecureRng (direct OS CSPRNG syscall per draw). Drawing from
+/// it THROWS if the system cannot provide random bytes; there is deliberately
+/// no weaker fallback (unlike entropy_seed()).
 [[nodiscard]] inline SecureRng &secure() {
   static thread_local SecureRng instance;
   return instance;
+}
+
+/// A thread-local buffered ChaCha20Rng (fast-key-erasure, fork-safe, wiped on
+/// destruction). Much faster than secure() for bulk secrets/tokens.
+using Csprng = Rng<ChaCha20Rng>;
+[[nodiscard]] inline Csprng &csprng() {
+  static thread_local Csprng instance;
+  return instance;
+}
+
+/// Cryptographic hex token with at least `entropy_bits` bits of entropy
+/// (rounds up to whole bytes).
+[[nodiscard]] inline std::string token_hex(std::size_t entropy_bits = 256) {
+  const std::size_t bytes = entropy_bits / 8 + (entropy_bits % 8 != 0 ? 1 : 0);
+  return csprng().hex(bytes);
+}
+
+/// Cryptographic URL-safe base64 token with at least `entropy_bits` bits of
+/// entropy (6 bits per character, rounded up).
+[[nodiscard]] inline std::string
+token_base64url(std::size_t entropy_bits = 128) {
+  const std::size_t chars = entropy_bits / 6 + (entropy_bits % 6 != 0 ? 1 : 0);
+  return csprng().string(chars, charset::base64url);
 }
 
 } // namespace rnd
 
 // ----------------------------------------------------- distribution objects --
 
+namespace rnd::detail {
+
+template <std::uniform_random_bit_generator G> struct RefEngine {
+  using result_type = typename G::result_type;
+  G *g = nullptr;
+  static constexpr result_type min() noexcept { return G::min(); }
+  static constexpr result_type max() noexcept { return G::max(); }
+  constexpr result_type operator()() { return (*g)(); }
+};
+
+template <class T> inline constexpr bool is_rnd_rng_v = false;
+template <std::uniform_random_bit_generator E>
+inline constexpr bool is_rnd_rng_v<Rng<E>> = true;
+
+} // namespace rnd::detail
+
 /// Distributions as values: parameters are checked once in make(), drawing
-/// cannot fail. Use rng(d), rng.many(d, n) or d(rng). Write your own the same
-/// way.
+/// cannot fail. Use rng(d), rng.many(d, n) or d(rng). Accepts both Rng<E>&
+/// (preserving internal state such as cached normals) and any
+/// std::uniform_random_bit_generator. Write your own the same way.
 export namespace rnd::dist {
 
 class Uniform {
 public:
+  using result_type = double;
   [[nodiscard]] static std::expected<Uniform, Error> make(double lo,
                                                           double hi) {
     if (!(lo <= hi && detail::is_finite(lo) && detail::is_finite(hi)))
       return std::unexpected{Error::out_of_range};
     return Uniform{lo, hi};
   }
-  template <std::uniform_random_bit_generator E>
-  [[nodiscard]] double operator()(Rng<E> &rng) const {
-    return rng.real(lo_, hi_);
+  template <std::uniform_random_bit_generator G>
+  [[nodiscard]] double operator()(G &rng) const {
+    if constexpr (detail::is_rnd_rng_v<std::remove_cvref_t<G>>)
+      return rng.real(lo_, hi_);
+    else {
+      Rng<detail::RefEngine<G>> w{detail::RefEngine<G>{&rng}};
+      return w.real(lo_, hi_);
+    }
   }
+  [[nodiscard]] double lo() const noexcept { return lo_; }
+  [[nodiscard]] double hi() const noexcept { return hi_; }
+  friend constexpr bool operator==(const Uniform &, const Uniform &) = default;
 
 private:
   Uniform(double lo, double hi) : lo_{lo}, hi_{hi} {}
@@ -5197,6 +6036,7 @@ private:
 
 class Normal {
 public:
+  using result_type = double;
   [[nodiscard]] static std::expected<Normal, Error> make(double mean = 0.0,
                                                          double stddev = 1.0) {
     if (!(stddev >= 0.0 && detail::is_finite(stddev) &&
@@ -5204,10 +6044,18 @@ public:
       return std::unexpected{Error::out_of_range};
     return Normal{mean, stddev};
   }
-  template <std::uniform_random_bit_generator E>
-  [[nodiscard]] double operator()(Rng<E> &rng) const {
-    return rng.normal(mean_, stddev_);
+  template <std::uniform_random_bit_generator G>
+  [[nodiscard]] double operator()(G &rng) const {
+    if constexpr (detail::is_rnd_rng_v<std::remove_cvref_t<G>>)
+      return rng.normal(mean_, stddev_);
+    else {
+      Rng<detail::RefEngine<G>> w{detail::RefEngine<G>{&rng}};
+      return w.normal(mean_, stddev_);
+    }
   }
+  [[nodiscard]] double mean() const noexcept { return mean_; }
+  [[nodiscard]] double stddev() const noexcept { return stddev_; }
+  friend constexpr bool operator==(const Normal &, const Normal &) = default;
 
 private:
   Normal(double mean, double stddev) : mean_{mean}, stddev_{stddev} {}
@@ -5216,16 +6064,25 @@ private:
 
 class Exponential {
 public:
+  using result_type = double;
   [[nodiscard]] static std::expected<Exponential, Error>
   make(double lambda = 1.0) {
     if (!(lambda > 0.0 && detail::is_finite(lambda)))
       return std::unexpected{Error::out_of_range};
     return Exponential{lambda};
   }
-  template <std::uniform_random_bit_generator E>
-  [[nodiscard]] double operator()(Rng<E> &rng) const {
-    return rng.exponential(lambda_);
+  template <std::uniform_random_bit_generator G>
+  [[nodiscard]] double operator()(G &rng) const {
+    if constexpr (detail::is_rnd_rng_v<std::remove_cvref_t<G>>)
+      return rng.exponential(lambda_);
+    else {
+      Rng<detail::RefEngine<G>> w{detail::RefEngine<G>{&rng}};
+      return w.exponential(lambda_);
+    }
   }
+  [[nodiscard]] double lambda() const noexcept { return lambda_; }
+  friend constexpr bool operator==(const Exponential &,
+                                   const Exponential &) = default;
 
 private:
   explicit Exponential(double lambda) : lambda_{lambda} {}
@@ -5234,15 +6091,23 @@ private:
 
 class Poisson {
 public:
+  using result_type = std::uint64_t;
   [[nodiscard]] static std::expected<Poisson, Error> make(double mean) {
     if (!(mean >= 0.0 && mean <= 1e9))
       return std::unexpected{Error::out_of_range};
     return Poisson{mean};
   }
-  template <std::uniform_random_bit_generator E>
-  [[nodiscard]] std::uint64_t operator()(Rng<E> &rng) const {
-    return *rng.poisson(mean_);
+  template <std::uniform_random_bit_generator G>
+  [[nodiscard]] std::uint64_t operator()(G &rng) const {
+    if constexpr (detail::is_rnd_rng_v<std::remove_cvref_t<G>>)
+      return *rng.poisson(mean_);
+    else {
+      Rng<detail::RefEngine<G>> w{detail::RefEngine<G>{&rng}};
+      return *w.poisson(mean_);
+    }
   }
+  [[nodiscard]] double mean() const noexcept { return mean_; }
+  friend constexpr bool operator==(const Poisson &, const Poisson &) = default;
 
 private:
   explicit Poisson(double mean) : mean_{mean} {}
@@ -5251,16 +6116,26 @@ private:
 
 class Binomial {
 public:
+  using result_type = std::uint64_t;
   [[nodiscard]] static std::expected<Binomial, Error> make(std::uint64_t trials,
                                                            double p) {
     if (trials > 1'000'000'000 || !(p >= 0.0 && p <= 1.0))
       return std::unexpected{Error::out_of_range};
     return Binomial{trials, p};
   }
-  template <std::uniform_random_bit_generator E>
-  [[nodiscard]] std::uint64_t operator()(Rng<E> &rng) const {
-    return *rng.binomial(trials_, p_);
+  template <std::uniform_random_bit_generator G>
+  [[nodiscard]] std::uint64_t operator()(G &rng) const {
+    if constexpr (detail::is_rnd_rng_v<std::remove_cvref_t<G>>)
+      return *rng.binomial(trials_, p_);
+    else {
+      Rng<detail::RefEngine<G>> w{detail::RefEngine<G>{&rng}};
+      return *w.binomial(trials_, p_);
+    }
   }
+  [[nodiscard]] std::uint64_t trials() const noexcept { return trials_; }
+  [[nodiscard]] double p() const noexcept { return p_; }
+  friend constexpr bool operator==(const Binomial &,
+                                   const Binomial &) = default;
 
 private:
   Binomial(std::uint64_t trials, double p) : trials_{trials}, p_{p} {}
@@ -5270,16 +6145,25 @@ private:
 
 class Gamma {
 public:
+  using result_type = double;
   [[nodiscard]] static std::expected<Gamma, Error> make(double shape,
                                                         double scale = 1.0) {
     if (!detail::valid_shape(shape) || !detail::positive(scale))
       return std::unexpected{Error::out_of_range};
     return Gamma{shape, scale};
   }
-  template <std::uniform_random_bit_generator E>
-  [[nodiscard]] double operator()(Rng<E> &rng) const {
-    return *rng.gamma(shape_, scale_);
+  template <std::uniform_random_bit_generator G>
+  [[nodiscard]] double operator()(G &rng) const {
+    if constexpr (detail::is_rnd_rng_v<std::remove_cvref_t<G>>)
+      return *rng.gamma(shape_, scale_);
+    else {
+      Rng<detail::RefEngine<G>> w{detail::RefEngine<G>{&rng}};
+      return *w.gamma(shape_, scale_);
+    }
   }
+  [[nodiscard]] double shape() const noexcept { return shape_; }
+  [[nodiscard]] double scale() const noexcept { return scale_; }
+  friend constexpr bool operator==(const Gamma &, const Gamma &) = default;
 
 private:
   Gamma(double shape, double scale) : shape_{shape}, scale_{scale} {}
@@ -5288,6 +6172,7 @@ private:
 
 class Weibull {
 public:
+  using result_type = double;
   [[nodiscard]] static std::expected<Weibull, Error> make(double shape,
                                                           double scale = 1.0) {
     if (!(shape > 0.0 && detail::is_finite(shape) && scale > 0.0 &&
@@ -5302,6 +6187,9 @@ public:
     return e > 0.0 ? detail::mul(scale_, math::exp(math::log(e) / shape_))
                    : 0.0;
   }
+  [[nodiscard]] double shape() const noexcept { return shape_; }
+  [[nodiscard]] double scale() const noexcept { return scale_; }
+  friend constexpr bool operator==(const Weibull &, const Weibull &) = default;
 
 private:
   Weibull(double shape, double scale) : shape_{shape}, scale_{scale} {}
@@ -5310,6 +6198,7 @@ private:
 
 class Cauchy {
 public:
+  using result_type = double;
   [[nodiscard]] static std::expected<Cauchy, Error> make(double location = 0.0,
                                                          double scale = 1.0) {
     if (!(scale > 0.0 && detail::is_finite(scale) &&
@@ -5325,6 +6214,9 @@ public:
     const double angle = detail::mul(std::numbers::pi, u - 0.5);
     return location_ + detail::mul(scale_, math::sin(angle) / math::cos(angle));
   }
+  [[nodiscard]] double location() const noexcept { return location_; }
+  [[nodiscard]] double scale() const noexcept { return scale_; }
+  friend constexpr bool operator==(const Cauchy &, const Cauchy &) = default;
 
 private:
   Cauchy(double location, double scale) : location_{location}, scale_{scale} {}
@@ -5333,16 +6225,26 @@ private:
 
 class LogNormal {
 public:
+  using result_type = double;
   [[nodiscard]] static std::expected<LogNormal, Error>
   make(double mu = 0.0, double sigma = 1.0) {
     if (!(sigma >= 0.0 && detail::is_finite(sigma) && detail::is_finite(mu)))
       return std::unexpected{Error::out_of_range};
     return LogNormal{mu, sigma};
   }
-  template <std::uniform_random_bit_generator E>
-  [[nodiscard]] double operator()(Rng<E> &rng) const {
-    return rng.log_normal(mu_, sigma_);
+  template <std::uniform_random_bit_generator G>
+  [[nodiscard]] double operator()(G &rng) const {
+    if constexpr (detail::is_rnd_rng_v<std::remove_cvref_t<G>>)
+      return rng.log_normal(mu_, sigma_);
+    else {
+      Rng<detail::RefEngine<G>> w{detail::RefEngine<G>{&rng}};
+      return w.log_normal(mu_, sigma_);
+    }
   }
+  [[nodiscard]] double mu() const noexcept { return mu_; }
+  [[nodiscard]] double sigma() const noexcept { return sigma_; }
+  friend constexpr bool operator==(const LogNormal &,
+                                   const LogNormal &) = default;
 
 private:
   LogNormal(double mu, double sigma) : mu_{mu}, sigma_{sigma} {}
@@ -5351,15 +6253,24 @@ private:
 
 class Beta {
 public:
+  using result_type = double;
   [[nodiscard]] static std::expected<Beta, Error> make(double a, double b) {
     if (!detail::valid_shape(a) || !detail::valid_shape(b))
       return std::unexpected{Error::out_of_range};
     return Beta{a, b};
   }
-  template <std::uniform_random_bit_generator E>
-  [[nodiscard]] double operator()(Rng<E> &rng) const {
-    return *rng.beta(a_, b_);
+  template <std::uniform_random_bit_generator G>
+  [[nodiscard]] double operator()(G &rng) const {
+    if constexpr (detail::is_rnd_rng_v<std::remove_cvref_t<G>>)
+      return *rng.beta(a_, b_);
+    else {
+      Rng<detail::RefEngine<G>> w{detail::RefEngine<G>{&rng}};
+      return *w.beta(a_, b_);
+    }
   }
+  [[nodiscard]] double a() const noexcept { return a_; }
+  [[nodiscard]] double b() const noexcept { return b_; }
+  friend constexpr bool operator==(const Beta &, const Beta &) = default;
 
 private:
   Beta(double a, double b) : a_{a}, b_{b} {}
@@ -5368,15 +6279,24 @@ private:
 
 class Geometric {
 public:
+  using result_type = std::uint64_t;
   [[nodiscard]] static std::expected<Geometric, Error> make(double p) {
     if (!(p > 0.0 && p <= 1.0))
       return std::unexpected{Error::out_of_range};
     return Geometric{p};
   }
-  template <std::uniform_random_bit_generator E>
-  [[nodiscard]] std::uint64_t operator()(Rng<E> &rng) const {
-    return *rng.geometric(p_);
+  template <std::uniform_random_bit_generator G>
+  [[nodiscard]] std::uint64_t operator()(G &rng) const {
+    if constexpr (detail::is_rnd_rng_v<std::remove_cvref_t<G>>)
+      return *rng.geometric(p_);
+    else {
+      Rng<detail::RefEngine<G>> w{detail::RefEngine<G>{&rng}};
+      return *w.geometric(p_);
+    }
   }
+  [[nodiscard]] double p() const noexcept { return p_; }
+  friend constexpr bool operator==(const Geometric &,
+                                   const Geometric &) = default;
 
 private:
   explicit Geometric(double p) : p_{p} {}
@@ -5385,6 +6305,7 @@ private:
 
 class Bernoulli {
 public:
+  using result_type = bool;
   [[nodiscard]] static std::expected<Bernoulli, Error> make(double p = 0.5) {
     if (!(p >= 0.0 && p <= 1.0))
       return std::unexpected{Error::out_of_range};
@@ -5398,6 +6319,9 @@ public:
       return true;
     return detail::to_unit<double>(detail::draw_u64(rng)) < p_;
   }
+  [[nodiscard]] double p() const noexcept { return p_; }
+  friend constexpr bool operator==(const Bernoulli &,
+                                   const Bernoulli &) = default;
 
 private:
   explicit Bernoulli(double p) : p_{p} {}
@@ -5406,6 +6330,7 @@ private:
 
 template <integer_type T> class UniformInt {
 public:
+  using result_type = T;
   [[nodiscard]] static std::expected<UniformInt, Error> make(T lo, T hi) {
     if (hi < lo)
       return std::unexpected{Error::out_of_range};
@@ -5421,6 +6346,10 @@ public:
             : detail::bounded(rng, span + 1);
     return static_cast<T>(static_cast<std::uint64_t>(lo_) + offset);
   }
+  [[nodiscard]] T lo() const noexcept { return lo_; }
+  [[nodiscard]] T hi() const noexcept { return hi_; }
+  friend constexpr bool operator==(const UniformInt &,
+                                   const UniformInt &) = default;
 
 private:
   UniformInt(T lo, T hi) : lo_{lo}, hi_{hi} {}
@@ -5429,6 +6358,7 @@ private:
 
 class NegativeBinomial {
 public:
+  using result_type = std::uint64_t;
   [[nodiscard]] static std::expected<NegativeBinomial, Error> make(double r,
                                                                    double p) {
     if (!detail::valid_shape(r) || !(p > 0.0 && p <= 1.0))
@@ -5437,10 +6367,19 @@ public:
       return std::unexpected{Error::out_of_range};
     return NegativeBinomial{r, p};
   }
-  template <std::uniform_random_bit_generator E>
-  [[nodiscard]] std::uint64_t operator()(Rng<E> &rng) const {
-    return *rng.negative_binomial(r_, p_);
+  template <std::uniform_random_bit_generator G>
+  [[nodiscard]] std::uint64_t operator()(G &rng) const {
+    if constexpr (detail::is_rnd_rng_v<std::remove_cvref_t<G>>)
+      return *rng.negative_binomial(r_, p_);
+    else {
+      Rng<detail::RefEngine<G>> w{detail::RefEngine<G>{&rng}};
+      return *w.negative_binomial(r_, p_);
+    }
   }
+  [[nodiscard]] double r() const noexcept { return r_; }
+  [[nodiscard]] double p() const noexcept { return p_; }
+  friend constexpr bool operator==(const NegativeBinomial &,
+                                   const NegativeBinomial &) = default;
 
 private:
   NegativeBinomial(double r, double p) : r_{r}, p_{p} {}
@@ -5449,15 +6388,24 @@ private:
 
 class ChiSquared {
 public:
+  using result_type = double;
   [[nodiscard]] static std::expected<ChiSquared, Error> make(double k) {
     if (!detail::valid_shape(k / 2.0))
       return std::unexpected{Error::out_of_range};
     return ChiSquared{k};
   }
-  template <std::uniform_random_bit_generator E>
-  [[nodiscard]] double operator()(Rng<E> &rng) const {
-    return *rng.chi_squared(k_);
+  template <std::uniform_random_bit_generator G>
+  [[nodiscard]] double operator()(G &rng) const {
+    if constexpr (detail::is_rnd_rng_v<std::remove_cvref_t<G>>)
+      return *rng.chi_squared(k_);
+    else {
+      Rng<detail::RefEngine<G>> w{detail::RefEngine<G>{&rng}};
+      return *w.chi_squared(k_);
+    }
   }
+  [[nodiscard]] double k() const noexcept { return k_; }
+  friend constexpr bool operator==(const ChiSquared &,
+                                   const ChiSquared &) = default;
 
 private:
   explicit ChiSquared(double k) : k_{k} {}
@@ -5466,15 +6414,24 @@ private:
 
 class StudentT {
 public:
+  using result_type = double;
   [[nodiscard]] static std::expected<StudentT, Error> make(double nu) {
     if (!detail::valid_shape(nu / 2.0))
       return std::unexpected{Error::out_of_range};
     return StudentT{nu};
   }
-  template <std::uniform_random_bit_generator E>
-  [[nodiscard]] double operator()(Rng<E> &rng) const {
-    return *rng.student_t(nu_);
+  template <std::uniform_random_bit_generator G>
+  [[nodiscard]] double operator()(G &rng) const {
+    if constexpr (detail::is_rnd_rng_v<std::remove_cvref_t<G>>)
+      return *rng.student_t(nu_);
+    else {
+      Rng<detail::RefEngine<G>> w{detail::RefEngine<G>{&rng}};
+      return *w.student_t(nu_);
+    }
   }
+  [[nodiscard]] double nu() const noexcept { return nu_; }
+  friend constexpr bool operator==(const StudentT &,
+                                   const StudentT &) = default;
 
 private:
   explicit StudentT(double nu) : nu_{nu} {}
@@ -5483,6 +6440,7 @@ private:
 
 class Zipf {
 public:
+  using result_type = std::uint64_t;
   [[nodiscard]] static std::expected<Zipf, Error> make(std::uint64_t n,
                                                        double exponent = 1.0) {
     if (n == 0 || n > (std::uint64_t{1} << 52) ||
@@ -5490,10 +6448,18 @@ public:
       return std::unexpected{Error::out_of_range};
     return Zipf{n, exponent};
   }
-  template <std::uniform_random_bit_generator E>
-  [[nodiscard]] std::uint64_t operator()(Rng<E> &rng) const {
-    return *rng.zipf(n_, exponent_);
+  template <std::uniform_random_bit_generator G>
+  [[nodiscard]] std::uint64_t operator()(G &rng) const {
+    if constexpr (detail::is_rnd_rng_v<std::remove_cvref_t<G>>)
+      return *rng.zipf(n_, exponent_);
+    else {
+      Rng<detail::RefEngine<G>> w{detail::RefEngine<G>{&rng}};
+      return *w.zipf(n_, exponent_);
+    }
   }
+  [[nodiscard]] std::uint64_t n() const noexcept { return n_; }
+  [[nodiscard]] double exponent() const noexcept { return exponent_; }
+  friend constexpr bool operator==(const Zipf &, const Zipf &) = default;
 
 private:
   Zipf(std::uint64_t n, double exponent) : n_{n}, exponent_{exponent} {}
@@ -5503,6 +6469,7 @@ private:
 
 class Laplace {
 public:
+  using result_type = double;
   [[nodiscard]] static std::expected<Laplace, Error> make(double location = 0.0,
                                                           double scale = 1.0) {
     if (!detail::is_finite(location) || !detail::positive(scale))
@@ -5516,6 +6483,9 @@ public:
         detail::mul(scale_, math::log(1.0 - 2.0 * std::fabs(u)));
     return u < 0.0 ? location_ + step : location_ - step;
   }
+  [[nodiscard]] double location() const noexcept { return location_; }
+  [[nodiscard]] double scale() const noexcept { return scale_; }
+  friend constexpr bool operator==(const Laplace &, const Laplace &) = default;
 
 private:
   Laplace(double location, double scale) : location_{location}, scale_{scale} {}
@@ -5524,6 +6494,7 @@ private:
 
 class Pareto {
 public:
+  using result_type = double;
   [[nodiscard]] static std::expected<Pareto, Error> make(double scale = 1.0,
                                                          double shape = 1.0) {
     if (!detail::positive(scale) || !detail::positive(shape))
@@ -5535,6 +6506,9 @@ public:
     const double u = 1.0 - detail::to_unit<double>(detail::draw_u64(rng));
     return detail::mul(scale_, math::exp(-math::log(u) / shape_));
   }
+  [[nodiscard]] double scale() const noexcept { return scale_; }
+  [[nodiscard]] double shape() const noexcept { return shape_; }
+  friend constexpr bool operator==(const Pareto &, const Pareto &) = default;
 
 private:
   Pareto(double scale, double shape) : scale_{scale}, shape_{shape} {}
@@ -5543,6 +6517,7 @@ private:
 
 class Rayleigh {
 public:
+  using result_type = double;
   [[nodiscard]] static std::expected<Rayleigh, Error> make(double scale = 1.0) {
     if (!detail::positive(scale))
       return std::unexpected{Error::out_of_range};
@@ -5553,6 +6528,9 @@ public:
     const double u = 1.0 - detail::to_unit<double>(detail::draw_u64(rng));
     return detail::mul(scale_, std::sqrt(0.0 - 2.0 * math::log(u)));
   }
+  [[nodiscard]] double scale() const noexcept { return scale_; }
+  friend constexpr bool operator==(const Rayleigh &,
+                                   const Rayleigh &) = default;
 
 private:
   explicit Rayleigh(double scale) : scale_{scale} {}
@@ -5561,16 +6539,27 @@ private:
 
 class Triangular {
 public:
+  using result_type = double;
   [[nodiscard]] static std::expected<Triangular, Error>
   make(double lo, double mode, double hi) {
     if (!(lo <= mode && mode <= hi && detail::is_finite(hi - lo)))
       return std::unexpected{Error::out_of_range};
     return Triangular{lo, mode, hi};
   }
-  template <std::uniform_random_bit_generator E>
-  [[nodiscard]] double operator()(Rng<E> &rng) const {
-    return *rng.triangular(lo_, mode_, hi_);
+  template <std::uniform_random_bit_generator G>
+  [[nodiscard]] double operator()(G &rng) const {
+    if constexpr (detail::is_rnd_rng_v<std::remove_cvref_t<G>>)
+      return *rng.triangular(lo_, mode_, hi_);
+    else {
+      Rng<detail::RefEngine<G>> w{detail::RefEngine<G>{&rng}};
+      return *w.triangular(lo_, mode_, hi_);
+    }
   }
+  [[nodiscard]] double lo() const noexcept { return lo_; }
+  [[nodiscard]] double mode() const noexcept { return mode_; }
+  [[nodiscard]] double hi() const noexcept { return hi_; }
+  friend constexpr bool operator==(const Triangular &,
+                                   const Triangular &) = default;
 
 private:
   Triangular(double lo, double mode, double hi)
@@ -5583,6 +6572,7 @@ private:
 /// rejection for fast acceptance across all bounds and far tails.
 class TruncatedNormal {
 public:
+  using result_type = double;
   [[nodiscard]] static std::expected<TruncatedNormal, Error>
   make(double mean, double stddev, double lo, double hi) {
     if (!detail::is_finite(mean) || !detail::positive(stddev) || !(lo <= hi) ||
@@ -5590,8 +6580,28 @@ public:
       return std::unexpected{Error::out_of_range};
     return TruncatedNormal{mean, stddev, lo, hi};
   }
+  template <std::uniform_random_bit_generator G>
+  [[nodiscard]] double operator()(G &rng) const {
+    if constexpr (detail::is_rnd_rng_v<std::remove_cvref_t<G>>)
+      return sample(rng);
+    else {
+      Rng<detail::RefEngine<G>> w{detail::RefEngine<G>{&rng}};
+      return sample(w);
+    }
+  }
+  [[nodiscard]] double mean() const noexcept { return mean_; }
+  [[nodiscard]] double stddev() const noexcept { return stddev_; }
+  [[nodiscard]] double lo() const noexcept { return lo_; }
+  [[nodiscard]] double hi() const noexcept { return hi_; }
+  friend constexpr bool operator==(const TruncatedNormal &,
+                                   const TruncatedNormal &) = default;
+
+private:
+  TruncatedNormal(double mean, double stddev, double lo, double hi)
+      : mean_{mean}, stddev_{stddev}, lo_{lo}, hi_{hi} {}
+
   template <std::uniform_random_bit_generator E>
-  [[nodiscard]] double operator()(Rng<E> &rng) const {
+  double sample(Rng<E> &rng) const {
     if (lo_ == hi_)
       return lo_;
     const double a = (lo_ - mean_) / stddev_;
@@ -5606,10 +6616,6 @@ public:
                              : sample_positive_or_central(rng, a, b);
     return std::clamp(mean_ + detail::mul(stddev_, z), lo_, hi_);
   }
-
-private:
-  TruncatedNormal(double mean, double stddev, double lo, double hi)
-      : mean_{mean}, stddev_{stddev}, lo_{lo}, hi_{hi} {}
 
   template <std::uniform_random_bit_generator E>
   static double sample_positive_or_central(Rng<E> &rng, double a, double b) {
@@ -5628,7 +6634,8 @@ private:
           return z;
       }
     }
-    const double alpha = 0.5 * (a + std::hypot(a, 2.0));
+    const double alpha =
+        a > 1e8 ? a : 0.5 * (a + std::sqrt(detail::mul(a, a) + 4.0));
     if (b - a <= 1.0 / alpha) {
       for (;;) {
         const double z = a + detail::mul(b - a, rng.template unit<double>());
@@ -5639,12 +6646,15 @@ private:
           return z;
       }
     }
+    const double inv_alpha = 1.0 / alpha;
     for (;;) {
-      const double z =
-          a - math::log(1.0 - rng.template unit<double>()) / alpha;
+      const double e =
+          detail::mul(0.0 - math::log(1.0 - rng.template unit<double>()),
+                      inv_alpha);
+      const double z = a + e;
       if (z > b)
         continue;
-      const double diff = z - alpha;
+      const double diff = e - inv_alpha;
       if (rng.template unit<double>() <=
           math::exp(detail::mul(-0.5 * diff, diff)))
         return z;
@@ -5654,6 +6664,124 @@ private:
   double mean_, stddev_, lo_, hi_;
 };
 
+/// Log-uniform (reciprocal) distribution on [lo, hi] with 0 < lo <= hi.
+class LogUniform {
+public:
+  using result_type = double;
+  [[nodiscard]] static std::expected<LogUniform, Error> make(double lo,
+                                                             double hi) {
+    if (!detail::positive(lo) || !detail::positive(hi) || !(lo <= hi))
+      return std::unexpected{Error::out_of_range};
+    return LogUniform{lo, hi};
+  }
+  template <std::uniform_random_bit_generator G>
+  [[nodiscard]] double operator()(G &rng) const {
+    if (lo_ == hi_)
+      return lo_;
+    const double u = detail::to_unit<double>(detail::draw_u64(rng));
+    const double llo = math::log(lo_);
+    const double lhi = math::log(hi_);
+    return std::clamp(math::exp(llo + detail::mul(u, lhi - llo)), lo_, hi_);
+  }
+  [[nodiscard]] double lo() const noexcept { return lo_; }
+  [[nodiscard]] double hi() const noexcept { return hi_; }
+  friend constexpr bool operator==(const LogUniform &,
+                                   const LogUniform &) = default;
+
+private:
+  LogUniform(double lo, double hi) : lo_{lo}, hi_{hi} {}
+  double lo_, hi_;
+};
+
+/// Von Mises (circular normal) distribution on [-pi, pi) with mean direction
+/// `mu` and concentration `kappa >= 0` (Best & Fisher, 1979). kappa == 0 is
+/// uniform on [-pi, pi).
+class VonMises {
+public:
+  using result_type = double;
+  [[nodiscard]] static std::expected<VonMises, Error> make(double mu,
+                                                           double kappa) {
+    if (!detail::is_finite(mu) || !detail::valid_weight(kappa))
+      return std::unexpected{Error::out_of_range};
+    return VonMises{mu, kappa};
+  }
+  template <std::uniform_random_bit_generator G>
+  [[nodiscard]] double operator()(G &rng) const {
+    constexpr double pi = std::numbers::pi;
+    const auto wrap = [](double angle) noexcept {
+      constexpr double two_pi = 2.0 * std::numbers::pi;
+      const double n = std::floor((angle + std::numbers::pi) / two_pi);
+      return angle - detail::mul(n, two_pi);
+    };
+    if (kappa_ == 0.0) {
+      const double u = detail::to_unit<double>(detail::draw_u64(rng));
+      return wrap(detail::mul(two_pi_v(), u) - pi);
+    }
+    const double tau =
+        1.0 + std::sqrt(1.0 + detail::mul(4.0, detail::mul(kappa_, kappa_)));
+    const double rho = (tau - std::sqrt(detail::mul(2.0, tau))) /
+                       detail::mul(2.0, kappa_);
+    const double r = (1.0 + detail::mul(rho, rho)) / detail::mul(2.0, rho);
+    for (;;) {
+      const double u1 = detail::to_unit<double>(detail::draw_u64(rng));
+      const double z = math::cos(detail::mul(pi, u1));
+      const double f = (1.0 + detail::mul(r, z)) / (r + z);
+      const double c = detail::mul(kappa_, r - f);
+      const double u2 = detail::to_unit<double>(detail::draw_u64(rng));
+      if (detail::mul(c, 2.0 - c) - u2 > 0.0 ||
+          math::log(c / u2) + 1.0 - c >= 0.0) {
+        const double u3 = detail::to_unit<double>(detail::draw_u64(rng));
+        const double theta = std::acos(std::clamp(f, -1.0, 1.0));
+        return wrap(mu_ + (u3 >= 0.5 ? theta : -theta));
+      }
+    }
+  }
+  [[nodiscard]] double mu() const noexcept { return mu_; }
+  [[nodiscard]] double kappa() const noexcept { return kappa_; }
+  friend constexpr bool operator==(const VonMises &,
+                                   const VonMises &) = default;
+
+private:
+  static constexpr double two_pi_v() noexcept { return 2.0 * std::numbers::pi; }
+  VonMises(double mu, double kappa) : mu_{mu}, kappa_{kappa} {}
+  double mu_, kappa_;
+};
+
+/// Weighted mixture of distributions sharing the same result type.
+template <class Dist> class Mixture {
+public:
+  using result_type =
+      std::remove_cvref_t<std::invoke_result_t<const Dist &, DefaultRng &>>;
+
+  [[nodiscard]] static std::expected<Mixture, Error>
+  make(std::vector<Dist> components, std::vector<double> weights) {
+    if (components.empty())
+      return std::unexpected{Error::empty_range};
+    if (components.size() != weights.size())
+      return std::unexpected{Error::size_mismatch};
+    auto table = AliasTable::make(weights);
+    if (!table)
+      return std::unexpected{table.error()};
+    return Mixture{std::move(components), *std::move(table)};
+  }
+
+  template <class G>
+    requires std::invocable<const Dist &, G &>
+  [[nodiscard]] result_type operator()(G &rng) const {
+    if (components_.empty())
+      throw std::logic_error{"rnd: Mixture is empty (moved-from)"};
+    return std::invoke(components_[table_(rng)], rng);
+  }
+
+  [[nodiscard]] std::size_t size() const noexcept { return components_.size(); }
+
+private:
+  Mixture(std::vector<Dist> components, AliasTable table) noexcept
+      : components_{std::move(components)}, table_{std::move(table)} {}
+  std::vector<Dist> components_;
+  AliasTable table_;
+};
+
 } // namespace rnd::dist
 
 namespace rnd::detail {
@@ -5661,9 +6789,8 @@ namespace rnd::detail {
 // Process-wide seed shared by all thread-local generators (see
 // seed_all_threads).
 struct SharedSeed {
-  std::mutex mutex;
-  u64 master = 0;            // guarded by mutex
-  u64 next_stream = 0;       // guarded by mutex
+  u64 master = 0;            // guarded by shared_seed_mutex()
+  u64 next_stream = 0;       // guarded by shared_seed_mutex()
   std::atomic<u64> epoch{0}; // 0 means seed_all_threads was never called
 };
 
@@ -5672,33 +6799,20 @@ inline SharedSeed &shared_seed() noexcept {
   return shared;
 }
 
-// State of the calling thread's global generator.
+// State of the calling thread's global generator (lazily initialized so
+// seed() / seed_all_threads() on a fresh thread do not call entropy_seed()).
 struct ThreadState {
-  rnd::DefaultRng rng;
+  std::optional<rnd::DefaultRng> rng;
   std::uint64_t seen_epoch = 0;
+  std::uint64_t seen_fork =
+      global_fork_epoch.load(std::memory_order_relaxed);
   std::size_t scopes =
       0; // live ScopedStream objects: they defer process-wide reseeds
   bool user_seeded = false; // a seed chosen by the program survives fork()
 };
 
-// Set in the child of fork(), where only the forking thread exists.
-inline thread_local bool forked = false;
-inline thread_local std::uint64_t fork_count =
-    0; // forks in this thread's ancestry
-
 inline ThreadState &thread_state() noexcept {
-#if defined(__unix__) || defined(__APPLE__)
-  // The seed mutex is held across fork(): another thread may own it, and it
-  // would then stay locked for ever in the child.
-  static const int watching = ::pthread_atfork(
-      [] { shared_seed().mutex.lock(); }, [] { shared_seed().mutex.unlock(); },
-      [] {
-        shared_seed().mutex.unlock();
-        forked = true;
-        ++fork_count;
-      });
-  static_cast<void>(watching);
-#endif
+  ensure_atfork_registered();
   static thread_local ThreadState state;
   return state;
 }
@@ -5719,40 +6833,47 @@ export namespace rnd {
 [[nodiscard]] inline DefaultRng &global() noexcept {
   auto &state = detail::thread_state();
   auto &shared = detail::shared_seed();
-  // Relaxed is enough: the seed itself is read under the mutex, and a caller
-  // that synchronized with seed_all_threads() is guaranteed to see the new
-  // epoch.
   if (state.scopes == 0 &&
       shared.epoch.load(std::memory_order_relaxed) != state.seen_epoch) {
-    const std::scoped_lock lock{shared.mutex};
+    const std::scoped_lock lock{detail::shared_seed_mutex()};
     state.seen_epoch = shared.epoch.load(std::memory_order_relaxed);
-    state.rng = DefaultRng(stream_seed(shared.master, shared.next_stream++));
+    state.rng.emplace(stream_seed(shared.master, shared.next_stream++));
     state.user_seeded = true;
   }
-  if (detail::forked && state.scopes == 0) {
-    detail::forked =
-        false; // the child must not repeat its parent's "random" numbers
+  const std::uint64_t fork_now =
+      detail::global_fork_epoch.load(std::memory_order_relaxed);
+  if (state.seen_fork != fork_now && state.scopes == 0) {
+    state.seen_fork = fork_now;
     if (!state.user_seeded)
-      state.rng = DefaultRng(entropy_seed());
+      state.rng.emplace(entropy_seed());
   }
-  return state.rng;
+  if (!state.rng)
+    state.rng.emplace(entropy_seed());
+  return *state.rng;
 }
 
-/// Reseeds the generators of ALL threads. The caller gets stream 0; other
-/// threads get streams 1, 2, ... in the order of their next use of global().
-/// Call it while no other thread is drawing numbers. If that order depends on
-/// scheduling, results are not reproducible per task: use ScopedStream{master,
-/// task_id} instead.
+/// Reseeds the generators of ALL threads. The caller gets stream 0 (or, if
+/// inside a ScopedStream, the update is deferred until the scope exits); other
+/// threads get subsequent streams in the order of their next use of global().
 inline void seed_all_threads(std::uint64_t s) {
   auto &state = detail::thread_state(); // constructed before taking the lock
   auto &shared = detail::shared_seed();
-  const std::scoped_lock lock{shared.mutex};
+  const std::scoped_lock lock{detail::shared_seed_mutex()};
   shared.master = s;
-  // Stream 0 is claimed under the same lock that publishes the new seed.
-  shared.next_stream = 1;
-  state.rng = DefaultRng(stream_seed(s, 0));
-  state.user_seeded = true;
-  state.seen_epoch = shared.epoch.fetch_add(1, std::memory_order_release) + 1;
+  if (state.scopes == 0) {
+    // Stream 0 is claimed under the same lock that publishes the new seed.
+    shared.next_stream = 1;
+    state.rng.emplace(stream_seed(s, 0));
+    state.user_seeded = true;
+    state.seen_epoch = shared.epoch.fetch_add(1, std::memory_order_release) + 1;
+    state.seen_fork =
+        detail::global_fork_epoch.load(std::memory_order_relaxed);
+  } else {
+    // Inside a ScopedStream: leave the scope intact and let global() pick up
+    // the new epoch once all scopes exit.
+    shared.next_stream = 0;
+    shared.epoch.fetch_add(1, std::memory_order_release);
+  }
 }
 
 /// Makes global() (and every free function) of the current thread use the
@@ -5760,13 +6881,6 @@ inline void seed_all_threads(std::uint64_t s) {
 /// depend on the task, not on the thread that runs it or the order of thread
 /// creation, so they are reproducible with thread pools and job systems. Scopes
 /// nest.
-///     parallel_for(tasks, [&](std::size_t id) {
-///         const rnd::ScopedStream stream{master, id};
-///         use(rnd::integer(1, 6));
-///     });
-/// Destroy it on the thread that created it; do not hold one across co_await,
-/// and do not call seed_all_threads() inside it. (rnd::uuid_v7() stays
-/// time-based and is not reproducible.)
 class [[nodiscard]] ScopedStream {
 public:
   ScopedStream(std::uint64_t master, std::uint64_t task_id) noexcept
@@ -5774,7 +6888,7 @@ public:
         previous_user_seeded_{detail::thread_state().user_seeded} {
     auto &state = detail::thread_state();
     ++state.scopes;
-    state.rng = DefaultRng(stream_seed(master, task_id));
+    state.rng.emplace(stream_seed(master, task_id));
   }
   ~ScopedStream() {
     auto &state = detail::thread_state();
@@ -5787,7 +6901,7 @@ public:
   ScopedStream &operator=(const ScopedStream &) = delete;
 
 private:
-  DefaultRng previous_;
+  std::optional<DefaultRng> previous_;
   bool previous_user_seeded_;
 };
 
@@ -5799,12 +6913,12 @@ namespace rnd::detail {
 // threads).
 inline void set_thread_rng(const DefaultRng &rng) noexcept {
   auto &state = thread_state();
-  state.rng = rng;
+  state.rng.emplace(rng);
   state.user_seeded = true;
   // Inside a ScopedStream the previous generator comes back, still to be
   // reseeded.
   if (state.scopes == 0) {
-    forked = false;
+    state.seen_fork = global_fork_epoch.load(std::memory_order_relaxed);
     state.seen_epoch = shared_seed().epoch.load(std::memory_order_relaxed);
   }
 }
@@ -5992,16 +7106,52 @@ string_into(std::span<char> out, std::string_view chars = charset::alnum) {
 }
 inline void hex_into(std::span<char> out) { global().hex_into(out); }
 [[nodiscard]] inline Uuid uuid_v4() { return global().uuid_v4(); }
-/// Current time, strictly increasing within the calling thread.
+/// Current time, strictly increasing within the calling thread. After fork()
+/// draws fresh entropy so parent and child cannot collide even when global()
+/// was explicitly seeded.
 [[nodiscard]] inline Uuid uuid_v7() {
+  detail::ensure_atfork_registered();
   static thread_local UuidV7Generator generator;
-  static thread_local std::uint64_t seen_fork = detail::fork_count;
-  auto &rng = global(); // registers the fork handler
-  if (seen_fork != detail::fork_count) {
-    seen_fork = detail::fork_count;
+  static thread_local std::uint64_t seen_fork =
+      detail::global_fork_epoch.load(std::memory_order_relaxed);
+  const std::uint64_t fork_now =
+      detail::global_fork_epoch.load(std::memory_order_relaxed);
+  if (seen_fork != fork_now) {
+    seen_fork = fork_now;
     generator.after_fork();
+    DefaultRng fresh{entropy_seed()};
+    return generator(fresh);
   }
-  return generator(rng);
+  return generator(global());
+}
+template <class Duration>
+[[nodiscard]] inline Uuid uuid_v7(std::chrono::sys_time<Duration> time) {
+  return global().uuid_v7(time);
+}
+template <integer_type T> [[nodiscard]] inline T any() {
+  return global().any<T>();
+}
+[[nodiscard]] inline auto distinct_indices(std::uint64_t n,
+                                           std::size_t reserve_hint = 0) {
+  return global().distinct_indices(n, reserve_hint);
+}
+template <class Duration>
+[[nodiscard]] inline std::string ulid(std::chrono::sys_time<Duration> time) {
+  return global().ulid(time);
+}
+[[nodiscard]] inline Ulid ulid_monotonic() {
+  detail::ensure_atfork_registered();
+  static thread_local UlidGenerator generator;
+  static thread_local std::uint64_t seen_fork =
+      detail::global_fork_epoch.load(std::memory_order_relaxed);
+  const std::uint64_t fork_now =
+      detail::global_fork_epoch.load(std::memory_order_relaxed);
+  if (seen_fork != fork_now) {
+    seen_fork = fork_now;
+    DefaultRng fresh{entropy_seed()};
+    return generator(fresh);
+  }
+  return generator(global());
 }
 
 [[nodiscard]] inline std::int64_t dice(std::uint32_t count,
@@ -6346,6 +7496,11 @@ void run_chunks(std::uint64_t chunks, unsigned threads, const Body &body) {
   if (threads == 0)
     threads = std::max(1u, std::thread::hardware_concurrency());
   threads = std::min(threads, 1024u);
+  if (chunks <= 1 || threads == 1) {
+    for (std::uint64_t chunk = 0; chunk < chunks; ++chunk)
+      body(chunk);
+    return;
+  }
   std::atomic<std::uint64_t> next{0};
   std::atomic<bool> failed{false};
   std::exception_ptr error;
@@ -6367,18 +7522,12 @@ void run_chunks(std::uint64_t chunks, unsigned threads, const Body &body) {
     }
   };
   {
-    struct Pool { // joins even if starting a thread throws
-      std::vector<std::thread> threads;
-      ~Pool() {
-        for (auto &t : threads)
-          t.join();
-      }
-    } pool;
+    std::vector<std::jthread> pool;
     const std::uint64_t extra = std::min<std::uint64_t>(threads, chunks) - 1;
-    pool.threads.reserve(static_cast<std::size_t>(extra));
+    pool.reserve(static_cast<std::size_t>(extra));
     try {
       for (std::uint64_t i = 0; i < extra; ++i)
-        pool.threads.emplace_back(work);
+        pool.emplace_back(work);
     } catch (const std::system_error &) {
       // The system is out of threads: those already running are enough.
     }
@@ -6468,6 +7617,10 @@ template <class Fn>
     });
     for (const Part &p :
          std::span{parts}.first(static_cast<std::size_t>(count))) {
+      if (total.count == 0.0) {
+        total = p;
+        continue;
+      }
       const double n = total.count + p.count;
       const double delta = p.mean - total.mean;
       total.mean += detail::mul(delta, p.count / n);
@@ -6489,23 +7642,50 @@ template <class Fn>
 
 /// All the random streams of a game or simulation under one master seed. Each
 /// name gets its own independent stream, so drawing loot never changes what the
-/// AI does. save() / load() store every stream for save games and replays.
+/// AI does. save() / load() store every stream with a CRC-32 checksum for save
+/// games and replays.
 ///     rnd::StreamSet random{world_seed};
 ///     random["loot"].chance(0.1);
 ///     random["ai"].integer(0, 3);
 /// Not thread-safe.
-class StreamSet {
+template <std::uniform_random_bit_generator Engine = DefaultEngine>
+class BasicStreamSet {
 public:
-  explicit StreamSet(std::uint64_t master) noexcept : master_{master} {}
+  using rng_type = Rng<Engine>;
+  using engine_type = Engine;
+
+  explicit BasicStreamSet(std::uint64_t master) noexcept : master_{master} {}
 
   /// The stream of that name, created on first use. The reference stays valid.
-  [[nodiscard]] DefaultRng &operator[](std::string_view name) {
+  [[nodiscard]] rng_type &operator[](std::string_view name) {
     if (const auto found = streams_.find(name); found != streams_.end())
       return found->second;
     return streams_
         .emplace(std::string{name},
-                 DefaultRng{stream_seed(master_, seed_from(name))})
+                 rng_type{stream_seed(master_, seed_from(name))})
         .first->second;
+  }
+
+  /// Pointer to an existing stream, or nullptr if not yet created.
+  [[nodiscard]] rng_type *find(std::string_view name) noexcept {
+    const auto found = streams_.find(name);
+    return found == streams_.end() ? nullptr : &found->second;
+  }
+  [[nodiscard]] const rng_type *find(std::string_view name) const noexcept {
+    const auto found = streams_.find(name);
+    return found == streams_.end() ? nullptr : &found->second;
+  }
+
+  /// Reference to an existing stream, or std::out_of_range if absent.
+  [[nodiscard]] rng_type &at(std::string_view name) {
+    if (auto *p = find(name))
+      return *p;
+    throw std::out_of_range{"rnd::BasicStreamSet::at: unknown stream"};
+  }
+  [[nodiscard]] const rng_type &at(std::string_view name) const {
+    if (const auto *p = find(name))
+      return *p;
+    throw std::out_of_range{"rnd::BasicStreamSet::at: unknown stream"};
   }
 
   [[nodiscard]] bool contains(std::string_view name) const noexcept {
@@ -6521,6 +7701,7 @@ public:
 
   [[nodiscard]] std::uint64_t master() const noexcept { return master_; }
   [[nodiscard]] std::size_t size() const noexcept { return streams_.size(); }
+  [[nodiscard]] bool empty() const noexcept { return streams_.empty(); }
   [[nodiscard]] std::vector<std::string> names() const {
     std::vector<std::string> out;
     out.reserve(streams_.size());
@@ -6530,20 +7711,54 @@ public:
   }
   void clear() noexcept { streams_.clear(); }
 
-  /// Text form: "rnd1:<master>" then ";<name length>:<name><state>" per stream.
-  [[nodiscard]] std::string save() const {
-    std::string out = std::format("rnd1:{:016x}", master_);
+  [[nodiscard]] auto begin() noexcept { return streams_.begin(); }
+  [[nodiscard]] auto end() noexcept { return streams_.end(); }
+  [[nodiscard]] auto begin() const noexcept { return streams_.begin(); }
+  [[nodiscard]] auto end() const noexcept { return streams_.end(); }
+  [[nodiscard]] auto cbegin() const noexcept { return streams_.cbegin(); }
+  [[nodiscard]] auto cend() const noexcept { return streams_.cend(); }
+
+  friend bool operator==(const BasicStreamSet &a,
+                         const BasicStreamSet &b) = default;
+
+  /// Text form: "rnd2:<master>", then ";<name length>:<name><state>" per
+  /// stream, then ":<crc32>".
+  [[nodiscard]] std::string save() const
+    requires(detail::word_serializable<Engine> && !rng_type::is_secure)
+  {
+    std::string out = std::format("rnd2:{:016x}", master_);
     for (const auto &[name, rng] : streams_)
       out += std::format(";{}:{}{}", name.size(), name, rng.save());
+    const std::uint32_t sum = detail::crc32(out);
+    out += std::format(":{:08x}", sum);
     return out;
   }
 
-  [[nodiscard]] static std::expected<StreamSet, Error>
-  load(std::string_view text) {
+  [[nodiscard]] static std::expected<BasicStreamSet, Error>
+  load(std::string_view text)
+    requires(detail::word_serializable<Engine> && !rng_type::is_secure)
+  {
     const auto fail = [] { return std::unexpected{Error::parse_error}; };
+    if (!text.starts_with("rnd2:") || text.size() < 30)
+      return fail();
+    // Trailing ":<8 hex crc32>".
+    if (text[text.size() - 9] != ':')
+      return fail();
+    std::uint32_t stored_crc = 0;
+    for (const char c : text.substr(text.size() - 8)) {
+      const int digit = detail::hex_value(c);
+      if (digit < 0)
+        return fail();
+      stored_crc = (stored_crc << 4) | static_cast<std::uint32_t>(digit);
+    }
+    const std::string_view payload = text.substr(0, text.size() - 9);
+    if (stored_crc != detail::crc32(payload))
+      return std::unexpected{Error::invalid_state};
+    text = payload;
+
     const std::size_t state_length =
-        DefaultRng{std::uint64_t{0}}.save().size(); // fixed per engine
-    if (!text.starts_with("rnd1:") || text.size() < 21)
+        rng_type{std::uint64_t{0}}.save().size(); // fixed per engine
+    if (text.size() < 21)
       return fail();
     std::uint64_t master = 0;
     for (const char c : text.substr(5, 16)) {
@@ -6552,7 +7767,7 @@ public:
         return fail();
       master = (master << 4) | static_cast<std::uint64_t>(digit);
     }
-    StreamSet set{master};
+    BasicStreamSet set{master};
     text.remove_prefix(21);
     while (!text.empty()) {
       if (text.front() != ';')
@@ -6573,7 +7788,7 @@ public:
       text.remove_prefix(digits + 1);
       if (text.size() < state_length || length > text.size() - state_length)
         return fail();
-      DefaultRng rng{std::uint64_t{0}};
+      rng_type rng{std::uint64_t{0}};
       if (const auto loaded = rng.load(text.substr(length, state_length));
           !loaded)
         return std::unexpected{loaded.error()};
@@ -6587,8 +7802,10 @@ public:
 
 private:
   std::uint64_t master_;
-  std::map<std::string, DefaultRng, std::less<>> streams_;
+  std::map<std::string, rng_type, std::less<>> streams_;
 };
+
+using StreamSet = BasicStreamSet<DefaultEngine>;
 
 // ------------------------------------------------------------- dice
 // expressions --
@@ -6665,17 +7882,28 @@ class DiceExpression {
 public:
   [[nodiscard]] static std::expected<DiceExpression, Error>
   parse(std::string_view text) {
+    const auto trim = [](std::string_view &s) noexcept {
+      while (!s.empty() && (s.front() == ' ' || s.front() == '\t'))
+        s.remove_prefix(1);
+      while (!s.empty() && (s.back() == ' ' || s.back() == '\t'))
+        s.remove_suffix(1);
+    };
     DiceExpression out;
     int sign = 1;
+    trim(text);
+    if (!text.empty() && (text.front() == '+' || text.front() == '-')) {
+      sign = text.front() == '-' ? -1 : 1;
+      text.remove_prefix(1);
+      trim(text);
+      if (text.empty())
+        return std::unexpected{Error::parse_error};
+    }
     for (std::size_t terms = 1;; ++terms) {
       if (terms > 32)
         return std::unexpected{Error::out_of_range};
       const std::size_t end = text.find_first_of("+-");
       std::string_view term = text.substr(0, end);
-      while (!term.empty() && (term.front() == ' ' || term.front() == '\t'))
-        term.remove_prefix(1);
-      while (!term.empty() && (term.back() == ' ' || term.back() == '\t'))
-        term.remove_suffix(1);
+      trim(term);
       if (term.empty())
         return std::unexpected{Error::parse_error};
       if (term.find_first_of("dD") != std::string_view::npos) {
@@ -6699,6 +7927,25 @@ public:
       sign = text[end] == '-' ? -1 : 1;
       text.remove_prefix(end + 1);
     }
+  }
+
+  /// Canonical string form (round-trips through DiceExpression::parse()).
+  [[nodiscard]] std::string to_string() const {
+    std::string out;
+    for (const auto &[spec, sign] : dice_) {
+      if (out.empty()) {
+        if (sign < 0)
+          out += '-';
+      } else {
+        out += sign < 0 ? '-' : '+';
+      }
+      out += spec.to_string();
+    }
+    if (out.empty())
+      out += std::format("{}", constant_);
+    else if (constant_ != 0)
+      out += std::format("{:+}", constant_);
+    return out;
   }
 
   template <std::uniform_random_bit_generator Engine>
@@ -6981,11 +8228,17 @@ fill_noise_2d(R &&out, std::size_t width, std::ranges::range_value_t<R> x0,
       detail::chunk_count(size), threads, [&](std::uint64_t chunk) {
         const std::uint64_t begin = chunk * detail::chunk_size;
         const std::uint64_t end = std::min(begin + detail::chunk_size, size);
+        std::uint64_t col = begin % width;
+        std::uint64_t row = begin / width;
         for (std::uint64_t i = begin; i < end; ++i) {
-          const F x = x0 + detail::mul(static_cast<F>(i % width), step);
-          const F y = y0 + detail::mul(static_cast<F>(i / width), step);
+          const F x = x0 + detail::mul(static_cast<F>(col), step);
+          const F y = y0 + detail::mul(static_cast<F>(row), step);
           first[static_cast<std::ranges::range_difference_t<R>>(i)] =
               static_cast<F>(std::invoke(noise, x, y));
+          if (++col == width) {
+            col = 0;
+            ++row;
+          }
         }
       });
   return {};
@@ -7141,8 +8394,12 @@ public:
 
   [[nodiscard]] double area() const noexcept { return index_.total(); }
 
+  [[nodiscard]] bool empty() const noexcept { return triangles_.empty(); }
+
   template <std::uniform_random_bit_generator Engine>
   [[nodiscard]] Point operator()(Rng<Engine> &rng) const {
+    if (triangles_.empty())
+      throw std::logic_error{"rnd::Polygon is empty (moved-from)"};
     const auto &t = triangles_[*index_(rng)];
     return rng.in_triangle(t[0], t[1], t[2]);
   }
@@ -7199,6 +8456,29 @@ sobol_point(std::uint64_t index, std::uint64_t scramble = 0) noexcept {
     y ^= stream_seed(scramble, 1);
   }
   return {detail::to_unit<double>(x), detail::to_unit<double>(y)};
+}
+
+/// Point `index` of a `dim`-dimensional Halton sequence in [0, 1)^dim (1 <= dim
+/// <= 32), using the first 32 prime bases. Optional `scramble` applies a Cranley-
+/// Patterson shift per dimension. Error::out_of_range unless 1 <= dim <= 32.
+[[nodiscard]] inline std::expected<std::vector<double>, Error>
+halton_nd(std::uint64_t index, std::size_t dim, std::uint64_t scramble = 0) {
+  constexpr std::array<std::uint32_t, 32> primes{
+      2,  3,  5,  7,  11, 13, 17, 19, 23, 29, 31, 37, 41, 43,  47,  53,
+      59, 61, 67, 71, 73, 79, 83, 89, 97, 101, 103, 107, 109, 113, 127, 131};
+  if (dim == 0 || dim > primes.size())
+    return std::unexpected{Error::out_of_range};
+  std::vector<double> out(dim);
+  for (std::size_t d = 0; d < dim; ++d) {
+    double v = halton(index, primes[d]);
+    if (scramble != 0) {
+      v += detail::to_unit<double>(stream_seed(scramble, d));
+      if (v >= 1.0)
+        v -= 1.0;
+    }
+    out[d] = v;
+  }
+  return out;
 }
 
 // ------------------------------------------------------------ more
@@ -7264,9 +8544,28 @@ public:
   [[nodiscard]] std::size_t size() const noexcept { return mean_.size(); }
 
   /// Writes one sample without allocating. out.size() must equal size().
+  template <std::uniform_random_bit_generator G>
+  [[nodiscard]] std::expected<void, Error>
+  sample_into(G &rng, std::span<double> out) const {
+    if constexpr (detail::is_rnd_rng_v<std::remove_cvref_t<G>>)
+      return sample_into_rng(rng, out);
+    else {
+      Rng<detail::RefEngine<G>> w{detail::RefEngine<G>{&rng}};
+      return sample_into_rng(w, out);
+    }
+  }
+
+  template <std::uniform_random_bit_generator G>
+  [[nodiscard]] std::vector<double> operator()(G &rng) const {
+    std::vector<double> out(size());
+    static_cast<void>(sample_into(rng, out)); // the size matches
+    return out;
+  }
+
+private:
   template <std::uniform_random_bit_generator E>
   [[nodiscard]] std::expected<void, Error>
-  sample_into(Rng<E> &rng, std::span<double> out) const {
+  sample_into_rng(Rng<E> &rng, std::span<double> out) const {
     const std::size_t n = size();
     if (out.size() != n)
       return std::unexpected{Error::size_mismatch};
@@ -7280,15 +8579,6 @@ public:
     }
     return {};
   }
-
-  template <std::uniform_random_bit_generator E>
-  [[nodiscard]] std::vector<double> operator()(Rng<E> &rng) const {
-    std::vector<double> out(size());
-    static_cast<void>(sample_into(rng, out)); // the size matches
-    return out;
-  }
-
-private:
   MultivariateNormal(std::vector<double> mean, std::vector<double> lower)
       : mean_{std::move(mean)}, lower_{std::move(lower)} {}
   std::vector<double> mean_, lower_;
@@ -7355,13 +8645,34 @@ public:
   }
 
   /// The value below which a fraction u (clamped to [0, 1]) of the mass lies.
+  /// Returns NaN if the distribution is empty (moved-from).
   [[nodiscard]] double quantile(double u) const noexcept {
     if (u != u)
       return u;
+    if (segments_.empty())
+      return std::numeric_limits<double>::quiet_NaN();
     const double total = segments_.back().cumulative;
-    double target = detail::mul(std::clamp(u, 0.0, 1.0), total);
-    if (target >= total)
-      target = std::nextafter(total, 0.0);
+    const double uc = std::clamp(u, 0.0, 1.0);
+    if (uc >= 1.0) {
+      // Last segment with positive mass, avoiding nextafter(denorm_min, 0)==0.
+      for (auto it = segments_.end(); it-- != segments_.begin();) {
+        const double before =
+            it == segments_.begin() ? 0.0 : std::prev(it)->cumulative;
+        if (it->cumulative > before)
+          return it->hi;
+      }
+      return segments_.back().hi;
+    }
+    double target = detail::mul(uc, total);
+    if (target >= total) {
+      for (auto it = segments_.end(); it-- != segments_.begin();) {
+        const double before =
+            it == segments_.begin() ? 0.0 : std::prev(it)->cumulative;
+        if (it->cumulative > before)
+          return it->hi;
+      }
+      return segments_.back().hi;
+    }
     const auto it =
         std::ranges::upper_bound(segments_, target, {}, &Segment::cumulative);
     const double before =
@@ -7428,6 +8739,31 @@ permuted_index(std::uint64_t index, std::uint64_t size,
   return index;
 }
 
+/// Inverse of permuted_index(): returns the original index such that
+/// permuted_index(result, size, seed) == permuted. Error::out_of_range if
+/// permuted >= size.
+[[nodiscard]] constexpr std::expected<std::uint64_t, Error>
+inverse_permuted_index(std::uint64_t permuted, std::uint64_t size,
+                       std::uint64_t seed) noexcept {
+  if (permuted >= size)
+    return std::unexpected{Error::out_of_range};
+  const int half =
+      std::max(1, (static_cast<int>(std::bit_width(size - 1)) + 1) / 2);
+  const std::uint64_t mask = (std::uint64_t{1} << half) - 1;
+  do {
+    std::uint64_t left = permuted >> half, right = permuted & mask;
+    for (std::uint64_t round = 6; round-- > 0;) {
+      const std::uint64_t prev_right = left;
+      const std::uint64_t prev_left =
+          right ^ (stream_seed(stream_seed(seed, round), prev_right) & mask);
+      left = prev_left;
+      right = prev_right;
+    }
+    permuted = (left << half) | right;
+  } while (permuted >= size);
+  return permuted;
+}
+
 // ------------------------------------------------------------------- reservoir
 // --
 
@@ -7442,10 +8778,11 @@ template <class T> class Reservoir {
 public:
   explicit Reservoir(std::size_t capacity) noexcept : capacity_{capacity} {}
 
-  /// Offers an item. A zero weight is never kept. Error::invalid_weight for a
-  /// negative or non-finite weight.
-  template <std::uniform_random_bit_generator G>
-  [[nodiscard]] std::expected<void, Error> add(G &g, T item,
+  /// Offers an item without copying or moving it if rejected. A zero weight is
+  /// never kept. Error::invalid_weight for a negative or non-finite weight.
+  template <std::uniform_random_bit_generator G, class U = T>
+    requires std::constructible_from<T, U> && std::assignable_from<T &, U>
+  [[nodiscard]] std::expected<void, Error> add(G &g, U &&item,
                                                double weight = 1.0) {
     if (!detail::valid_weight(weight))
       return std::unexpected{Error::invalid_weight};
@@ -7454,10 +8791,10 @@ public:
     const double key =
         math::log(-math::log(detail::open_unit(detail::draw_u64(g)))) -
         math::log(weight);
-    // Whatever can throw (a move of T, an allocation) comes before the heap
+    // Whatever can throw (copy/move of T, allocation) comes before the heap
     // changes.
     if (items_.size() < capacity_) {
-      items_.push_back(std::move(item));
+      items_.emplace_back(std::forward<U>(item));
       try {
         heap_.push_back({key, items_.size() - 1});
       } catch (...) {
@@ -7466,7 +8803,7 @@ public:
       }
       std::ranges::push_heap(heap_);
     } else if (key < heap_.front().first) { // replaces the worst one
-      items_[heap_.front().second] = std::move(item);
+      items_[heap_.front().second] = std::forward<U>(item);
       std::ranges::pop_heap(heap_);
       heap_.back().first = key;
       std::ranges::push_heap(heap_);
@@ -7551,23 +8888,48 @@ private:
 // ------------------------------------------------------------------ curl noise
 // --
 
-/// A divergence-free flow field (the curl of Perlin noise): particles driven by
-/// it swirl without bunching up. Invalid coordinates give NaN or zero.
+/// A divergence-free flow field (the exact analytic curl of 2D Perlin noise):
+/// particles driven by it swirl without bunching up. Accurate across the full
+/// noise domain (no finite-difference loss or boundary jumps). Invalid
+/// coordinates give NaN or zero.
 template <std::floating_point F = double>
 [[nodiscard]] constexpr std::array<F, 2>
 curl_noise_2d(F x, F y, std::uint64_t seed = 0) noexcept {
-  if (!detail::noise_domain(x) ||
-      !detail::noise_domain(y)) { // also keeps the cast below in range
+  if (!detail::noise_domain(x) || !detail::noise_domain(y)) {
     const F v = detail::noise_invalid<F>(x, y);
     return {v, v};
   }
-  const double px = static_cast<double>(x), py = static_cast<double>(y),
-               h = 0x1p-12;
-  const double dx =
-      perlin_noise_2d(px + h, py, seed) - perlin_noise_2d(px - h, py, seed);
-  const double dy =
-      perlin_noise_2d(px, py + h, seed) - perlin_noise_2d(px, py - h, seed);
-  return {static_cast<F>(dy / (2 * h)), static_cast<F>(-dx / (2 * h))};
+  const std::int64_t x0 = detail::floor_int(x), y0 = detail::floor_int(y);
+  const double fx = static_cast<double>(x) - static_cast<double>(x0);
+  const double fy = static_cast<double>(y) - static_cast<double>(y0);
+  const double u = detail::fade(fx), du = detail::fade_deriv(fx);
+  const double v = detail::fade(fy), dv = detail::fade_deriv(fy);
+  const auto corner = [&](int i, int j) noexcept {
+    const std::uint64_t h =
+        stream_seed(stream_seed(seed, static_cast<std::uint64_t>(x0 + i)),
+                    static_cast<std::uint64_t>(y0 + j));
+    const auto g = detail::grad2_vec<double>(static_cast<std::size_t>(h >> 61));
+    const double dx = fx - static_cast<double>(i);
+    const double dy = fy - static_cast<double>(j);
+    const double dot = detail::mul(g[0], dx) + detail::mul(g[1], dy);
+    return std::array<double, 3>{dot, g[0], g[1]};
+  };
+  const auto c00 = corner(0, 0), c10 = corner(1, 0);
+  const auto c01 = corner(0, 1), c11 = corner(1, 1);
+  const double bottom = detail::lerp_fast(c00[0], c10[0], u);
+  const double top = detail::lerp_fast(c01[0], c11[0], u);
+  const double db_dx =
+      detail::lerp_fast(c00[1], c10[1], u) + detail::mul(du, c10[0] - c00[0]);
+  const double dt_dx =
+      detail::lerp_fast(c01[1], c11[1], u) + detail::mul(du, c11[0] - c01[0]);
+  const double db_dy = detail::lerp_fast(c00[2], c10[2], u);
+  const double dt_dy = detail::lerp_fast(c01[2], c11[2], u);
+  const double dn_dx =
+      detail::mul(detail::lerp_fast(db_dx, dt_dx, v), std::numbers::sqrt2);
+  const double dn_dy =
+      detail::mul(detail::lerp_fast(db_dy, dt_dy, v) + detail::mul(dv, top - bottom),
+                  std::numbers::sqrt2);
+  return {static_cast<F>(dn_dy), static_cast<F>(-dn_dx)};
 }
 
 // ------------------------------------------------------------- stable buckets
@@ -7613,29 +8975,35 @@ assign_bucket(std::string_view user, std::string_view experiment,
 // ------------------------------------------------------------------- backoff
 // --
 
-/// Retry delays: exponential backoff with full jitter, so that clients which
-/// failed together do not retry together. Delay n is uniform in [0, min(cap,
-/// base * 2^n)].
-class Backoff {
+/// Retry delays: exponential backoff with jitter, so that clients which failed
+/// together do not retry together.
+/// Full jitter: uniform in [0, min(cap, base * factor^n)].
+/// Equal jitter: uniform in [limit / 2, limit].
+/// Decorrelated jitter (AWS): uniform in [base, min(cap, prev * 3)].
+template <class Dur = std::chrono::milliseconds> class BasicBackoff {
 public:
-  using Duration = std::chrono::milliseconds;
+  using Duration = Dur;
 
-  /// Error::out_of_range unless 0 < base <= cap.
-  [[nodiscard]] static std::expected<Backoff, Error> make(Duration base,
-                                                          Duration cap) {
-    if (base.count() <= 0 || cap < base)
+  /// Error::out_of_range unless 0 < base <= cap and factor >= 1.0 (finite).
+  [[nodiscard]] static std::expected<BasicBackoff, Error>
+  make(Duration base, Duration cap, double factor = 2.0,
+       std::uint32_t max_attempts = std::numeric_limits<std::uint32_t>::max()) {
+    if (base.count() <= 0 || cap < base || !(factor >= 1.0) ||
+        !detail::is_finite(factor))
       return std::unexpected{Error::out_of_range};
-    return Backoff{base, cap};
+    return BasicBackoff{base, cap, factor, max_attempts};
   }
 
   template <std::uniform_random_bit_generator G>
   [[nodiscard]] Duration next(G &g) {
     const auto limit = current_limit();
-    if (attempts_ != std::numeric_limits<std::uint32_t>::max())
+    if (attempts_ < max_attempts_)
       ++attempts_;
     const auto drawn =
         detail::bounded(g, static_cast<std::uint64_t>(limit) + 1);
-    return Duration{static_cast<Duration::rep>(drawn)};
+    const Duration delay{static_cast<typename Duration::rep>(drawn)};
+    last_delay_ = delay;
+    return delay;
   }
   [[nodiscard]] Duration next() { return next(global()); }
 
@@ -7644,31 +9012,81 @@ public:
   template <std::uniform_random_bit_generator G>
   [[nodiscard]] Duration next_equal_jitter(G &g) {
     const auto limit = current_limit();
-    if (attempts_ != std::numeric_limits<std::uint32_t>::max())
+    if (attempts_ < max_attempts_)
       ++attempts_;
     const auto half = limit / 2;
     const auto span = static_cast<std::uint64_t>(limit - half) + 1;
-    const auto drawn = half + static_cast<Duration::rep>(detail::bounded(g, span));
-    return Duration{drawn};
+    const auto drawn =
+        half + static_cast<typename Duration::rep>(detail::bounded(g, span));
+    const Duration delay{drawn};
+    last_delay_ = delay;
+    return delay;
   }
   [[nodiscard]] Duration next_equal_jitter() {
     return next_equal_jitter(global());
   }
 
-  void reset() noexcept { attempts_ = 0; } ///< call after a success
+  /// Decorrelated jitter (AWS): uniform in [base, min(cap, last_delay * 3)].
+  template <std::uniform_random_bit_generator G>
+  [[nodiscard]] Duration next_decorrelated_jitter(G &g) {
+    if (attempts_ < max_attempts_)
+      ++attempts_;
+    const auto base = base_.count();
+    const auto cap = cap_.count();
+    const auto prev = last_delay_.count() > base ? last_delay_.count() : base;
+    const auto upper = prev > cap / 3 ? cap : prev * 3;
+    const auto span = static_cast<std::uint64_t>(upper - base) + 1;
+    const auto drawn =
+        base + static_cast<typename Duration::rep>(detail::bounded(g, span));
+    const Duration delay{drawn};
+    last_delay_ = delay;
+    return delay;
+  }
+  [[nodiscard]] Duration next_decorrelated_jitter() {
+    return next_decorrelated_jitter(global());
+  }
+
+  void reset() noexcept {
+    attempts_ = 0;
+    last_delay_ = base_;
+  } ///< call after a success
   [[nodiscard]] std::uint32_t attempts() const noexcept { return attempts_; }
+  [[nodiscard]] std::uint32_t max_attempts() const noexcept {
+    return max_attempts_;
+  }
+  [[nodiscard]] bool exhausted() const noexcept {
+    return attempts_ >= max_attempts_;
+  }
+  [[nodiscard]] double factor() const noexcept { return factor_; }
 
 private:
-  Backoff(Duration base, Duration cap) noexcept : base_{base}, cap_{cap} {}
-  [[nodiscard]] Duration::rep current_limit() const noexcept {
-    auto limit = base_.count();
-    for (std::uint32_t i = 0; i < attempts_ && limit < cap_.count(); ++i)
-      limit = limit > cap_.count() / 2 ? cap_.count() : limit * 2;
-    return limit;
+  BasicBackoff(Duration base, Duration cap, double factor,
+               std::uint32_t max_attempts) noexcept
+      : base_{base}, cap_{cap}, last_delay_{base}, factor_{factor},
+        max_attempts_{max_attempts} {}
+  [[nodiscard]] typename Duration::rep current_limit() const noexcept {
+    const auto cap = cap_.count();
+    if (factor_ == 2.0) {
+      auto limit = base_.count();
+      for (std::uint32_t i = 0; i < attempts_ && limit < cap; ++i)
+        limit = limit > cap / 2 ? cap : limit * 2;
+      return limit;
+    }
+    const double scaled =
+        detail::mul(static_cast<double>(base_.count()),
+                    std::pow(factor_, static_cast<double>(attempts_)));
+    if (!(scaled < static_cast<double>(cap)))
+      return cap;
+    return std::max(base_.count(),
+                    static_cast<typename Duration::rep>(std::floor(scaled)));
   }
-  Duration base_, cap_;
+  Duration base_, cap_, last_delay_;
+  double factor_;
+  std::uint32_t max_attempts_;
   std::uint32_t attempts_ = 0;
 };
+
+using Backoff = BasicBackoff<std::chrono::milliseconds>;
 
 // --------------------------------------------------------------- mesh surface
 // --
@@ -7743,8 +9161,12 @@ public:
 
   [[nodiscard]] double area() const noexcept { return index_.total(); }
 
+  [[nodiscard]] bool empty() const noexcept { return corners_.empty(); }
+
   template <std::uniform_random_bit_generator Engine>
   [[nodiscard]] Hit operator()(Rng<Engine> &rng) const {
+    if (corners_.empty())
+      throw std::logic_error{"rnd::MeshSampler is empty (moved-from)"};
     const std::size_t picked = *index_(rng); // the total is positive
     const auto &c = corners_[picked];
     double u = rng.template unit<double>(), v = rng.template unit<double>();
@@ -7777,8 +9199,10 @@ template <std::floating_point F = double>
                                           unsigned octaves = 4) noexcept {
   if (!detail::noise_domain(x) || !detail::noise_domain(y))
     return detail::noise_invalid<F>(x, y);
+  if (octaves == 0)
+    return F{0};
   F sum = 0, amplitude = 1, norm = 0;
-  for (unsigned i = 0; i < std::clamp(octaves, 1u, 32u); ++i) {
+  for (unsigned i = 0; i < std::min(octaves, 32u); ++i) {
     if (!detail::noise_domain(x) || !detail::noise_domain(y))
       break; // would count as a flat ridge
     const F n = perlin_noise_2d(x, y, stream_seed(seed, i));
@@ -7795,7 +9219,22 @@ template <std::floating_point F = double>
 // ------------------------------------------------------- C++23 range adaptors
 // --
 
-/// auto s = v | rnd::shuffled;   // a shuffled copy
+/// auto s = v | rnd::shuffled;       // a shuffled copy using global()
+/// auto s = v | rnd::shuffled(rng);  // a shuffled copy using rng
+template <class G>
+struct ShuffledWithFn
+    : std::ranges::range_adaptor_closure<ShuffledWithFn<G>> {
+  G *rng;
+  explicit constexpr ShuffledWithFn(G &r) noexcept : rng{&r} {}
+
+  template <std::ranges::input_range R>
+  [[nodiscard]] auto operator()(R &&r) const {
+    auto v = std::forward<R>(r) | std::ranges::to<std::vector>();
+    rng->shuffle(v);
+    return v;
+  }
+};
+
 struct ShuffledFn : std::ranges::range_adaptor_closure<ShuffledFn> {
   template <std::ranges::input_range R>
   [[nodiscard]] auto operator()(R &&r) const {
@@ -7803,10 +9242,29 @@ struct ShuffledFn : std::ranges::range_adaptor_closure<ShuffledFn> {
     global().shuffle(v);
     return v;
   }
+  template <std::uniform_random_bit_generator E>
+  [[nodiscard]] constexpr ShuffledWithFn<Rng<E>>
+  operator()(Rng<E> &rng) const noexcept {
+    return ShuffledWithFn<Rng<E>>{rng};
+  }
 };
 inline constexpr ShuffledFn shuffled{};
 
-/// auto s = v | rnd::sampled(3);  // 3 elements from distinct positions
+/// auto s = v | rnd::sampled(3);       // 3 distinct elements using global()
+/// auto s = v | rnd::sampled(3, rng);  // 3 distinct elements using rng
+template <class G>
+struct SampledWithFn : std::ranges::range_adaptor_closure<SampledWithFn<G>> {
+  std::size_t count;
+  G *rng;
+  explicit constexpr SampledWithFn(std::size_t n, G &r) noexcept
+      : count{n}, rng{&r} {}
+
+  template <std::ranges::input_range R>
+  [[nodiscard]] auto operator()(R &&r) const {
+    return rng->sample(std::forward<R>(r), count);
+  }
+};
+
 struct SampledFn : std::ranges::range_adaptor_closure<SampledFn> {
   std::size_t count;
   explicit constexpr SampledFn(std::size_t n) noexcept : count{n} {}
@@ -7819,17 +9277,48 @@ struct SampledFn : std::ranges::range_adaptor_closure<SampledFn> {
 [[nodiscard]] constexpr SampledFn sampled(std::size_t count) noexcept {
   return SampledFn{count};
 }
+template <std::uniform_random_bit_generator E>
+[[nodiscard]] constexpr SampledWithFn<Rng<E>>
+sampled(std::size_t count, Rng<E> &rng) noexcept {
+  return SampledWithFn<Rng<E>>{count, rng};
+}
 
-/// auto x = v | rnd::picked;      // std::expected<value, Error>
+/// auto x = v | rnd::picked;       // std::expected<value, Error> via global()
+/// auto x = v | rnd::picked(rng);  // std::expected<value, Error> via rng
+template <class G>
+struct PickedWithFn : std::ranges::range_adaptor_closure<PickedWithFn<G>> {
+  G *rng;
+  explicit constexpr PickedWithFn(G &r) noexcept : rng{&r} {}
+
+  template <std::ranges::input_range R>
+  [[nodiscard]] auto operator()(R &&r) const {
+    return rng->choice(std::forward<R>(r));
+  }
+};
+
 struct PickedFn : std::ranges::range_adaptor_closure<PickedFn> {
   template <std::ranges::input_range R>
   [[nodiscard]] auto operator()(R &&r) const {
     return global().choice(std::forward<R>(r));
   }
+  template <std::uniform_random_bit_generator E>
+  [[nodiscard]] constexpr PickedWithFn<Rng<E>>
+  operator()(Rng<E> &rng) const noexcept {
+    return PickedWithFn<Rng<E>>{rng};
+  }
 };
 inline constexpr PickedFn picked{};
 
 } // namespace rnd
+
+/// std::format("{}", *rnd::DiceExpression::parse("2d6+3"))
+template <>
+struct std::formatter<rnd::DiceExpression> : std::formatter<std::string_view> {
+  template <class Context>
+  auto format(const rnd::DiceExpression &expr, Context &ctx) const {
+    return std::formatter<std::string_view>::format(expr.to_string(), ctx);
+  }
+};
 
 export namespace rnd {
 
@@ -7838,8 +9327,22 @@ export namespace rnd {
 
 /// Deals every item exactly once in random order, then starts over (the Tetris
 /// "7-bag"). With unique items the same one can appear at most twice in a row.
-template <std::copy_constructible T> class ShuffleBag {
+template <class T> class ShuffleBag {
 public:
+  ShuffleBag(const ShuffleBag &) = default;
+  ShuffleBag &operator=(const ShuffleBag &) = default;
+  ShuffleBag(ShuffleBag &&other) noexcept
+      : items_{std::move(other.items_)}, order_{std::move(other.order_)},
+        position_{std::exchange(other.position_, 0)} {}
+  ShuffleBag &operator=(ShuffleBag &&other) noexcept {
+    if (this != &other) {
+      items_ = std::move(other.items_);
+      order_ = std::move(other.order_);
+      position_ = std::exchange(other.position_, 0);
+    }
+    return *this;
+  }
+
   [[nodiscard]] static std::expected<ShuffleBag, Error>
   make(std::vector<T> items) {
     if (items.empty())
@@ -7847,8 +9350,28 @@ public:
     return ShuffleBag{std::move(items)};
   }
 
-  /// O(1): one step of an incremental Fisher-Yates shuffle.
-  template <std::uniform_random_bit_generator G> [[nodiscard]] T next(G &g) {
+  /// O(1): one step of an incremental Fisher-Yates shuffle returning a
+  /// reference (also supports move-only or heavy T).
+  template <std::uniform_random_bit_generator G>
+  [[nodiscard]] const T &next_ref(G &g) {
+    if (items_.empty())
+      throw std::logic_error{"rnd::ShuffleBag is empty (moved-from)"};
+    const std::size_t start = position_ == items_.size() ? 0 : position_;
+    const auto j = start + static_cast<std::size_t>(
+                               detail::bounded(g, items_.size() - start));
+    std::swap(order_[start], order_[j]);
+    position_ = start + 1;
+    return items_[order_[start]];
+  }
+  [[nodiscard]] const T &next_ref() { return next_ref(global()); }
+
+  /// O(1): one step of an incremental Fisher-Yates shuffle returning a copy.
+  template <std::uniform_random_bit_generator G>
+  [[nodiscard]] T next(G &g)
+    requires std::copy_constructible<T>
+  {
+    if (items_.empty())
+      throw std::logic_error{"rnd::ShuffleBag is empty (moved-from)"};
     // The copy of T is the last thing that can throw: the position moves after
     // it.
     const std::size_t start = position_ == items_.size() ? 0 : position_;
@@ -7859,13 +9382,18 @@ public:
     position_ = start + 1;
     return dealt;
   }
-  [[nodiscard]] T next() { return next(global()); }
+  [[nodiscard]] T next()
+    requires std::copy_constructible<T>
+  {
+    return next(global());
+  }
 
   /// Items left before the bag is refilled.
   [[nodiscard]] std::size_t remaining() const noexcept {
     return items_.size() - position_;
   }
   [[nodiscard]] std::size_t size() const noexcept { return items_.size(); }
+  [[nodiscard]] bool empty() const noexcept { return items_.empty(); }
   /// Refills the bag so the next deal draws from all items again.
   void reset() noexcept { position_ = 0; }
 
@@ -7909,6 +9437,19 @@ private:
 /// self-loop).
 class MarkovChain {
 public:
+  MarkovChain(const MarkovChain &) = default;
+  MarkovChain &operator=(const MarkovChain &) = default;
+  MarkovChain(MarkovChain &&other) noexcept
+      : rows_{std::move(other.rows_)},
+        state_{std::exchange(other.state_, 0)} {}
+  MarkovChain &operator=(MarkovChain &&other) noexcept {
+    if (this != &other) {
+      rows_ = std::move(other.rows_);
+      state_ = std::exchange(other.state_, 0);
+    }
+    return *this;
+  }
+
   [[nodiscard]] static std::expected<MarkovChain, Error>
   make(const std::vector<std::vector<double>> &matrix, std::size_t start = 0) {
     if (matrix.empty())
@@ -7935,6 +9476,7 @@ public:
 
   [[nodiscard]] std::size_t state() const noexcept { return state_; }
   [[nodiscard]] std::size_t size() const noexcept { return rows_.size(); }
+  [[nodiscard]] bool empty() const noexcept { return rows_.empty(); }
 
   [[nodiscard]] std::expected<void, Error>
   set_state(std::size_t state) noexcept {
@@ -7946,6 +9488,8 @@ public:
 
   /// Moves to the next state and returns it. O(1).
   template <std::uniform_random_bit_generator G> std::size_t next(G &g) {
+    if (rows_.empty())
+      throw std::logic_error{"rnd::MarkovChain is empty (moved-from)"};
     return state_ = rows_[state_](g);
   }
   std::size_t next() { return next(global()); }
@@ -7954,7 +9498,94 @@ private:
   MarkovChain(std::vector<AliasTable> rows, std::size_t start) noexcept
       : rows_{std::move(rows)}, state_{start} {}
   std::vector<AliasTable> rows_;
-  std::size_t state_;
+  std::size_t state_ = 0;
+};
+
+/// Sparse Markov chain using adjacency lists + O(1) AliasTable per state.
+/// Ideal for large graphs where most transition probabilities are zero.
+class SparseMarkovChain {
+public:
+  using Edge = std::pair<std::size_t, double>; ///< {target_state, weight}
+
+  SparseMarkovChain(const SparseMarkovChain &) = default;
+  SparseMarkovChain &operator=(const SparseMarkovChain &) = default;
+  SparseMarkovChain(SparseMarkovChain &&other) noexcept
+      : rows_{std::move(other.rows_)},
+        state_{std::exchange(other.state_, 0)} {}
+  SparseMarkovChain &operator=(SparseMarkovChain &&other) noexcept {
+    if (this != &other) {
+      rows_ = std::move(other.rows_);
+      state_ = std::exchange(other.state_, 0);
+    }
+    return *this;
+  }
+
+  [[nodiscard]] static std::expected<SparseMarkovChain, Error>
+  make(const std::vector<std::vector<Edge>> &adjacency,
+       std::size_t start = 0) {
+    const std::size_t n = adjacency.size();
+    if (n == 0)
+      return std::unexpected{Error::empty_range};
+    if (start >= n)
+      return std::unexpected{Error::out_of_range};
+    std::vector<Row> rows;
+    rows.reserve(n);
+    for (std::size_t from = 0; from < n; ++from) {
+      std::vector<std::size_t> targets;
+      std::vector<double> weights;
+      targets.reserve(adjacency[from].size());
+      weights.reserve(adjacency[from].size());
+      for (const auto &[to, w] : adjacency[from]) {
+        if (to >= n)
+          return std::unexpected{Error::out_of_range};
+        if (!detail::valid_weight(w))
+          return std::unexpected{Error::invalid_weight};
+        if (w > 0.0) {
+          targets.push_back(to);
+          weights.push_back(w);
+        }
+      }
+      if (targets.empty()) {
+        targets.push_back(from);
+        weights.push_back(1.0);
+      }
+      auto table = AliasTable::make(weights);
+      if (!table)
+        return std::unexpected{table.error()};
+      rows.push_back({std::move(targets), *std::move(table)});
+    }
+    return SparseMarkovChain{std::move(rows), start};
+  }
+
+  [[nodiscard]] std::size_t state() const noexcept { return state_; }
+  [[nodiscard]] std::size_t size() const noexcept { return rows_.size(); }
+  [[nodiscard]] bool empty() const noexcept { return rows_.empty(); }
+
+  [[nodiscard]] std::expected<void, Error>
+  set_state(std::size_t state) noexcept {
+    if (state >= rows_.size())
+      return std::unexpected{Error::out_of_range};
+    state_ = state;
+    return {};
+  }
+
+  template <std::uniform_random_bit_generator G> std::size_t next(G &g) {
+    if (rows_.empty())
+      throw std::logic_error{"rnd::SparseMarkovChain is empty (moved-from)"};
+    const auto &row = rows_[state_];
+    return state_ = row.targets[row.table(g)];
+  }
+  std::size_t next() { return next(global()); }
+
+private:
+  struct Row {
+    std::vector<std::size_t> targets;
+    AliasTable table;
+  };
+  SparseMarkovChain(std::vector<Row> rows, std::size_t start) noexcept
+      : rows_{std::move(rows)}, state_{start} {}
+  std::vector<Row> rows_;
+  std::size_t state_ = 0;
 };
 
 // ------------------------------------------------- loot table, streak control
@@ -7972,10 +9603,23 @@ public:
       return std::unexpected{Error::out_of_range};
     if (p == 1.0)
       return StreakChance{1.0};
-    double low = 0.0, high = p;
-    for (int i = 0; i < 60; ++i) { // bisection on the increment
+    // Analytical estimate from E[N] ≈ sqrt(pi / (2C)) - 0.5 for small p.
+    const double inv = 1.0 / p + 0.5;
+    const double est = (0.5 * std::numbers::pi) / detail::mul(inv, inv);
+    double low = std::max(0.0, detail::mul(0.8, est));
+    double high = std::min(p, detail::mul(1.25, est));
+    while (low > 0.0 && rate(low) > p)
+      low = detail::mul(0.5, low);
+    while (high < p && rate(high) < p)
+      high = std::min(p, detail::mul(1.5, high));
+    for (int i = 0; i < 60 && high - low > detail::mul(1e-15, high); ++i) {
       const double mid = 0.5 * (low + high);
-      (rate(mid) > p ? high : low) = mid;
+      const double r = rate(mid);
+      if (r == p) {
+        high = mid;
+        break;
+      }
+      (r > p ? high : low) = mid;
     }
     return StreakChance{high};
   }

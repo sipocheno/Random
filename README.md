@@ -4,13 +4,14 @@ A single-file C++23 module for reproducible, high-quality randomness.
 
 ## Features
 
-- **Engines:** `SplitMix64`, `Xoshiro256StarStar` (default, `+jump` / `long_jump`), `Xoshiro256x4`, `Pcg32`, `Philox4x32`, `ChaCha8`, `SecureEngine`, or any standard URBG.
-- **`Rng<Engine>`:** integers, reals, normal/exponential/gamma/beta/triangular/Poisson/binomial/Zipf/Dirichlet/multinomial/negative-binomial/chi-squared/Student-t/hypergeometric, geometry (`on_circle`, `in_disk`, `on_sphere`, `in_ball`, `in_annulus`, `in_cone`, `in_triangle`, `in_box`, `cosine_hemisphere`, `rotation`, `poisson_disk`, `Polygon`, `MeshSampler`), choice (`choice`, `choice_ref`, `choices`), shuffle (`shuffle`, `partial_shuffle`, `permutation`), sampling (`sample`, `sample_into`, `distinct`, `distinct_indices`, `permuted_index`), weighted selection (`weighted_index`, `weighted_choice`, `weighted_choice_ref`, `weighted_sample`), bytes, strings, passwords (static or dynamic `std::span` policies), UUID v4/v7 (`parse`, `parse_any`, `nil`, `max`, `is_rfc_variant`, `UuidV7Generator`), ULID, NanoID, dice notation (`DiceSpec` with `to_string`/`std::format`, `DiceExpression`, exact `DiceOdds`).
-- **Distributions (`rnd::dist`):** `Uniform`, `UniformInt<T>`, `Bernoulli`, `Normal`, `TruncatedNormal`, `Exponential`, `Gamma`, `Beta`, `Weibull`, `Cauchy`, `LogNormal`, `Laplace`, `Pareto`, `Rayleigh`, `Triangular`, `Poisson`, `Binomial`, `Geometric`, `NegativeBinomial`, `ChiSquared`, `StudentT`, `Zipf`, `MultivariateNormal`, `Empirical`.
-- **Tools:** `AliasTable`, `StaticAliasTable`, `WeightedIndex`, `WeightedTable`, `Reservoir`, `ShuffleBag`, `MarkovChain`, `StreakChance`, `PityChance`, `Backoff` (full and equal jitter), `StreamSet`, `jump_hash`, `assign_bucket`, `parallel_generate`, `simulate`, `ScopedStream`, `hash_at`/`rng_at`, Sobol/Halton/R2 sequences.
-- **Noise:** Perlin (hashing and `PerlinTable`), simplex, value, tileable, cellular (2D/3D), curl, ridged, fractal, warped, parallel `fill_noise_2d`.
+- **Engines:** `SplitMix64`, `Xoshiro256StarStar` (default, `+jump` / `long_jump`), `Xoshiro256x4` (`+discard` / `jump` / `long_jump` and SIMD fast paths for `reals`/`fill_bytes`), `Pcg32`, `Philox4x32`, `ChaCha8`, `ChaCha20Rng` (`Csprng` — buffered 20-round fast-key-erasure CSPRNG with fork reseed & key zeroization), `SecureEngine`, or any standard URBG.
+- **`Rng<Engine>`:** integers, reals, normal/exponential/gamma/beta/triangular/Poisson/binomial/Zipf/Dirichlet/multinomial/negative-binomial/chi-squared/Student-t/hypergeometric, geometry (`on_circle`, `in_disk`, `on_sphere`, `in_ball`, `in_annulus`, `in_cone`, `in_triangle`, `in_box`, `cosine_hemisphere`, `rotation`, `poisson_disk`, `Polygon`, `MeshSampler`), choice (`choice`, `choice_ref`, `choices`), shuffle (`shuffle`, `partial_shuffle`, `permutation`), sampling (`sample` with O(k) fast path, `sample_into`, `distinct`, `distinct_indices`, `permuted_index`, `inverse_permuted_index`), weighted selection (`weighted_index`, `weighted_choice`, `weighted_choice_ref`, `weighted_sample` with O(k) heap, overflow-safe rescaling), bytes, strings, passwords (static or dynamic `std::span` policies), cryptographic tokens (`token_hex`, `token_base64url`), UUID v4/v7/v8 (`parse`, `parse_any` incl. `urn:uuid:...`, `from_bytes`/`as_bytes`, `nil`, `max`, `is_rfc_variant`, `UuidV7Generator`), `Ulid` & monotonic `UlidGenerator` (16-byte binary, `parse`, `timestamp`, `std::formatter`, `std::hash`), NanoID, dice notation (`DiceSpec` and `DiceExpression` with unary `+/-`, `to_string`/`std::format`, exact `DiceOdds`).
+- **Distributions (`rnd::dist`):** `Uniform`, `UniformInt<T>`, `Bernoulli`, `Normal`, `TruncatedNormal`, `Exponential`, `Gamma`, `Beta`, `Weibull`, `Cauchy`, `LogNormal`, `LogUniform`, `Laplace`, `Pareto`, `Rayleigh`, `Triangular`, `VonMises`, `Mixture<Dist>`, `Poisson`, `Binomial`, `Geometric`, `NegativeBinomial`, `ChiSquared`, `StudentT`, `Zipf`, `MultivariateNormal`, `Empirical`. All accept any `std::uniform_random_bit_generator` and expose `result_type`, parameter getters, and `operator==`.
+- **Tools:** `AliasTable`, `StaticAliasTable`, `WeightedIndex`, `WeightedTable`, `Reservoir` (zero-copy rejection), `ShuffleBag` (`next_ref` for move-only types), `MarkovChain`, `SparseMarkovChain` (adjacency-list CSR-style), `StreakChance`, `PityChance`, `BasicBackoff<Duration>` / `Backoff` (full, equal, and AWS decorrelated jitter; configurable `factor` & `max_attempts`), `BasicStreamSet<Engine>` / `StreamSet` (`find`, `at`, `operator==`, iterators), `jump_hash`, `assign_bucket`, `parallel_generate`, `simulate`, `ScopedStream`, `hash_at`/`rng_at`, Sobol 2D, Halton / `halton_nd` (up to 32D), R2 sequences.
+- **Range adaptors:** `v | rnd::shuffled`, `v | rnd::sampled(k)`, `v | rnd::picked` — plus explicit-RNG overloads `v | rnd::shuffled(rng)`, `v | rnd::sampled(k, rng)`, `v | rnd::picked(rng)`.
+- **Noise:** Perlin (hashing and `PerlinTable`), simplex, value, tileable, cellular (2D/3D), analytic `curl_noise_2d`, ridged, fractal, warped, parallel `fill_noise_2d`.
 - **Charsets (`rnd::charset`):** `digits`, `lower`, `upper`, `alpha`, `alnum`, `hex_lower`, `hex_upper`, `symbols`, `base64url`, `crockford_base32`, `base58`, `unambiguous`.
-- **State:** `get_state()` / `set_state()` and hex `save()` / `load()` for built-in serializable engines.
+- **State:** `get_state()` / `set_state()` and checksummed `rnd2:<engine>:<hex>:<crc32>` `save()` / `load()` for built-in serializable engines and `BasicStreamSet`.
 
 ## Requirements
 
@@ -59,7 +60,7 @@ target_link_libraries(my_app PRIVATE rnd::random)
 Or after `cmake --install build --prefix /path/to/prefix`:
 
 ```cmake
-find_package(Random 1.1 CONFIG REQUIRED)
+find_package(Random 1.2 CONFIG REQUIRED)
 target_link_libraries(my_app PRIVATE rnd::random)
 ```
 
@@ -107,8 +108,17 @@ Free functions use a `thread_local` generator. An `Rng` object is not synchroniz
 
 ## Security
 
-The default generator is **predictable**. For passwords, tokens and keys use `rnd::secure()` or `rnd::SecureRng`. The ChaCha8 implementation has not been audited and provides no forward secrecy or `fork()` protection.
+The default generator is **predictable**. For passwords, tokens, and keys use `rnd::csprng()`, `rnd::Csprng` (`ChaCha20Rng`), `rnd::token_hex()`, `rnd::token_base64url()`, or `rnd::secure()` / `rnd::SecureRng`. `ChaCha20Rng` uses 20-round fast-key-erasure ChaCha20 seeded from OS entropy (`BCryptGenRandom` on Windows), re-seeds automatically across `fork()` via a lock-free async-signal-safe epoch, and wipes key material on destruction. Neither `ChaCha20Rng` nor `ChaCha8` has undergone a formal external cryptographic audit.
 
 ## Reproducibility
 
-Built-in engines, `rnd::math`, and `detail::mul` (no FMA contraction) produce identical IEEE-754 `float`/`double` bits across compilers and CPUs. Exceptions: `long double`, `SecureRng`, entropy seeds, and `std::` engines' own distributions. Do not build with `-ffast-math`, `/fp:fast`, or `-ffp-contract=fast`.
+Built-in engines, `rnd::math`, and `detail::mul` (no FMA contraction) produce identical IEEE-754 `float`/`double` bits across compilers and CPUs. Exceptions: `long double`, `Csprng`/`SecureRng`, entropy seeds, and `std::` engines' own distributions. Do not build with `-ffast-math`, `/fp:fast`, or `-ffp-contract=fast`.
+
+## Breaking changes in 1.2
+
+- `save()` / `load()` now use the checksummed `rnd2:<engine>:<hex>:<crc32>` format (corrupted payloads return `Error::invalid_state`).
+- `seed_from()` switched from FNV-1a to an endian-independent 64-bit Wyhash-style mixer.
+- `AliasTable`, `StaticAliasTable`, `WeightedIndex`, `weighted_index`, and `multinomial` now rescale finite weights whose raw sum overflows `double` (e.g. `{1e308, 1e308}`) instead of failing with `Error::invalid_weight`.
+- `std::formatter<rnd::Uuid>` strictly parses `[fill][<|>|^][width][X][B]` and rejects `std::string_view` flags such as `.8` or `?`.
+- `choices(empty, 0)` returns `{}` (matching `sample`/`weighted_sample`), and `ridged_noise_2d(..., octaves = 0)` returns `0` (matching `fractal_noise_2d`).
+- Moved-from `AliasTable`, `Polygon`, `MeshSampler`, `ShuffleBag`, `MarkovChain`, and `SparseMarkovChain` throw `std::logic_error` on draw instead of triggering UB; `dist::Empirical::quantile` returns `NaN`.

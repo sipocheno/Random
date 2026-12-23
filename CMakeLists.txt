@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 4.5)
-project(Random VERSION 1.1.0 LANGUAGES CXX)
+project(Random VERSION 1.2.0 LANGUAGES CXX)
 
 # The std module and all targets must be built with the same language settings.
 set(CMAKE_CXX_STANDARD 23)
@@ -33,6 +33,9 @@ target_sources(random PUBLIC FILE_SET CXX_MODULES FILES Random.cppm)
 target_compile_features(random PUBLIC cxx_std_23)
 target_compile_options(random PRIVATE ${random_warnings})
 target_link_libraries(random PUBLIC Threads::Threads)
+if(WIN32)
+  target_link_libraries(random PUBLIC bcrypt)
+endif()
 
 if(RANDOM_SANITIZERS AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   set(random_san_flags -fsanitize=${RANDOM_SANITIZERS} -fno-omit-frame-pointer)
