@@ -820,23 +820,25 @@ public:
 
   void reseed() {
     static_cast<void>(detail::ensure_atfork_registered());
+    // Clear previous secrets immediately so an os_random() failure cannot leave
+    // stale key/buffer material behind.
+    detail::secure_zero(key_.data(), sizeof key_);
+    detail::secure_zero(buffer_.data(), sizeof buffer_);
+    position_ = buffer_.size();
+    bytes_since_reseed_ = 0;
     std::array<std::uint32_t, 8> fresh{};
     detail::os_random(fresh.data(), sizeof fresh);
     key_ = fresh;
     detail::secure_zero(fresh.data(), sizeof fresh);
     seen_fork_ = detail::global_fork_epoch.load(std::memory_order_relaxed);
-#if defined(__unix__) || defined(__APPLE__)
+#if (defined(__unix__) || defined(__APPLE__)) && !defined(__wasi__) && \
+    !defined(__EMSCRIPTEN__)
     seen_pid_ = static_cast<std::int64_t>(::getpid());
 #endif
-    bytes_since_reseed_ = 0;
-    position_ = buffer_.size();
-    detail::secure_zero(buffer_.data(), sizeof buffer_);
   }
 
   result_type operator()() {
-    if (seen_fork_ !=
-            detail::global_fork_epoch.load(std::memory_order_relaxed) ||
-        position_ + 2 > buffer_.size())
+    if (needs_reseed() || position_ + 2 > buffer_.size())
       refill();
     const std::size_t idx = position_;
     position_ += 2;
@@ -849,9 +851,7 @@ public:
 
   void fill_bytes(std::span<std::byte> out) {
     while (!out.empty()) {
-      if (seen_fork_ !=
-              detail::global_fork_epoch.load(std::memory_order_relaxed) ||
-          position_ >= buffer_.size())
+      if (needs_reseed() || position_ >= buffer_.size())
         refill();
       const std::size_t avail_words = buffer_.size() - position_;
       const std::size_t avail_bytes = avail_words * sizeof(std::uint32_t);
@@ -872,19 +872,23 @@ public:
   }
 
 private:
+  [[nodiscard]] bool needs_reseed() const noexcept {
+    if (seen_fork_ != detail::global_fork_epoch.load(std::memory_order_relaxed))
+      return true;
+#if (defined(__unix__) || defined(__APPLE__)) && !defined(__wasi__) && \
+    !defined(__EMSCRIPTEN__)
+    if (static_cast<std::int64_t>(::getpid()) != seen_pid_)
+      return true; // catches raw clone()/clone3() without fork()
+#endif
+    return false;
+  }
+
   // Fast-key-erasure (D. J. Bernstein): generates 16 words (64 bytes). The
   // first 8 words immediately replace key_ (erasing old key for forward
   // secrecy); the remaining 8 words (32 bytes) serve as output. We run two
   // blocks per refill for 64 bytes of output.
   void refill() {
-    bool need_reseed =
-        seen_fork_ != detail::global_fork_epoch.load(std::memory_order_relaxed) ||
-        bytes_since_reseed_ >= (1u << 20); // periodic reseed every 1 MiB
-#if defined(__unix__) || defined(__APPLE__)
-    if (!need_reseed && static_cast<std::int64_t>(::getpid()) != seen_pid_)
-      need_reseed = true; // catches raw clone()/clone3() without fork()
-#endif
-    if (need_reseed)
+    if (needs_reseed() || bytes_since_reseed_ >= (1u << 20))
       reseed();
     bytes_since_reseed_ += 64;
     std::array<std::uint32_t, 16> out{};
@@ -900,7 +904,7 @@ private:
 
   void generate_block(std::array<std::uint32_t, 16> &out,
                       std::uint32_t counter) const noexcept {
-    const std::array<std::uint32_t, 16> input{
+    std::array<std::uint32_t, 16> input{
         0x6170'7865u, 0x3320'646Eu, 0x7962'2D32u, 0x6B20'6574u,
         key_[0],      key_[1],      key_[2],      key_[3],
         key_[4],      key_[5],      key_[6],      key_[7],
@@ -929,6 +933,9 @@ private:
     }
     for (std::size_t i = 0; i < 16; ++i)
       out[i] = x[i] + input[i];
+    // Wipe sensitive stack state for forward secrecy.
+    detail::secure_zero(x.data(), sizeof x);
+    detail::secure_zero(input.data(), sizeof input);
   }
 
   std::array<std::uint32_t, 8> key_{};
@@ -936,7 +943,8 @@ private:
   std::uint64_t seen_fork_ = 0;
   std::size_t position_ = 16;
   std::size_t bytes_since_reseed_ = 0;
-#if defined(__unix__) || defined(__APPLE__)
+#if (defined(__unix__) || defined(__APPLE__)) && !defined(__wasi__) && \
+    !defined(__EMSCRIPTEN__)
   std::int64_t seen_pid_ = 0;
 #endif
 };

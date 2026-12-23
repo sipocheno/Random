@@ -640,7 +640,7 @@ private:
       }
       for (;;) {
         const double z = a + detail::mul(b - a, rng.template unit<double>());
-        if (rng.template unit<double>() <= math::exp(detail::mul(-0.5 * z, z)))
+        if (rng.template unit<double>() < math::exp(detail::mul(-0.5 * z, z)))
           return z;
       }
     }
@@ -651,7 +651,7 @@ private:
         const double z = a + detail::mul(b - a, rng.template unit<double>());
         if (z == a)
           return a;
-        if (rng.template unit<double>() <=
+        if (rng.template unit<double>() <
             math::exp(detail::mul(-0.5 * (z - a), z + a)))
           return z;
       }
@@ -665,7 +665,7 @@ private:
       if (z > b)
         continue;
       const double diff = e - inv_alpha;
-      if (rng.template unit<double>() <=
+      if (rng.template unit<double>() <
           math::exp(detail::mul(-0.5 * diff, diff)))
         return z;
     }
@@ -754,19 +754,30 @@ public:
       }
       return wrap(mu_ + detail::mul(z, inv_sqrt_k));
     }
-    const double tau =
-        kappa_ > 1e8
-            ? 1.0 + detail::mul(2.0, kappa_)
-            : 1.0 +
-                  std::sqrt(1.0 + detail::mul(4.0, detail::mul(kappa_, kappa_)));
-    const double rho = (tau - std::sqrt(detail::mul(2.0, tau))) /
-                       detail::mul(2.0, kappa_);
-    const double r = (1.0 + detail::mul(rho, rho)) / detail::mul(2.0, rho);
+    double rho = 0.0, delta = 0.0;
+    if (kappa_ > 1e8) {
+      const double tau = 1.0 + detail::mul(2.0, kappa_);
+      delta = (std::sqrt(detail::mul(2.0, tau)) - 1.0) /
+              detail::mul(2.0, kappa_);
+      rho = 1.0 - delta;
+    } else {
+      const double tau =
+          1.0 + std::sqrt(1.0 + detail::mul(4.0, detail::mul(kappa_, kappa_)));
+      rho = (tau - std::sqrt(detail::mul(2.0, tau))) /
+            detail::mul(2.0, kappa_);
+      delta = 1.0 - rho;
+    }
+    // Cancellation-free: r - 1 = (1 - rho)^2 / (2 * rho),
+    // and r - f = (r^2 - 1) / (r + z) = r_minus_1 * (2 + r_minus_1) / (r + z).
+    const double r_minus_1 =
+        detail::mul(delta, delta) / detail::mul(2.0, rho);
+    const double r = 1.0 + r_minus_1;
+    const double r2_minus_1 = detail::mul(r_minus_1, 2.0 + r_minus_1);
     for (;;) {
       const double u1 = detail::to_unit<double>(detail::draw_u64(rng));
       const double z = math::cos(detail::mul(pi, u1));
       const double f = (1.0 + detail::mul(r, z)) / (r + z);
-      const double c = detail::mul(kappa_, r - f);
+      const double c = detail::mul(kappa_, r2_minus_1 / (r + z));
       const double u2 = detail::open_unit(detail::draw_u64(rng));
       if (detail::mul(c, 2.0 - c) - u2 > 0.0 ||
           math::log(c / u2) + 1.0 - c >= 0.0) {
@@ -1114,6 +1125,8 @@ private:
 /// value, and quantile() is monotonic, so it also maps Sobol or Halton points.
 class Empirical {
 public:
+  using result_type = double;
+
   /// weights[i] is the weight of [edges[i], edges[i + 1]), uniform inside.
   [[nodiscard]] static std::expected<Empirical, Error>
   histogram(std::span<const double> edges, std::span<const double> weights) {
@@ -1132,6 +1145,7 @@ public:
     if (top == 0.0)
       return std::unexpected{Error::zero_total_weight};
     std::vector<Segment> segments;
+    segments.reserve(weights.size());
     double total = 0.0;
     for (std::size_t i = 0; i < weights.size(); ++i) {
       total += weights[i] / top;
@@ -1139,6 +1153,9 @@ public:
     }
     return Empirical{std::move(segments)};
   }
+
+  [[nodiscard]] std::size_t size() const noexcept { return segments_.size(); }
+  [[nodiscard]] bool empty() const noexcept { return segments_.empty(); }
 
   /// The density is density[i] at x[i] and linear in between.
   [[nodiscard]] static std::expected<Empirical, Error>

@@ -14,7 +14,8 @@ int main(int argc, char **argv) {
       {"geometry", test_geometry}, {"dist", test_dist},
       {"misc", test_misc},         {"global", test_global},     {"parallel", test_parallel},
       {"v12", test_v12},           {"v13", test_v13},
-      {"v14", test_v14},           {"hashes", test_hashes}};
+      {"v14", test_v14},           {"v15", test_v15},
+      {"hashes", test_hashes}};
   std::vector<std::string_view> wanted(argv + 1, argv + argc);
   if (std::erase(wanted, "--hashes") != 0) {
     g_print = true;

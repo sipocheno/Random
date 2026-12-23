@@ -83,6 +83,7 @@ public:
     if constexpr (std::ranges::sized_range<W>)
       scaled.reserve(static_cast<std::size_t>(std::ranges::size(weights)));
     double total = 0.0;
+    double comp = 0.0; // Neumaier compensation
     double max_w = 0.0;
     std::size_t heaviest = 0;
     for (auto &&w : weights) {
@@ -93,19 +94,28 @@ public:
         max_w = x;
         heaviest = scaled.size();
       }
-      total += x;
+      const double t = total + x;
+      comp += std::fabs(total) >= std::fabs(x) ? (total - t) + x
+                                               : (x - t) + total;
+      total = t;
       scaled.push_back(x);
     }
+    total += comp;
     if (scaled.empty())
       return std::unexpected{Error::empty_range};
     if (max_w == 0.0)
       return std::unexpected{Error::zero_total_weight};
-    if (!std::isfinite(total)) {
+    if (!detail::is_finite(total)) {
       total = 0.0;
+      comp = 0.0;
       for (double &x : scaled) {
         x /= max_w;
-        total += x;
+        const double t = total + x;
+        comp += std::fabs(total) >= std::fabs(x) ? (total - t) + x
+                                                 : (x - t) + total;
+        total = t;
       }
+      total += comp;
     }
 
     const std::size_t n = scaled.size();
@@ -215,7 +225,7 @@ public:
     }
     if (values.empty())
       return std::unexpected{Error::empty_range};
-    if (values.size() > std::numeric_limits<std::size_t>::max() / 2)
+    if (values.size() > std::numeric_limits<std::size_t>::max() / 4)
       return std::unexpected{Error::out_of_range};
     const std::size_t leaves = std::bit_ceil(values.size());
     WeightedIndex out{std::vector<double>(2 * leaves, 0.0), values.size(),
@@ -223,7 +233,7 @@ public:
     for (std::size_t i = 0; i < values.size(); ++i)
       out.tree_[out.leaves_ + i] = values[i];
     out.rebuild();
-    while (!std::isfinite(out.tree_[1])) {
+    while (!detail::is_finite(out.tree_[1])) {
       // Valid finite weights whose raw sum overflows double: scale down by a
       // power of two so every ratio stays exact.
       out.scale_ = detail::mul(out.scale_, 0x1p64);
@@ -245,6 +255,7 @@ public:
   ~WeightedIndex();
 
   [[nodiscard]] std::size_t size() const noexcept { return size_; }
+  [[nodiscard]] bool empty() const noexcept { return size_ == 0; }
   [[nodiscard]] double total() const noexcept {
     return tree_.empty() ? 0.0 : detail::mul(tree_[1], scale_);
   } // empty: moved from

@@ -24,7 +24,8 @@ module;
 #if defined(_MSC_VER)
 #include <intrin.h>
 #endif
-#if defined(__unix__) || defined(__APPLE__)
+#if (defined(__unix__) || defined(__APPLE__)) && !defined(__wasi__) && \
+    !defined(__EMSCRIPTEN__)
 #include <pthread.h> // pthread_atfork
 #include <unistd.h>  // getpid
 #endif
@@ -196,10 +197,18 @@ public:
           spins = 0;
           std::this_thread::yield();
         } else {
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#if defined(_MSC_VER)
+#if defined(_M_X64) || defined(_M_IX86)
+          _mm_pause();
+#elif defined(_M_ARM64)
+          __yield();
+#endif
+#elif defined(__GNUC__) || defined(__clang__)
+#if defined(__x86_64__) || defined(__i386__)
           __builtin_ia32_pause();
-#elif defined(__aarch64__) || defined(_M_ARM64)
+#elif defined(__aarch64__)
           asm volatile("yield");
+#endif
 #endif
         }
       }
@@ -217,7 +226,8 @@ inline ForkSafeLock &shared_seed_mutex() noexcept {
 }
 
 [[nodiscard]] inline bool ensure_atfork_registered() noexcept {
-#if defined(__unix__) || defined(__APPLE__)
+#if (defined(__unix__) || defined(__APPLE__)) && !defined(__wasi__) && \
+    !defined(__EMSCRIPTEN__)
   static const bool registered =
       ::pthread_atfork([] { shared_seed_mutex().lock(); },
                        [] { shared_seed_mutex().unlock(); },

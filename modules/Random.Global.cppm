@@ -242,6 +242,10 @@ template <std::floating_point F = double>
 [[nodiscard]] F exponential(F lambda = 1) {
   return global().exponential<F>(lambda);
 }
+[[nodiscard]] inline std::expected<double, Error> fisher_f(double d1,
+                                                           double d2) {
+  return global().fisher_f(d1, d2);
+}
 
 [[nodiscard]] inline bool coin() { return global().coin(); }
 [[nodiscard]] inline bool chance(double p) { return global().chance(p); }
@@ -362,7 +366,9 @@ inline void hex_into(std::span<char> out) { global().hex_into(out); }
     forked = true;
     generator.after_fork();
   }
-  if (forked)
+  // If any fork has occurred in this process (even before this thread's first
+  // uuid_v7() call), use csprng() to guarantee parent/child uniqueness.
+  if (forked || fork_now != 0)
     return generator(csprng());
   return generator(global());
 }
@@ -396,7 +402,9 @@ template <class Duration>
     forked = true;
     generator.after_fork();
   }
-  if (forked)
+  // If any fork has occurred in this process (even before this thread's first
+  // uuid_v7() call), use csprng() to guarantee parent/child uniqueness.
+  if (forked || fork_now != 0)
     return generator(csprng());
   return generator(global());
 }

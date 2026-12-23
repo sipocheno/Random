@@ -477,6 +477,11 @@ template <> struct std::formatter<rnd::Uuid> {
               if constexpr (std::signed_integral<T>)
                 if (val < 0)
                   throw std::format_error{"negative dynamic width for Uuid"};
+              if constexpr (sizeof(T) > sizeof(std::size_t))
+                if (static_cast<std::uint64_t>(val) >
+                    static_cast<std::uint64_t>(
+                        std::numeric_limits<std::size_t>::max()))
+                  throw std::format_error{"dynamic width overflow"};
               w = static_cast<std::size_t>(val);
             } else {
               throw std::format_error{"non-integral dynamic width for Uuid"};
@@ -835,6 +840,11 @@ template <> struct std::formatter<rnd::Ulid> {
               if constexpr (std::signed_integral<T>)
                 if (val < 0)
                   throw std::format_error{"negative dynamic width for Ulid"};
+              if constexpr (sizeof(T) > sizeof(std::size_t))
+                if (static_cast<std::uint64_t>(val) >
+                    static_cast<std::uint64_t>(
+                        std::numeric_limits<std::size_t>::max()))
+                  throw std::format_error{"dynamic width overflow"};
               w = static_cast<std::size_t>(val);
             } else {
               throw std::format_error{"non-integral dynamic width for Ulid"};

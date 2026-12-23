@@ -133,6 +133,13 @@ public:
     return out;
   }
 
+  friend constexpr bool operator==(const DiceSpec &a,
+                                   const DiceSpec &b) noexcept {
+    return a.modifier_ == b.modifier_ && a.count_ == b.count_ &&
+           a.sides_ == b.sides_ && a.keep_ == b.keep_ &&
+           a.highest_ == b.highest_ && a.exploding_ == b.exploding_;
+  }
+
 private:
   constexpr DiceSpec() = default;
   std::int64_t modifier_ = 0;

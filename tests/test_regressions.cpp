@@ -358,7 +358,7 @@ static const Group kGroups[] = {
     {"math", hash_math, 0xad9129d119654bceull},
     {"basic", hash_basic, 0x5edc7dc3da75d531ull},
     {"fill", hash_fill, 0x5743725c05d58f26ull},
-    {"geometry", hash_geometry, 0x79256b565144cc8cull},
+    {"geometry", hash_geometry, 0x4124f1c92c1853f4ull},
     {"dist", hash_dist, 0xc33b5909233ce13cull},
     {"noise", hash_noise, 0xa6e2959fd9417cbaull},
     {"weighted", hash_weighted, 0x35c27b8a64c2143aull},
@@ -1128,6 +1128,111 @@ void test_v14() {
   }
 }
 
+void test_v15() {
+  Rng r{u64{1515}};
+
+  { // 1. Rng::duration() preserves NaN (never silently clamps to D::max())
+    using namespace std::chrono;
+    using FDur = duration<double>;
+    using LDur = duration<long double>;
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const auto d1 = r.duration(duration<double, std::milli>{nan}, FDur{1.0});
+    CHECK(std::isnan(d1.count()));
+    const auto d2 = r.duration(LDur{1.0L}, LDur{2.0L});
+    CHECK(d2 >= LDur{1.0L} && d2 < LDur{2.0L});
+  }
+
+  { // 2. VonMises high kappa cancellation-free range (1e7 .. 1e12)
+    constexpr double pi = std::numbers::pi;
+    for (double k : {1e7, 1e8, 1e9, 1e10, 1e11, 1e12}) {
+      const auto vm = rnd::dist::VonMises::make(0.25, k).value();
+      for (int i = 0; i < 32; ++i) {
+        const double x = vm(r);
+        CHECK(std::isfinite(x) && x >= -pi && x < pi);
+      }
+    }
+  }
+
+  { // 3. Empirical result_type/size/empty & DiceSpec operator==
+    static_assert(std::same_as<rnd::dist::Empirical::result_type, double>);
+    const auto emp =
+        rnd::dist::Empirical::histogram(std::array{0.0, 1.0, 2.0},
+                                        std::array{1.0, 3.0})
+            .value();
+    CHECK(emp.size() == 2 && !emp.empty());
+    CHECK("2d6+1"_dice == rnd::DiceSpec::parse("2d6+1").value());
+    CHECK("2d6+1"_dice != "2d6+2"_dice);
+  }
+
+  { // 4. Reservoir self-merge guard & move-only merge(Reservoir&&)
+    rnd::Reservoir<int> ri{3};
+    for (int i = 0; i < 5; ++i)
+      CHECK(ri.add(r, i).has_value());
+    ri.merge(ri); // must be a safe no-op
+    CHECK(ri.size() == 3);
+
+    rnd::Reservoir<std::unique_ptr<int>> m1{3}, m2{3};
+    CHECK(m1.add(r, std::make_unique<int>(1)).has_value());
+    CHECK(m2.add(r, std::make_unique<int>(2)).has_value());
+    CHECK(m2.add(r, std::make_unique<int>(3)).has_value());
+    m1.merge(std::move(m2));
+    CHECK(m1.size() == 3 && m2.empty());
+  }
+
+  { // 5. BasicBackoff try_next_equal_jitter / try_next_decorrelated_jitter & long double
+    using LDur = std::chrono::duration<long double>;
+    auto lbo = rnd::BasicBackoff<LDur>::make(LDur{0.5L}, LDur{5.0L}, 2.0, 1)
+                   .value();
+    CHECK(lbo.try_next_equal_jitter(r).has_value());
+    CHECK(!lbo.try_next_equal_jitter(r).has_value());
+    lbo.reset();
+    CHECK(lbo.try_next_decorrelated_jitter(r).has_value());
+    CHECK(!lbo.try_next_decorrelated_jitter(r).has_value());
+  }
+
+  { // 6. Polygon / MeshSampler AliasTable + result_type + WeightedIndex::empty
+    static_assert(
+        std::same_as<rnd::Polygon::result_type, rnd::Polygon::Point>);
+    static_assert(
+        std::same_as<rnd::MeshSampler::result_type, rnd::MeshSampler::Hit>);
+    auto poly =
+        rnd::Polygon::make(std::array<rnd::Polygon::Point, 3>{
+                               {{0, 0}, {2, 0}, {0, 2}}})
+            .value();
+    CHECK(poly.area() == 2.0);
+    const auto pp = poly(r);
+    CHECK(pp[0] >= 0.0 && pp[1] >= 0.0);
+
+    auto wi = rnd::WeightedIndex::make({1.0, 2.0}).value();
+    CHECK(!wi.empty());
+    auto wi2 = std::move(wi);
+    CHECK(wi.empty() && !wi2.empty());
+  }
+
+  { // 7. rnd::fisher_f, StreakChance chance()/reset(), constexpr rendezvous_hash
+    const auto f = rnd::fisher_f(5.0, 10.0);
+    CHECK(f.has_value() && *f >= 0.0);
+    auto sc = rnd::StreakChance::make(0.25).value();
+    const double c0 = sc.chance();
+    CHECK(c0 > 0.0 && c0 < 1.0);
+    sc.set_failures(5);
+    CHECK(sc.chance() >= c0);
+    sc.reset();
+    CHECK(sc.failures() == 0 && sc.chance() == c0);
+
+    static constexpr std::array<std::string_view, 3> nodes{"n1", "n2", "n3"};
+    static constexpr auto picked = rnd::rendezvous_hash(42, nodes);
+    static_assert(picked.has_value() && *picked < 3);
+    CHECK(picked.has_value());
+  }
+
+  { // 8. AliasTable Neumaier sum on high-contrast weights
+    std::vector<double> w(1000, 1.01);
+    w[0] = 0x1p53;
+    const auto at = rnd::AliasTable::make(w);
+    CHECK(at.has_value() && (*at)(r) < w.size());
+  }
+}
 
 void test_hashes() {
   for (const Group &g : kGroups) {

@@ -99,8 +99,9 @@ public:
   [[nodiscard]] auto cbegin() const noexcept { return streams_.cbegin(); }
   [[nodiscard]] auto cend() const noexcept { return streams_.cend(); }
 
-  friend bool operator==(const BasicStreamSet &a,
-                         const BasicStreamSet &b) = default;
+  friend bool operator==(const BasicStreamSet &a, const BasicStreamSet &b)
+    requires std::equality_comparable<Engine>
+  = default;
 
   /// Text form: "rnd2:<master>", then ";<name length>:<name><state>" per
   /// stream, then ":<crc32>".
@@ -634,13 +635,17 @@ public:
           return fail(); // rounding made the polygon degenerate
       }
     }
-    auto index = WeightedIndex::make(areas);
-    if (!index || !(index->total() > 0.0))
+    auto table = AliasTable::make(areas);
+    double total_area = 0.0;
+    for (const double a : areas)
+      total_area += a;
+    if (!table || !(total_area > 0.0) || !detail::is_finite(total_area))
       return fail();
-    return Polygon{std::move(triangles), *std::move(index)};
+    return Polygon{std::move(triangles), *std::move(table), total_area};
   }
 
-  [[nodiscard]] double area() const noexcept { return index_.total(); }
+  using result_type = Point;
+  [[nodiscard]] double area() const noexcept { return area_; }
 
   [[nodiscard]] bool empty() const noexcept { return triangles_.empty(); }
 
@@ -648,7 +653,7 @@ public:
   [[nodiscard]] Point operator()(G &rng) const {
     if (triangles_.empty())
       throw std::logic_error{"rnd::Polygon is empty (moved-from)"};
-    const auto &t = triangles_[*index_(rng)];
+    const auto &t = triangles_[table_(rng)];
     if constexpr (detail::is_rnd_rng_v<std::remove_cvref_t<G>>)
       return rng.in_triangle(t[0], t[1], t[2]);
     else {
@@ -658,8 +663,10 @@ public:
   }
 
 private:
-  Polygon(std::vector<std::array<Point, 3>> triangles, WeightedIndex index)
-      : triangles_{std::move(triangles)}, index_{std::move(index)} {}
+  Polygon(std::vector<std::array<Point, 3>> triangles, AliasTable table,
+          double area)
+      : triangles_{std::move(triangles)}, table_{std::move(table)},
+        area_{area} {}
 
   // Twice the signed area of abc: positive for a left turn.
   static double turn(const Point &a, const Point &b, const Point &c) noexcept {
@@ -686,7 +693,8 @@ private:
   }
 
   std::vector<std::array<Point, 3>> triangles_;
-  WeightedIndex index_;
+  AliasTable table_;
+  double area_ = 0.0;
 };
 
 
@@ -706,11 +714,14 @@ permuted_index(std::uint64_t index, std::uint64_t size,
   const int half =
       std::max(1, (static_cast<int>(std::bit_width(size - 1)) + 1) / 2);
   const std::uint64_t mask = (std::uint64_t{1} << half) - 1;
+  std::array<std::uint64_t, 6> keys{};
+  for (std::uint64_t round = 0; round < 6; ++round)
+    keys[round] = stream_seed(seed, round);
   do {
     std::uint64_t left = index >> half, right = index & mask;
     for (std::uint64_t round = 0; round < 6; ++round) {
       const std::uint64_t mixed =
-          left ^ (stream_seed(stream_seed(seed, round), right) & mask);
+          left ^ (stream_seed(keys[round], right) & mask);
       left = right;
       right = mixed;
     }
@@ -730,12 +741,15 @@ inverse_permuted_index(std::uint64_t permuted, std::uint64_t size,
   const int half =
       std::max(1, (static_cast<int>(std::bit_width(size - 1)) + 1) / 2);
   const std::uint64_t mask = (std::uint64_t{1} << half) - 1;
+  std::array<std::uint64_t, 6> keys{};
+  for (std::uint64_t round = 0; round < 6; ++round)
+    keys[round] = stream_seed(seed, round);
   do {
     std::uint64_t left = permuted >> half, right = permuted & mask;
     for (std::uint64_t round = 6; round-- > 0;) {
       const std::uint64_t prev_right = left;
       const std::uint64_t prev_left =
-          right ^ (stream_seed(stream_seed(seed, round), prev_right) & mask);
+          right ^ (stream_seed(keys[round], prev_right) & mask);
       left = prev_left;
       right = prev_right;
     }
@@ -812,7 +826,7 @@ public:
   void merge(const Reservoir &other)
     requires std::copy_constructible<T> && std::assignable_from<T &, const T &>
   {
-    if (capacity_ == 0 || other.empty())
+    if (this == &other || capacity_ == 0 || other.empty())
       return;
     for (const auto &[key, slot] : other.heap_) {
       if (items_.size() < capacity_) {
@@ -831,6 +845,30 @@ public:
         std::ranges::push_heap(heap_);
       }
     }
+  }
+
+  /// Move-merge for move-only or heavy T.
+  void merge(Reservoir &&other) {
+    if (this == &other || capacity_ == 0 || other.empty())
+      return;
+    for (const auto &[key, slot] : other.heap_) {
+      if (items_.size() < capacity_) {
+        items_.push_back(std::move(other.items_[slot]));
+        try {
+          heap_.push_back({key, items_.size() - 1});
+        } catch (...) {
+          items_.pop_back();
+          throw;
+        }
+        std::ranges::push_heap(heap_);
+      } else if (key < heap_.front().first) {
+        items_[heap_.front().second] = std::move(other.items_[slot]);
+        std::ranges::pop_heap(heap_);
+        heap_.back().first = key;
+        std::ranges::push_heap(heap_);
+      }
+    }
+    other.clear();
   }
 
 private:
@@ -899,8 +937,9 @@ private:
 /// Rendezvous (Highest Random Weight) consistent hashing over named nodes.
 /// Unlike jump_hash(), arbitrary nodes can be added or removed while moving
 /// only keys assigned to the changed node.
-[[nodiscard]] inline std::expected<std::size_t, Error>
-rendezvous_hash(std::uint64_t key, std::span<const std::string_view> nodes) {
+[[nodiscard]] constexpr std::expected<std::size_t, Error>
+rendezvous_hash(std::uint64_t key,
+                std::span<const std::string_view> nodes) noexcept {
   if (nodes.empty())
     return std::unexpected{Error::empty_range};
   std::size_t best = 0;
@@ -1020,6 +1059,28 @@ public:
     return next_equal_jitter(global());
   }
 
+  /// Equal-jitter variant returning std::nullopt once exhausted().
+  template <std::uniform_random_bit_generator G>
+  [[nodiscard]] std::optional<Duration> try_next_equal_jitter(G &g) {
+    if (exhausted())
+      return std::nullopt;
+    return next_equal_jitter(g);
+  }
+  [[nodiscard]] std::optional<Duration> try_next_equal_jitter() {
+    return try_next_equal_jitter(global());
+  }
+
+  /// Decorrelated-jitter variant returning std::nullopt once exhausted().
+  template <std::uniform_random_bit_generator G>
+  [[nodiscard]] std::optional<Duration> try_next_decorrelated_jitter(G &g) {
+    if (exhausted())
+      return std::nullopt;
+    return next_decorrelated_jitter(g);
+  }
+  [[nodiscard]] std::optional<Duration> try_next_decorrelated_jitter() {
+    return try_next_decorrelated_jitter(global());
+  }
+
   /// Decorrelated jitter (AWS): uniform in [base, min(cap, last_delay * 3)].
   template <std::uniform_random_bit_generator G>
   [[nodiscard]] Duration next_decorrelated_jitter(G &g) {
@@ -1029,7 +1090,9 @@ public:
     const auto cap = cap_.count();
     const auto prev = last_delay_.count() > base ? last_delay_.count() : base;
     Rep upper{};
-    if constexpr (std::floating_point<Rep>)
+    if constexpr (std::same_as<Rep, long double>)
+      upper = std::min(cap, prev * 3.0L);
+    else if constexpr (std::floating_point<Rep>)
       upper = std::min(cap, static_cast<Rep>(detail::mul(
                                 static_cast<double>(prev), 3.0)));
     else
@@ -1059,13 +1122,21 @@ private:
   using Rep = typename Duration::rep;
   template <std::uniform_random_bit_generator G>
   [[nodiscard]] static Duration draw_in(G &g, Rep lo, Rep hi) {
-    if constexpr (std::floating_point<Rep>) {
+    if constexpr (std::same_as<Rep, long double>) {
+      if (lo == hi)
+        return Duration{lo};
+      const long double u = detail::to_unit<long double>(detail::draw_u64(g));
+      const long double r = lo + u * (hi - lo);
+      return Duration{r >= hi ? std::nextafter(hi, lo) : r};
+    } else if constexpr (std::floating_point<Rep>) {
       if (lo == hi)
         return Duration{lo};
       const double u = detail::to_unit<double>(detail::draw_u64(g));
-      return Duration{static_cast<Rep>(
+      const double r =
           static_cast<double>(lo) +
-          detail::mul(u, static_cast<double>(hi) - static_cast<double>(lo)))};
+          detail::mul(u, static_cast<double>(hi) - static_cast<double>(lo));
+      const auto out = static_cast<Rep>(r);
+      return Duration{out >= hi ? std::nextafter(hi, lo) : out};
     } else {
       const std::uint64_t span =
           static_cast<std::uint64_t>(hi) - static_cast<std::uint64_t>(lo);
@@ -1189,13 +1260,17 @@ public:
       corners.push_back(c);
       areas.push_back(area);
     }
-    auto index = WeightedIndex::make(areas);
-    if (!index || !(index->total() > 0.0))
+    auto table = AliasTable::make(areas);
+    double total_area = 0.0;
+    for (const double a : areas)
+      total_area += a;
+    if (!table || !(total_area > 0.0) || !detail::is_finite(total_area))
       return fail();
-    return MeshSampler{std::move(corners), *std::move(index)};
+    return MeshSampler{std::move(corners), *std::move(table), total_area};
   }
 
-  [[nodiscard]] double area() const noexcept { return index_.total(); }
+  using result_type = Hit;
+  [[nodiscard]] double area() const noexcept { return area_; }
 
   [[nodiscard]] bool empty() const noexcept { return corners_.empty(); }
 
@@ -1203,7 +1278,7 @@ public:
   [[nodiscard]] Hit operator()(G &rng) const {
     if (corners_.empty())
       throw std::logic_error{"rnd::MeshSampler is empty (moved-from)"};
-    const std::size_t tri = *index_(rng); // the total is positive
+    const std::size_t tri = table_(rng); // the total is positive
     const auto &c = corners_[tri];
     double u = detail::to_unit<double>(detail::draw_u64(rng));
     double v = detail::to_unit<double>(detail::draw_u64(rng));
@@ -1219,10 +1294,12 @@ public:
   }
 
 private:
-  MeshSampler(std::vector<std::array<Point, 3>> corners, WeightedIndex index)
-      : corners_{std::move(corners)}, index_{std::move(index)} {}
+  MeshSampler(std::vector<std::array<Point, 3>> corners, AliasTable table,
+              double area)
+      : corners_{std::move(corners)}, table_{std::move(table)}, area_{area} {}
   std::vector<std::array<Point, 3>> corners_;
-  WeightedIndex index_;
+  AliasTable table_;
+  double area_ = 0.0;
 };
 
 
@@ -1573,6 +1650,17 @@ public:
     return hit;
   }
   [[nodiscard]] bool roll() { return roll(global()); }
+
+  /// Probability that the next roll() succeeds.
+  [[nodiscard]] double chance() const noexcept {
+    const std::uint64_t next_attempt =
+        attempt_ == std::numeric_limits<std::uint32_t>::max()
+            ? attempt_
+            : std::uint64_t{attempt_} + 1;
+    return std::min(1.0,
+                    detail::mul(increment_, static_cast<double>(next_attempt)));
+  }
+  void reset() noexcept { attempt_ = 0; }
 
   [[nodiscard]] std::uint32_t failures() const noexcept {
     return attempt_;

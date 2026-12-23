@@ -783,8 +783,7 @@ public:
     std::vector<F> out(n);
     if constexpr (std::same_as<Engine, Xoshiro256x4> &&
                   std::same_as<F, double>) {
-      if (!std::is_constant_evaluated() && detail::is_finite(lo) &&
-          detail::is_finite(hi)) {
+      if (detail::is_finite(lo) && detail::is_finite(hi)) {
         if (hi < lo)
           std::swap(lo, hi);
         if (lo == hi) {
@@ -997,12 +996,11 @@ public:
     return string(byte_count * 2, charset::hex_lower);
   }
 
-  /// A random version 4 UUID.
+  /// A random version 4 UUID (uses a single fill_bytes() call on SecureEngine).
   [[nodiscard]] Uuid uuid_v4() {
-    std::array<std::uint64_t, 2> words{next_u64(), next_u64()};
-    for (auto &word : words)
-      word = detail::to_little_endian(word);
-    Uuid u{std::bit_cast<std::array<std::uint8_t, 16>>(words)};
+    Uuid u;
+    fill_bytes(std::span<std::byte, 16>{
+        reinterpret_cast<std::byte *>(u.bytes.data()), 16});
     u.bytes[6] = static_cast<std::uint8_t>((u.bytes[6] & 0x0F) | 0x40);
     u.bytes[8] = static_cast<std::uint8_t>((u.bytes[8] & 0x3F) | 0x80);
     return u;
@@ -1087,21 +1085,43 @@ public:
       if constexpr (std::same_as<Src, D>) {
         return src;
       } else if constexpr (std::floating_point<Rep>) {
+        if (src.count() != src.count())
+          return D{std::numeric_limits<Rep>::quiet_NaN()};
         using Ratio =
             std::ratio_divide<typename Src::period, typename D::period>;
-        const double factor =
-            static_cast<double>(Ratio::num) / static_cast<double>(Ratio::den);
-        const double scaled =
-            detail::mul(static_cast<double>(src.count()), factor);
-        if (!detail::is_finite(scaled))
-          return scaled < 0.0 ? D::min() : D::max();
-        const double lo_d = static_cast<double>(std::numeric_limits<Rep>::lowest());
-        const double hi_d = static_cast<double>(std::numeric_limits<Rep>::max());
-        if (scaled >= hi_d)
-          return D::max();
-        if (scaled <= lo_d)
-          return D::min();
-        return D{static_cast<Rep>(scaled)};
+        if constexpr (std::numeric_limits<Rep>::digits > 53) {
+          const long double factor = static_cast<long double>(Ratio::num) /
+                                     static_cast<long double>(Ratio::den);
+          const long double scaled =
+              static_cast<long double>(src.count()) * factor;
+          if (!(scaled == scaled))
+            return D{std::numeric_limits<Rep>::quiet_NaN()};
+          if (scaled >=
+              static_cast<long double>(std::numeric_limits<Rep>::max()))
+            return D::max();
+          if (scaled <=
+              static_cast<long double>(std::numeric_limits<Rep>::lowest()))
+            return D::min();
+          return D{static_cast<Rep>(scaled)};
+        } else {
+          const double factor = static_cast<double>(Ratio::num) /
+                                static_cast<double>(Ratio::den);
+          const double scaled =
+              detail::mul(static_cast<double>(src.count()), factor);
+          if (scaled != scaled)
+            return D{std::numeric_limits<Rep>::quiet_NaN()};
+          if (!detail::is_finite(scaled))
+            return scaled < 0.0 ? D::min() : D::max();
+          const double lo_d =
+              static_cast<double>(std::numeric_limits<Rep>::lowest());
+          const double hi_d =
+              static_cast<double>(std::numeric_limits<Rep>::max());
+          if (scaled >= hi_d)
+            return D::max();
+          if (scaled <= lo_d)
+            return D::min();
+          return D{static_cast<Rep>(scaled)};
+        }
       } else {
         using Ratio =
             std::ratio_divide<typename Src::period, typename D::period>;
