@@ -101,7 +101,9 @@ public:
 
   friend bool operator==(const BasicStreamSet &a, const BasicStreamSet &b)
     requires std::equality_comparable<Engine>
-  = default;
+  {
+    return a.master_ == b.master_ && a.streams_ == b.streams_;
+  }
 
   /// Compact binary serialization: "RNS2" + master(8) + count(4) +
   /// [name_len(4) + name + rng.save_bytes()]... + crc32(4).

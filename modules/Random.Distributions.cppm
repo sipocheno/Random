@@ -161,7 +161,10 @@ public:
     const double d = hi_ - lo_;
     return detail::mul(d, d) / 12.0;
   }
-  friend constexpr bool operator==(const Uniform &, const Uniform &) = default;
+  friend constexpr bool operator==(const Uniform &a,
+                                   const Uniform &b) noexcept {
+    return a.lo_ == b.lo_ && a.hi_ == b.hi_;
+  }
 
 private:
   Uniform(double lo, double hi) : lo_{lo}, hi_{hi} {}
@@ -192,7 +195,9 @@ public:
   [[nodiscard]] double variance() const noexcept {
     return detail::mul(stddev_, stddev_);
   }
-  friend constexpr bool operator==(const Normal &, const Normal &) = default;
+  friend constexpr bool operator==(const Normal &a, const Normal &b) noexcept {
+    return a.mean_ == b.mean_ && a.stddev_ == b.stddev_;
+  }
 
 private:
   Normal(double mean, double stddev) : mean_{mean}, stddev_{stddev} {}
@@ -228,8 +233,10 @@ public:
   [[nodiscard]] double cdf(double x) const noexcept {
     return x < 0.0 ? 0.0 : -math::expm1(detail::mul(-lambda_, x));
   }
-  friend constexpr bool operator==(const Exponential &,
-                                   const Exponential &) = default;
+  friend constexpr bool operator==(const Exponential &a,
+                                   const Exponential &b) noexcept {
+    return a.lambda_ == b.lambda_;
+  }
 
 private:
   explicit Exponential(double lambda) : lambda_{lambda} {}
@@ -460,7 +467,10 @@ public:
   }
   [[nodiscard]] double shape() const noexcept { return shape_; }
   [[nodiscard]] double scale() const noexcept { return scale_; }
-  friend constexpr bool operator==(const Weibull &, const Weibull &) = default;
+  friend constexpr bool operator==(const Weibull &a,
+                                   const Weibull &b) noexcept {
+    return a.shape_ == b.shape_ && a.scale_ == b.scale_;
+  }
 
 private:
   Weibull(double shape, double scale) : shape_{shape}, scale_{scale} {}
@@ -487,7 +497,9 @@ public:
   }
   [[nodiscard]] double location() const noexcept { return location_; }
   [[nodiscard]] double scale() const noexcept { return scale_; }
-  friend constexpr bool operator==(const Cauchy &, const Cauchy &) = default;
+  friend constexpr bool operator==(const Cauchy &a, const Cauchy &b) noexcept {
+    return a.location_ == b.location_ && a.scale_ == b.scale_;
+  }
 
 private:
   Cauchy(double location, double scale) : location_{location}, scale_{scale} {}
@@ -514,8 +526,10 @@ public:
   }
   [[nodiscard]] double mu() const noexcept { return mu_; }
   [[nodiscard]] double sigma() const noexcept { return sigma_; }
-  friend constexpr bool operator==(const LogNormal &,
-                                   const LogNormal &) = default;
+  friend constexpr bool operator==(const LogNormal &a,
+                                   const LogNormal &b) noexcept {
+    return a.mu_ == b.mu_ && a.sigma_ == b.sigma_;
+  }
 
 private:
   LogNormal(double mu, double sigma) : mu_{mu}, sigma_{sigma} {}
@@ -546,7 +560,9 @@ public:
     const double s = a_ + b_;
     return detail::mul(a_, b_) / detail::mul(detail::mul(s, s), s + 1.0);
   }
-  friend constexpr bool operator==(const Beta &, const Beta &) = default;
+  friend constexpr bool operator==(const Beta &a, const Beta &b) noexcept {
+    return a.a_ == b.a_ && a.b_ == b.b_;
+  }
 
 private:
   Beta(double a, double b) : a_{a}, b_{b} {}
@@ -610,8 +626,10 @@ public:
   [[nodiscard]] double variance() const noexcept {
     return detail::mul(p_, 1.0 - p_);
   }
-  friend constexpr bool operator==(const Bernoulli &,
-                                   const Bernoulli &) = default;
+  friend constexpr bool operator==(const Bernoulli &a,
+                                   const Bernoulli &b) noexcept {
+    return a.p_ == b.p_;
+  }
 
 private:
   explicit Bernoulli(double p) : p_{p} {}
@@ -638,8 +656,10 @@ public:
   }
   [[nodiscard]] T lo() const noexcept { return lo_; }
   [[nodiscard]] T hi() const noexcept { return hi_; }
-  friend constexpr bool operator==(const UniformInt &,
-                                   const UniformInt &) = default;
+  friend constexpr bool operator==(const UniformInt &a,
+                                   const UniformInt &b) noexcept {
+    return a.lo_ == b.lo_ && a.hi_ == b.hi_;
+  }
 
 private:
   UniformInt(T lo, T hi) : lo_{lo}, hi_{hi} {}
@@ -668,8 +688,10 @@ public:
   }
   [[nodiscard]] double r() const noexcept { return r_; }
   [[nodiscard]] double p() const noexcept { return p_; }
-  friend constexpr bool operator==(const NegativeBinomial &,
-                                   const NegativeBinomial &) = default;
+  friend constexpr bool operator==(const NegativeBinomial &a,
+                                   const NegativeBinomial &b) noexcept {
+    return a.r_ == b.r_ && a.p_ == b.p_;
+  }
 
 private:
   NegativeBinomial(double r, double p) : r_{r}, p_{p} {}
@@ -694,8 +716,10 @@ public:
     }
   }
   [[nodiscard]] double k() const noexcept { return k_; }
-  friend constexpr bool operator==(const ChiSquared &,
-                                   const ChiSquared &) = default;
+  friend constexpr bool operator==(const ChiSquared &a,
+                                   const ChiSquared &b) noexcept {
+    return a.k_ == b.k_;
+  }
 
 private:
   explicit ChiSquared(double k) : k_{k} {}
@@ -720,8 +744,10 @@ public:
     }
   }
   [[nodiscard]] double nu() const noexcept { return nu_; }
-  friend constexpr bool operator==(const StudentT &,
-                                   const StudentT &) = default;
+  friend constexpr bool operator==(const StudentT &a,
+                                   const StudentT &b) noexcept {
+    return a.nu_ == b.nu_;
+  }
 
 private:
   explicit StudentT(double nu) : nu_{nu} {}
@@ -798,7 +824,10 @@ public:
   }
   [[nodiscard]] double location() const noexcept { return location_; }
   [[nodiscard]] double scale() const noexcept { return scale_; }
-  friend constexpr bool operator==(const Laplace &, const Laplace &) = default;
+  friend constexpr bool operator==(const Laplace &a,
+                                   const Laplace &b) noexcept {
+    return a.location_ == b.location_ && a.scale_ == b.scale_;
+  }
 
 private:
   Laplace(double location, double scale) : location_{location}, scale_{scale} {}
@@ -821,7 +850,9 @@ public:
   }
   [[nodiscard]] double scale() const noexcept { return scale_; }
   [[nodiscard]] double shape() const noexcept { return shape_; }
-  friend constexpr bool operator==(const Pareto &, const Pareto &) = default;
+  friend constexpr bool operator==(const Pareto &a, const Pareto &b) noexcept {
+    return a.scale_ == b.scale_ && a.shape_ == b.shape_;
+  }
 
 private:
   Pareto(double scale, double shape) : scale_{scale}, shape_{shape} {}
@@ -842,8 +873,10 @@ public:
     return detail::mul(scale_, std::sqrt(0.0 - 2.0 * math::log(u)));
   }
   [[nodiscard]] double scale() const noexcept { return scale_; }
-  friend constexpr bool operator==(const Rayleigh &,
-                                   const Rayleigh &) = default;
+  friend constexpr bool operator==(const Rayleigh &a,
+                                   const Rayleigh &b) noexcept {
+    return a.scale_ == b.scale_;
+  }
 
 private:
   explicit Rayleigh(double scale) : scale_{scale} {}
@@ -1187,7 +1220,9 @@ public:
   }
   [[nodiscard]] double mu() const noexcept { return mu_; }
   [[nodiscard]] double beta() const noexcept { return beta_; }
-  friend constexpr bool operator==(const Gumbel &, const Gumbel &) = default;
+  friend constexpr bool operator==(const Gumbel &a, const Gumbel &b) noexcept {
+    return a.mu_ == b.mu_ && a.beta_ == b.beta_;
+  }
 
 private:
   Gumbel(double mu, double beta) : mu_{mu}, beta_{beta} {}
@@ -1211,8 +1246,10 @@ public:
   }
   [[nodiscard]] double mu() const noexcept { return mu_; }
   [[nodiscard]] double s() const noexcept { return s_; }
-  friend constexpr bool operator==(const Logistic &,
-                                   const Logistic &) = default;
+  friend constexpr bool operator==(const Logistic &a,
+                                   const Logistic &b) noexcept {
+    return a.mu_ == b.mu_ && a.s_ == b.s_;
+  }
 
 private:
   Logistic(double mu, double s) : mu_{mu}, s_{s} {}
@@ -1241,8 +1278,10 @@ public:
     }
   }
   [[nodiscard]] double sigma() const noexcept { return sigma_; }
-  friend constexpr bool operator==(const HalfNormal &,
-                                   const HalfNormal &) = default;
+  friend constexpr bool operator==(const HalfNormal &a,
+                                   const HalfNormal &b) noexcept {
+    return a.sigma_ == b.sigma_;
+  }
 
 private:
   explicit HalfNormal(double sigma) : sigma_{sigma} {}
@@ -1270,7 +1309,10 @@ public:
   }
   [[nodiscard]] double d1() const noexcept { return d1_; }
   [[nodiscard]] double d2() const noexcept { return d2_; }
-  friend constexpr bool operator==(const FisherF &, const FisherF &) = default;
+  friend constexpr bool operator==(const FisherF &a,
+                                   const FisherF &b) noexcept {
+    return a.d1_ == b.d1_ && a.d2_ == b.d2_;
+  }
 
 private:
   FisherF(double d1, double d2) : d1_{d1}, d2_{d2} {}
@@ -1344,7 +1386,9 @@ public:
   [[nodiscard]] std::span<const double> alpha() const noexcept {
     return alpha_;
   }
-  friend bool operator==(const Dirichlet &, const Dirichlet &) = default;
+  friend bool operator==(const Dirichlet &a, const Dirichlet &b) noexcept {
+    return a.alpha_ == b.alpha_;
+  }
 
 private:
   explicit Dirichlet(std::vector<double> alpha) : alpha_{std::move(alpha)} {}
@@ -1418,8 +1462,10 @@ public:
   [[nodiscard]] std::size_t size() const noexcept { return mean_.size(); }
   [[nodiscard]] bool empty() const noexcept { return mean_.empty(); }
   [[nodiscard]] std::span<const double> mean() const noexcept { return mean_; }
-  friend bool operator==(const MultivariateNormal &,
-                         const MultivariateNormal &) = default;
+  friend bool operator==(const MultivariateNormal &a,
+                         const MultivariateNormal &b) noexcept {
+    return a.mean_ == b.mean_ && a.lower_ == b.lower_;
+  }
 
   /// Writes one sample without allocating. out.size() must equal size().
   template <std::uniform_random_bit_generator G>

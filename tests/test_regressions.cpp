@@ -593,9 +593,9 @@ void test_v12() {
     const auto u =
         rnd::Uuid::parse_any("URN:UUID:123E4567-E89B-12D3-A456-426614174000");
     CHECK(u && *u == "123e4567-e89b-12d3-a456-426614174000"_uuid);
-    const auto u8 = rnd::Uuid::v8(u->as_bytes());
-    CHECK(u8.version() == 8 && u8.is_rfc_variant());
-    CHECK(rnd::Uuid::from_bytes(u8.as_bytes()) == u8);
+    const auto uuid8 = rnd::Uuid::v8(u->as_bytes());
+    CHECK(uuid8.version() == 8 && uuid8.is_rfc_variant());
+    CHECK(rnd::Uuid::from_bytes(uuid8.as_bytes()) == uuid8);
 
     const auto now = std::chrono::system_clock::time_point{
         std::chrono::milliseconds{1700000000123LL}};
