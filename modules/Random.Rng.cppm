@@ -2479,7 +2479,10 @@ using SecureRng = Rng<SecureEngine>;
 /// A thread-local buffered ChaCha20Rng (fast-key-erasure, fork-safe, wiped on
 /// destruction). Much faster than secure() for bulk secrets/tokens.
 using Csprng = Rng<ChaCha20Rng>;
-[[nodiscard]] inline Csprng &csprng() {
+// Non-inline so the thread_local Csprng (non-trivial destructor) is emitted
+// once in Random.Rng.cppm's object file; avoids MSVC 19.44 LNK2019 on
+// C++-mangled __tlregdtor in importing translation units.
+[[nodiscard]] Csprng &csprng() {
   static thread_local Csprng instance;
   return instance;
 }

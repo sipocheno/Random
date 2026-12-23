@@ -396,7 +396,12 @@ private:
   double scale_ = 1.0;
 };
 
-WeightedIndex::WeightedIndex(const WeightedIndex &) = default;
+// Explicit out-of-line bodies (not `= default`): GCC 15 needs out-of-line
+// definitions for std::vector<double>, and MSVC 19.44 emits duplicate LNK2005
+// symbols for out-of-line `= default` in a module interface unit.
+WeightedIndex::WeightedIndex(const WeightedIndex &other)
+    : tree_{other.tree_}, size_{other.size_}, leaves_{other.leaves_},
+      scale_{other.scale_} {}
 // A moved-from index is empty (size 0, total 0), not left with a stale size.
 WeightedIndex::WeightedIndex(WeightedIndex &&other) noexcept
     : tree_{std::move(other.tree_)}, size_{std::exchange(other.size_, 0)},
@@ -404,7 +409,15 @@ WeightedIndex::WeightedIndex(WeightedIndex &&other) noexcept
       scale_{std::exchange(other.scale_, 1.0)} {
   other.tree_.clear();
 }
-WeightedIndex &WeightedIndex::operator=(const WeightedIndex &) = default;
+WeightedIndex &WeightedIndex::operator=(const WeightedIndex &other) {
+  if (this != &other) {
+    tree_ = other.tree_;
+    size_ = other.size_;
+    leaves_ = other.leaves_;
+    scale_ = other.scale_;
+  }
+  return *this;
+}
 WeightedIndex &WeightedIndex::operator=(WeightedIndex &&other) noexcept {
   if (this != &other) {
     tree_ = std::move(other.tree_);
@@ -415,7 +428,7 @@ WeightedIndex &WeightedIndex::operator=(WeightedIndex &&other) noexcept {
   }
   return *this;
 }
-WeightedIndex::~WeightedIndex() = default;
+WeightedIndex::~WeightedIndex() {}
 
 
 } // namespace rnd
